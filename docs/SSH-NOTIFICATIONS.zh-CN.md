@@ -36,13 +36,15 @@ python3 desktop/install_macos.py --host YOUR_SSH_HOST \
 
 通知 App 使用[现有 Hermes Learning 图标](./design/hermes-learning-icon/README.md)。已有安装需要在 Mac 上从更新后的仓库重跑安装命令，沿用原 host、bridge 和 settings；安装器会打包图标并刷新应用注册信息。下一条真实学习通知可用于核对显示效果。
 
-如果接收器已安装且只需更新通知 App，在 Mac 上运行 `python3 desktop/update_macos_icon.py --dry-run` 核对目标，再去掉 `--dry-run` 执行。项目图标使用新发送方 `com.cy.hermes-learning-receipts-v2`。安装器先获得通知授权，再等待运行中的通知 App 退出并替换。此前的发送方保留在 `~/Applications/.hermes-learning-legacy/` 下并重新注册，供历史通知打开回执。
+如果接收器已安装且只需更新项目通知 App，在 Mac 上运行 `python3 desktop/update_macos_icon.py --dry-run` 核对目标，再去掉 `--dry-run` 执行。同时更新项目和全局通知 App 可运行 `scripts/bridge install-notifier`。项目图标使用发送方 `com.cy.hermes-learning-receipts-v2`。安装器先获得通知授权，再等待运行中的通知 App 退出并替换。此前的发送方保留在 `~/Applications/.hermes-learning-legacy/` 下并重新注册，供历史通知打开回执。
 
 新发送方先保留在 `~/Applications/.hermes-learning-pending/Hermes 学习.app`，注册到 LaunchServices 后以前台应用启动授权。安装器核对候选路径、发送方标识、允许状态及系统错误；授权被拒、结果缺失或超时时不替换原 App，候选也会保留供系统设置定位。重新运行会从当前源码构建并替换受管候选，继续使用同一发送方标识。macOS 已记录拒绝时不会再次弹窗，需要在「系统设置 → 通知 → Hermes 学习」允许该发送方，再重新运行安装。发布后注册失败会尝试恢复原 App，并保留新候选。
 
 这条迁移路径参考[本地 macOS 分支的 69d898c 提交](https://github.com/cYz26/codex-hermes-plugin/commit/69d898caf2b98fd31cf3ecb67bf25db0f07e6003)，移植通知相关行为到云／SSH 分支。两个安装入口共用实现；应用仍位于原接收器配置中的路径，无需改 host、settings 或 consumer。新旧 App 的回执格式保留 SSH 的 scope 与 `.sent`／`.read` 标记。规范的 App 文件权限为 `755/644`，接收器状态目录保持私有。
 
-新通知仍显示默认图标时，在 Mac 上运行 `python3 desktop/diagnose_macos_icon.py`。诊断器从接收器配置定位实际 App，读取图标声明、ICNS 条目、签名有效性及签名标识是否与 `CFBundleIdentifier` 一致，并用 macOS AppKit 检查原生解码、默认注册路径及系统读取的 App 图标。报告保存到 `report/notification-icon-report.json`，系统图标预览保存为 `report/macos-app-icon.png`。诊断器不修改通知 App，不发送通知；系统接受回执也不能证明图标已经显示。
+新通知仍显示旧图标或默认图标时，在 Mac 上运行 `python3 desktop/diagnose_macos_icon.py`。诊断器从接收器配置定位实际 App，读取图标声明、ICNS 条目、签名有效性及签名标识是否与 `CFBundleIdentifier` 一致，并用 macOS AppKit 检查原生解码、默认注册路径及系统读取的 App 图标。报告保存到 `report/notification-icon-report.json`，系统图标预览保存为 `report/macos-app-icon.png`。诊断器只读取通知 App 和系统登记信息。
+
+通过换图后新发出的横幅核对图标。macOS 26.6.2 上曾出现 AppKit 已读到新版图标、通知中心横幅仍保留旧图标的情况。重载当前用户的图标服务和通知中心后，新发出的项目与全局横幅均显示新版图标。
 
 用户明确要求测试时，可运行 `python3 desktop/repair_and_test_macos_icon.py`，预览目标、安装带图标的通知 App 并核对原生解码，再发送测试 A（当前接收器的直接启动方式）和 B（LaunchServices 系统启动方式）。比较两条新通知的图标，区分资源更新与启动方式的影响。回执与报告保存在 `report/`，该目录不进入 Git；授权失败也会保存报告。测试记录按实际发送方归属，旧发送方或来源未知的记录另行保留。默认重复执行只读取当前发送方的既有回执，不自动重发不确定投递；明确需要新一轮测试时加 `--new-test`。工具不修改接收器或学习配置，系统接受标记仍需配合用户观察。
 
@@ -50,7 +52,7 @@ python3 desktop/install_macos.py --host YOUR_SSH_HOST \
 
 若安装报告中的 `authorization.allowed=false`、`authorization_status=1`，本次安装停在新版授权步骤。可双击 `desktop/recover_macos_notification.command`，或在终端运行 `python3 desktop/refresh_macos_notification.py --recover-authorization`。脚本先读取授权；仍被拒绝时，使用[通知设置的应用入口](https://neat.software/blog/swift-go-to-apps-notification-settings-on-macos)打开新标识对应的页面。开启「允许通知」后返回终端按回车，脚本重新读取一次系统结果，再决定是否继续迁移。重新检查仍被拒绝时保留原 App，不发送测试。报告记录生成时间、各次授权结果和失败后的实际发送方，不能以旧的 `before` 快照判断当前安装。
 
-接收器每五秒查询通知，按来源项目、显示范围和审批类别合并。「Hermes 学习」以带文件夹的蓝色 Codex + Hermes 图标显示项目通知，「Hermes 全局共享」以带小地球的紫色图标显示跨项目通知和系统版本检查及更新通知。仅待审批使用系统提示音。记忆待审和共享待审的横幅分别打开项目差异和共享审批区。更新学习服务和桌面接收器后即可使用。状态、回执和本地投递记录位于 `~/Library/Application Support/HermesLearningSSH/`。
+接收器每五秒查询通知，按来源项目、显示范围和审批类别合并。「Hermes 学习」以蓝色文件夹图标显示项目通知，「Hermes 全局共享」以琥珀色节点环图标显示跨项目通知和系统版本检查及更新通知。仅待审批使用系统提示音。记忆待审和共享待审的横幅分别打开项目差异和共享审批区。更新学习服务和桌面接收器后即可使用。状态、回执和本地投递记录位于 `~/Library/Application Support/HermesLearningSSH/`。
 
 断线后补收，系统已接受的记录不会重复发送。进程在系统确认前中断的投递保留为不确定状态，先核对记录再处理，不能盲目重复通知。
 
