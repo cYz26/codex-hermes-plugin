@@ -26,6 +26,8 @@ class SemanticReviewTests(unittest.TestCase):
              'For this report, compare internal sources.', False),
             ('From now on, compare internal sources when planning research.',
              'From now on, compare internal sources when planning research.', True),
+            ('For future projects, please compare internal research sources.',
+             'For future projects, please compare internal research sources.', True),
         ):
             with self.subTest(request=request):
                 evidence, topic = task_evidence([{'role':'user', 'content':request, 'evidence_ref':'T1.request'}])

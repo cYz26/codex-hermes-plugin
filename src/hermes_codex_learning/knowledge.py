@@ -37,6 +37,27 @@ _SYNONYM_GROUPS = (
     {"插件", "钩子", "plugin", "plugins", "hook", "hooks"},
 )
 
+# A short applicability clause in the released description can match a task even
+# when the user never mentions the procedure (for example, audio or packaging).
+# Keep recall vocabulary separate from the evidence checks used before writes.
+_TRIGGER_CLAUSE = re.compile(r"^(?:use (?:when|for)\s+|适用于|用于)([^.;!?。；！？\n]+)", re.I)
+_PREFERENCE_SCOPE = re.compile(r"^(?:when\s+|for\s+|当|在)?([^，,。.!?！？:：\n]{2,100}?)(?:时[，,]|默认|[，,:：])", re.I)
+_TRIGGER_ALIASES = {term: min(group) for group in _SYNONYM_GROUPS for term in group}
+for _term, _forms in {
+    "research": ("researching", "investigating", "调研"),
+    "game": ("games", "gameplay", "游戏", "玩法", "玩几局", "能玩的原型", "可玩原型"),
+    "develop": ("developing", "development", "implement", "implementing", "build", "building",
+                "开发", "实现", "制作", "做个", "做一个", "做一款"),
+    "audio": ("sound", "sounds", "音频", "音效"),
+}.items():
+    _TRIGGER_ALIASES.update(dict.fromkeys((_term, *_forms), _TRIGGER_ALIASES.get(_term, _term)))
+_CJK_TRIGGER_TERMS = re.compile("|".join(sorted(
+    (re.escape(word) for word in _TRIGGER_ALIASES if not word.isascii()), key=len, reverse=True)))
+_TRIGGER_STOPWORDS = _BOILERPLATE_TOKENS | {
+    "the", "and", "for", "with", "use", "when", "using", "this", "that", "your", "from",
+    "需要", "进行", "使用",
+}
+
 
 def memory_entries(context: dict):
     for target, text in context.get("memories", {}).items():
@@ -83,7 +104,7 @@ def reconcile(index: dict, context: dict, *, project: str | None = None,
     return {"version": 1, "memory": memory, "skills": skills}
 
 
-def _tokens(text: str) -> set[str]:
+def _lexical_tokens(text: str) -> set[str]:
     normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
     terms = set()
     for word in re.findall(r"[a-z0-9_]{3,}", normalized.lower()):
@@ -93,10 +114,37 @@ def _tokens(text: str) -> set[str]:
                 terms.add(part)
     for chunk in re.findall(r"[\u4e00-\u9fff]+", text):
         terms.update(chunk[i:i + 2] for i in range(len(chunk) - 1))
+    return terms
+
+
+def _tokens(text: str) -> set[str]:
+    terms = _lexical_tokens(text)
     for aliases in _SYNONYM_GROUPS:
         if terms & aliases or any(word in text for word in aliases if not word.isascii()):
             terms.update(word for word in aliases if word.isascii())
     return terms
+
+
+def _trigger_terms(text: str) -> set[str]:
+    # Separate known Chinese terms before taking bigrams, so 游戏开发 and
+    # 开发一个小游戏 share the same subject and action.
+    normalized = _CJK_TRIGGER_TERMS.sub(lambda m: " " + _TRIGGER_ALIASES[m[0]] + " ", text)
+    return {_TRIGGER_ALIASES.get(t, t) for t in _lexical_tokens(normalized)} - _TRIGGER_STOPWORDS
+
+
+def matching_user_preference(context: dict, query: str) -> str:
+    """Prioritize one already-visible profile entry in the short prompt preview."""
+    if not query or context.get("memory_scopes", {}).get("USER.md") != "user":
+        return ""
+    terms = _trigger_terms(query[:4000])
+    best, best_overlap = "", 1
+    for entry in context.get("memories", {}).get("USER.md", "").split(ENTRY_DELIMITER):
+        clause = _PREFERENCE_SCOPE.match(entry.strip())
+        if clause:
+            required = _trigger_terms(clause[1])
+            if len(required) > best_overlap and required <= terms:
+                best, best_overlap = entry.strip(), len(required)
+    return best
 
 
 def context_view(context: dict, project: str | None, query: str = "") -> dict:
@@ -115,7 +163,9 @@ def context_view(context: dict, project: str | None, query: str = "") -> dict:
         elif project and index.get("memory", {}).get(key, {}).get("project") == project:
             selected.setdefault(target, []).append(entry)
     memories = {key: ENTRY_DELIMITER.join(entries) for key, entries in selected.items()}
-    terms = _tokens(query[:4000])
+    query = query[:4000]
+    terms = _tokens(query)
+    prompt_terms = _trigger_terms(query)
     catalog, ranked, raw_eligible = [], [], []
     for skill in context.get("skills", []):
         required=context.get("enterprise_skill_boundaries",{}).get(skill["name"])
@@ -162,6 +212,7 @@ def context_view(context: dict, project: str | None, query: str = "") -> dict:
     query_specific = terms - _BOILERPLATE_TOKENS
     effective_terms = query_specific if query_specific else terms
     eligible = []
+    trigger_matches = set()
     for item, origins, name_tokens, desc_tokens, all_tokens in raw_eligible:
         matched_name = effective_terms & name_tokens
         matched_desc = (effective_terms & desc_tokens) - matched_name
@@ -172,6 +223,12 @@ def context_view(context: dict, project: str | None, query: str = "") -> dict:
         score = (sum(1.5 * _idf(t) for t in matched_name)
                  + sum(_idf(t) for t in matched_desc)
                  + sum(0.2 * _idf(t) for t in matched_fallback))
+        clause = _TRIGGER_CLAUSE.match(item.get("description", ""))
+        if prompt_terms and clause:
+            required = _trigger_terms(clause[1])
+            if len(required) >= 2 and required <= prompt_terms:
+                trigger_matches.add(item["name"])
+                score += 1.0
         eligible.append((item, origins, round(score, 6)))
 
     # Only eligible endpoints participate, even when an edge points out of scope.
@@ -184,13 +241,15 @@ def context_view(context: dict, project: str | None, query: str = "") -> dict:
         if score or related or (not terms and project in origins):
             origin_bonus = (0.25 if score else 2.0) if project in origins else 0.0
             ranked.append((bool(score), score + origin_bonus, item))
-    ranked.sort(key=lambda row: (-int(row[0]), -row[1], row[2]['name']))
+    ranked.sort(key=lambda row: (row[2]["name"] not in trigger_matches, -int(row[0]), -row[1], row[2]["name"]))
     recommended = [item['name'] for _, _, item in ranked[:5]]
     summary = "\n".join(memories.values())[:340]
     if recommended:
         summary += "\n相关技能：" + "、".join(recommended)
     result = {"project": project, "memories": memories, "skills": catalog,
-              "recommended_skills": recommended, "summary": summary,
+              "memory_scopes": {target: memory_scopes[target] for target in memories if target in memory_scopes},
+              "recommended_skills": recommended, "trigger_matched_skills": [n for n in recommended if n in trigger_matches],
+              "summary": summary,
               "recall_policy": "Project memory is scoped; shared skill applicability must be checked against the current task.",
               "provider_recall": "", "unscoped_provider_recall_withheld": bool(context.get("provider_recall"))}
     return {**result, "version": digest(result)}

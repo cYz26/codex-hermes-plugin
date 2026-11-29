@@ -21,7 +21,8 @@ GENERIC = {"learned","skill","skills","workflow","task","tasks","current","user"
            "from","when","then","before","after","should","must","have","will","were","been","also","well",
            "use","uses","using","test","tests","verify","verification","validate","validation","limits","limit",
            "applicability","prerequisites","需要","可以","使用","流程","验证","测试","当前","用户","以后"}
-STABLE = re.compile(r"(?i)\b(?:prefer|always|usually|in future|from now on)\b|以后|今后|默认|每次|长期|通常|习惯|偏好")
+STABLE = re.compile(r"(?i)\b(?:prefer|always|usually|in future|from now on|for (?:all )?future (?:projects|tasks|sessions))\b"
+                    r"|以后|今后|从现在起|默认|每次|长期|通常|习惯|偏好")
 GENERIC.update({"and","the","for","not","are","was","has","had","our","your","their","they","these","those",
                 "into","than","but","can","could","would","now","first","second","from","all","each","its",
                 "http","https","home","data00","tools","functions","exec","command","json","query","cmd","cwd","workdir",

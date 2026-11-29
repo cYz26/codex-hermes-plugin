@@ -8,8 +8,17 @@ GUIDANCE = """
 For this automatic review, save a change only when the evidence supports a durable,
 reusable lesson or a clear user correction that applies to future work. Routine
 completion, ordinary followups and already documented practices are insufficient.
-Check the current skill and the relevant references before deciding. If the library
-already covers the lesson or nothing durable emerged, finish without a write.
+Check the current skill and the relevant references before deciding. If the
+body already covers a correction that the user had to repeat, check whether
+the catalog description makes it discoverable from the ordinary task. Repair
+just the description of the existing editable skill if that is the gap.
+If both already cover the lesson or nothing durable emerged, finish without a write.
+When authoring or revising a skill for a standing user correction, start its
+description with a short "Use when …" or "适用于…" clause in the user's task
+language. Describe the ordinary task that needs the lesson even when the user
+does not repeat the correction. Follow the trigger with the brief default and
+its exception so the native catalog supports the planning decision. Preserve
+user or project scope and any authorization condition in the wording.
 Replace redundant rules in place. Keep SKILL.md focused on triggers and steps used
 on most tasks. Put optional detail in existing topical references or add a linked
 reference when the topic needs one. Create a skill only for an uncovered class of work.

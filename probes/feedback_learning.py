@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json
@@ -135,6 +136,10 @@ def main():
     settings=Settings(home,project,args.source.resolve(),Path(sys.executable),capture_scope='global',
                       proactive=True,idle_seconds=0,idle_interval=0,checked_publication=True,quality_checks=True,
                       data_policy={'enabled':True,'synthetic_roots':[str(workspace)]})
+    if args.routed:
+        # The large first turn and its follow-up can each queue an automatic review.
+        # Both must finish in this scripted fixture without a wall-clock cooldown.
+        settings = replace(settings, automatic_review_interval_seconds=0)
     ctx=PluginContext(PluginManifest(name='codex-learning-bridge',source='user'),get_plugin_manager())
     api=ctx.learning(version=1)
     native_agent_factory=api._service.runtime.agent

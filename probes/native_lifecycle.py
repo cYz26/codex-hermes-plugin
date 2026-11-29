@@ -21,7 +21,8 @@ def main():
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root/'src'), str(args.source.resolve())]
     from hermes_cli.config import atomic_config_write
-    atomic_config_write(home/'config.yaml', {'skills': {'write_approval': False},
+    description_limit = 96
+    atomic_config_write(home/'config.yaml', {'skills': {'write_approval': False, 'index_desc_limit': description_limit},
         'curator': {'enabled': True, 'consolidate': True}, 'display': {'skin': 'default'}})
     from agent import curator
     from agent.learning_api import LearningFacade
@@ -63,8 +64,9 @@ def main():
             api._service.db.execute('UPDATE scopes SET activity=activity-10800 WHERE id=?', (handle,))
         curator.save_state({'last_run_at': (datetime.now(timezone.utc)-timedelta(days=8)).isoformat(), 'run_count': 0})
         calls = []
+        expected_prompt = curator.CURATOR_REVIEW_PROMPT.replace('{desc_limit}', str(description_limit))
         def model(prompt):
-            assert curator.CURATOR_REVIEW_PROMPT in prompt
+            assert expected_prompt in prompt
             calls.append('native-consolidation')
             from tools.skill_provenance import set_current_write_origin, reset_current_write_origin
             from tools.skill_manager_guards import _reset_background_review_read_marks

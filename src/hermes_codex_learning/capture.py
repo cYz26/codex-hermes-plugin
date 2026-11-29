@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .config import Settings
 from .delegation import exclude_internal
-from .knowledge import context_view
+from .knowledge import context_view, matching_user_preference
 from .normalize import CODEX_COMPLETION
 from .store import Store, digest, dumps
 
@@ -40,26 +40,32 @@ def _trim_utf8_cleanly(text: str, max_bytes: int) -> str:
 
 
 def model_context(memory: str, project: str | None, recommended: list[str], *,
-                  limit: int = ADDITIONAL_CONTEXT_LIMIT) -> tuple[str, list[str]]:
+                  limit: int = ADDITIONAL_CONTEXT_LIMIT, whole_preference: bool = False) -> tuple[str, list[str]]:
     """Fit whole skill names before allocating the remaining UTF-8 bytes to memory."""
     head = "Hermes 全局自动学习\n" if project else "Hermes 学习经验\n"
-    tail = "按需查 hermes_learning.context(cwd=聊天工作区)"
+    tail = ("用户偏好见 hermes_learning.context(cwd=聊天工作区)" if whole_preference
+            else "按需查 hermes_learning.context(cwd=聊天工作区)")
     skills, offered = "", []
     for name in recommended:
         if not name or not name.isprintable() or name in offered:
             continue
-        candidate = "相关技能 " + "、".join([*offered, name]) + "\n"
+        candidate = "按需查阅 " + "、".join([*offered, name]) + "\n"
         if len((head + candidate + tail).encode("utf-8")) <= limit:
             skills = candidate
             offered.append(name)
         if len(offered) == 3:
             break
-    if project and project.isprintable():
+    if project and project.isprintable() and not whole_preference:
         scoped_head = head + f"项目 {project}\n"
         if len((scoped_head + skills + tail).encode("utf-8")) <= limit:
             head = scoped_head
     room = limit - len((head + skills + tail).encode("utf-8"))
-    preview = _trim_utf8_cleanly(memory, room - 1)
+    if whole_preference and len(memory.encode()) + 1 > room:
+        # An exception or an authorization condition might be at the end.
+        # Keep the context lookup visible even when the complete rule cannot fit.
+        preview = ""
+    else:
+        preview = _trim_utf8_cleanly(memory, room - 1)
     if preview:
         preview += "\n"
     return head + skills + preview + tail, offered
@@ -207,9 +213,9 @@ def hook(payload: dict, settings: Settings, *, host: str = "codex") -> dict:
         baseline_projected = store.get(projected_key)
         if event == "SessionStart" or baseline_projected is None:
             baseline_projected = current_projected
-            if baseline_projected:
-                store.set(projected_key, baseline_projected)
+            store.set(projected_key, baseline_projected)
         baseline_set = set(baseline_projected or [])
+        transient_matches = None
         if event == "UserPromptSubmit":
             query = str(payload.get("prompt") or "")[:4000] if admission.get("body_retained") is not False else ""
             if not query and transient_query and cache.get("checked_publication"):
@@ -218,9 +224,11 @@ def hook(payload: dict, settings: Settings, *, host: str = "codex") -> dict:
                 matches = context_view(cache, project, transient_query)
                 shared = {item["name"] for item in matches["skills"] if item.get("scope") == "global"}
                 query = " ".join(name for name in matches["recommended_skills"] if name in shared)
+                transient_matches = shared.intersection(matches["trigger_matched_skills"])
             store.set("recall-query:" + session, query)
+        else:
+            query = store.get("recall-query:" + session, "")
         scoped = settings.capture_scope == "global" or requires_scoping(cache, settings.data_policy)
-        query = store.get("recall-query:" + session, "")
         if settings.uses_scoped_storage:
             from .ipc import request
             try:
@@ -231,55 +239,90 @@ def hook(payload: dict, settings: Settings, *, host: str = "codex") -> dict:
                 return {}
         elif scoped:
             cache = context_view(cache, project, query)
-        recommended = cache.get("recommended_skills", [])
-        if not scoped and cache.get("skills"):
-            recommended = context_view(cache, project, query)["recommended_skills"]
-        hook_recommended = [name for name in recommended if name not in baseline_set]
+        ranking = context_view(cache, project, query) if not scoped and cache.get("skills") else cache
+        recommended = ranking.get("recommended_skills", [])
+        turn = payload.get("turn_id")
+        offer_key = "recall-offer:" + digest([session, turn]) if turn else None
+        prompt_offer = store.get(offer_key, {}) if event == "PostToolUse" and offer_key else {}
+        if prompt_offer.get("query_digest") not in (None, digest(query)):
+            return {}  # A newer prompt in this chat superseded this tool's recall query.
+        trigger_matches = set()
+        if event == "UserPromptSubmit":
+            # For an unretained prompt the scoped query contains catalog names.
+            # Only the original, transient prompt establishes applicability.
+            trigger_matches = (set(ranking.get("trigger_matched_skills", [])) if transient_matches is None
+                               else transient_matches.intersection(recommended))
+        elif event == "PostToolUse" and offer_key:
+            # A tool result cannot establish a new task trigger. Keep this
+            # turn's prompt matches when comparing the rendered context.
+            trigger_matches = set(prompt_offer.get("trigger_matched_skills", []))
+        hints = settings.codex_skill_hints if host == "codex" else None
+        hook_recommended = []
+        if hints is not False:
+            hook_recommended = [name for name in recommended if name not in baseline_set or
+                                (hints is True and name in trigger_matches)]
         context_limit = (settings.session_context_limit if event == "SessionStart"
                          else min(settings.session_context_limit, 512))
-        memory = ("\n".join(v for v in cache["memories"].values() if v)[:max(340, context_limit)]
-                  if "memories" in cache else cache.get("summary", ""))
+        memory = cache.get("summary", "") if hints is not False else ""
+        if "memories" in cache:
+            memory = "\n".join(v for v in cache["memories"].values() if v)[:max(340, context_limit)]
+        preference = ""
+        if event == "UserPromptSubmit" and admission.get("body_retained") is not False:
+            preference = matching_user_preference(cache, query)
+        elif prompt_offer.get("user_preference_digest"):
+            # Use the same preview if the prompt actually selected a preference.
+            # Never use a catalog-name substitute for an unretained user prompt.
+            candidate = matching_user_preference(cache, query)
+            if digest(candidate) == prompt_offer["user_preference_digest"]:
+                preference = candidate
         text, offered = model_context(
-            memory, project if settings.capture_scope == "global" else None,
-            hook_recommended, limit=context_limit,
+            preference or memory, project if settings.capture_scope == "global" else None,
+            hook_recommended, limit=context_limit, whole_preference=bool(preference),
         )
         version = cache.get("version")
-        has_context = bool(memory or offered or (host == "codex" and settings.capture_scope == "global" and not baseline_set))
-        delivery_version = digest([text]) if version and has_context else None
+        advertise = host == "codex" and settings.capture_scope == "global" and hints is not False and not baseline_set
+        has_context = bool(memory or offered or advertise)
+        artifacts = {s["name"]: s["artifact_version"] for s in cache.get("skills", [])
+                     if s["name"] in offered and s.get("artifact_version")}
+        delivery_version = digest([text, artifacts, preference]) if version and has_context else None
         key = f"context-delivered:{session}:{project}" if settings.capture_scope == "global" else f"context-delivered:{session}"
         mem_key = f"memory-delivered:{session}:{project}" if settings.capture_scope == "global" else f"memory-delivered:{session}"
         memory_digest = digest([memory]) if memory else ""
-        turn = payload.get("turn_id")
-        # Avoid re-injecting the same memory snippet on UserPromptSubmit/PostToolUse when
-        # native ~/.agents/skills/ projection already covers all recommended skills.
-        if (event in {"UserPromptSubmit", "PostToolUse"} and baseline_set
-                and not offered and store.get(key) is not None
-                and store.get(mem_key) == memory_digest):
-            return {}
         new_context = host == "claude" and event == "SessionStart"
-        if not delivery_version or (not new_context and event != "UserPromptSubmit" and store.get(key) == delivery_version):
+        if event != "UserPromptSubmit" and (not delivery_version or (not new_context and store.get(key) == delivery_version)):
             return {}
         with store.db:
             store.db.execute("BEGIN IMMEDIATE")
-            returning_context = new_context or store.get(key) != delivery_version
-            records = {key: delivery_version, mem_key: memory_digest} if returning_context else {}
-            if turn and (event == "UserPromptSubmit" or returning_context):
-                offer_key = "recall-offer:" + digest([session, turn])
+            last_version = store.get(key)
+            same_memory_only = (event != "SessionStart" and (baseline_set or hints is False)
+                                and not offered and not preference and last_version is not None
+                                and store.get(mem_key) == memory_digest)
+            returning_context = bool(delivery_version and not same_memory_only and
+                                     (new_context or last_version != delivery_version))
+            records = {key: delivery_version} if returning_context else {}
+            if returning_context and not preference:
+                records[mem_key] = memory_digest
+            if offer_key and (event == "UserPromptSubmit" or returning_context):
                 previous = store.get(offer_key, {})
                 offered_skills = previous.get("offered_skills")
                 offered_versions = previous.get("offered_versions") or {}
                 if returning_context:
                     offered_skills = list(dict.fromkeys([*(offered_skills or []), *offered]))
-                    for skill in cache.get("skills", []):
-                        artifact = skill.get("artifact_version")
-                        if artifact and skill["name"] in offered:
-                            versions = offered_versions.setdefault(skill["name"], [])
-                            if artifact not in versions:
-                                versions.append(artifact)
+                    for name, artifact in artifacts.items():
+                        versions = offered_versions.setdefault(name, [])
+                        if artifact not in versions:
+                            versions.append(artifact)
                 elif not previous.get("context_returned"):
                     offered_skills = []
+                preference_delivery = previous.get("preference_delivery")
+                if returning_context and preference:
+                    preference_delivery = "full" if preference in text else "lookup"
                 records[offer_key] = {
                     "project": project, "at": time.time(), "names": recommended,
+                    "query_digest": digest(query),
+                    "trigger_matched_skills": [name for name in recommended if name in trigger_matches],
+                    "user_preference_digest": digest(preference) if preference else None,
+                    "preference_delivery": preference_delivery,
                     "context_returned": returning_context or previous.get("context_returned", False),
                     "offered_skills": offered_skills, "offered_versions": offered_versions, "version": version,
                 }

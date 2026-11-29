@@ -110,12 +110,14 @@ class Worker:
         deadline = time.monotonic() + timeout
         while self.process.poll() is None and time.monotonic() < deadline:
             try:
-                value = request(self.settings, "learning_status")
+                # The complete status report scans retained history. A large
+                # journal must not delay or fail a worker's startup probe.
+                value = request(self.settings, "worker_health", timeout=2)
                 if (value.get("pid") == self.process.pid and value.get("ready")
                         and value.get("learning_api") == 1 and value.get("source") == str(self.settings.source)
                         and value.get("python") == str(self.interpreter)):
                     # Exercise the installed bridge read surface with its scoped knowledge policy.
-                    request(self.settings, "context", {"cwd": str(self.settings.project)})
+                    request(self.settings, "context", {"cwd": str(self.settings.project)}, timeout=2)
                     return
             except (OSError, ValueError, RuntimeError):
                 pass

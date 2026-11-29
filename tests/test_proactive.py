@@ -136,6 +136,41 @@ class ProactiveTests(unittest.TestCase):
             finally:
                 bridge.store.close()
 
+    def test_standing_preference_in_first_turn_requests_native_review(self):
+        from hermes_codex_learning.store import digest
+        cases = {
+            "audio": "这轮原型先看玩法，以后除非我明确要求，否则把音乐和音效留到专门阶段。",
+            "research": "今后研究指定游戏时，先列出值得核对的玩法。",
+            "english": "> earlier suggestion\n\n## My request\nFor future projects, please keep the release notes short.",
+            "one-off": "先把这次的音频系统去掉，等后期统一设定时再加上。",
+            "question": "以后默认会带上音频吗？",
+            "example": "请解释这段示例\n```text\n以后默认开启音效。\n```",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = Settings(root / "home", root, root, Path("/usr/bin/python3"), proactive=True)
+            requests = []
+            api = SimpleNamespace(open=lambda source: {"handle": source["chat"]},
+                                  observe=lambda *a, **kw: {"revision": 1},
+                                  maintenance=lambda **kw: requests.append(kw) or {"intent": "fixture"})
+            bridge = Bridge(settings, api)
+            self.addCleanup(bridge.store.close)
+            with bridge.store.db:
+                bridge.store.db.execute("INSERT INTO review_priority VALUES (?,?,?,?,?,?)",
+                                        (digest(["english", "first"]), "english", "old", "user_followup", 1, 2))
+            for chat, prompt in cases.items():
+                event = {"cwd": directory, "session_id": chat, "turn_id": "first"}
+                hook({**event, "hook_event_name": "UserPromptSubmit", "prompt": prompt}, settings)
+                hook({**event, "hook_event_name": "Stop", "last_assistant_message": "收到。"}, settings)
+            bridge.ingest()
+            bridge.idle_reviews()
+            bridge.idle_reviews()
+            self.assertCountEqual(requests, [{"handle": chat, "idle_flush": True}
+                                             for chat in ["audio", "research", "english"]])
+            signals = bridge.store.db.execute(
+                "SELECT chat FROM learning_signals WHERE kind='standing_preference'").fetchall()
+            self.assertCountEqual([row[0] for row in signals], ["audio", "research", "english"])
+
     def test_queued_automatic_reviews_wait_for_chat_to_settle_but_explicit_does_not(self):
         from unittest.mock import patch
 

@@ -13,7 +13,7 @@ from hermes_codex_learning.config import Settings
 from hermes_codex_learning.store import atomic_json, digest
 from hermes_codex_learning.updates import (UpdateError, Updater, assess_changes, catalog, exclusive,
                                           file_hash, review_gate, source_seal, version)
-from hermes_codex_learning.supervisor import Supervisor, restore, snapshot
+from hermes_codex_learning.supervisor import Supervisor, Worker, restore, snapshot
 from hermes_codex_learning.official_runtime import verify_update_target
 
 
@@ -286,6 +286,28 @@ class UpdateTests(unittest.TestCase):
                 bridge.rpc("skill_load", {"name": "fixture"})
         finally:
             bridge.store.close()
+
+    def test_worker_startup_uses_health_and_scoped_context_without_reading_history(self):
+        from hermes_codex_learning.daemon import Bridge
+
+        bridge = Bridge(self.settings, SimpleNamespace(version=1))
+        self.addCleanup(bridge.store.close)
+        self.assertFalse(bridge.rpc("worker_health", {})["ready"])
+        bridge.ready.set()
+        worker = Worker()
+        worker.settings = self.settings
+        worker.interpreter = Path(sys.executable)
+        worker.process = SimpleNamespace(pid=os.getpid(), poll=lambda: None)
+        calls = []
+
+        def rpc(settings, method, params=None, **kwargs):
+            calls.append((method, params))
+            self.assertIn(method, {"worker_health", "context"})
+            return bridge.rpc(method, params or {})
+
+        with patch("hermes_codex_learning.supervisor.request", side_effect=rpc):
+            worker.ready(timeout=1)
+        self.assertEqual(calls, [("worker_health", None), ("context", {"cwd": str(self.settings.project)})])
 
     def test_update_drain_finishes_current_review_without_starting_next(self):
         from hermes_codex_learning.daemon import Bridge

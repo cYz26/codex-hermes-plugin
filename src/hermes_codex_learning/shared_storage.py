@@ -326,6 +326,7 @@ def scoped_context(settings, store, snapshot, project, query):
         return name not in revoked and aliases.get(name) not in revoked
     value["skills"] = [item for item in value["skills"] if allowed(item["name"])]
     value["recommended_skills"] = [name for name in value["recommended_skills"] if allowed(name)]
+    value["trigger_matched_skills"] = [name for name in value["trigger_matched_skills"] if allowed(name)]
     value.update(memory_view(settings, store, project))
     value["version"] = digest({key: val for key, val in value.items() if key != "version"})
     value["summary"] = "\n".join(value["memories"].values())[:340]
