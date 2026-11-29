@@ -3,7 +3,9 @@
 左下是 Codex，右上是 Hermes。两段弧形箭头分别表示把任务经验交给 Hermes 学习，以及把学到的经验带回后续 Codex 任务。深靛蓝底让两枚标识在浅色和深色界面上都能看清。
 
 - [插件使用的 PNG](../../../assets/hermes-learning-icon.png)：256 × 256，圆角外透明。插件清单的 `logo` 和 `composerIcon` 引用同一份文件。
-- [蓝色项目图标](../../../assets/hermes-project-notification.png)用弧形箭头连接 Codex 和 Hermes，右下的文件夹表示项目范围。[紫色自进化图标](../../../assets/hermes-global-notification.png)用于全局共享和系统版本检查及更新，右下的小地球表示跨项目范围。[项目 SVG](../../../assets/hermes-project-notification.svg)和[全局 SVG](../../../assets/hermes-global-notification.svg)复用本目录源稿中的品牌标识，使用同源浏览器渲染为 256 × 256 PNG。
+- 项目通知以蓝色文件夹为主体。Codex 和 Hermes 并排放在文件夹内，回弯箭头指向 Codex，表示 Hermes 把经验带回当前项目。[项目 PNG](../../../assets/hermes-project-notification.png) · [项目 SVG](../../../assets/hermes-project-notification.svg)
+- 全局共享以琥珀色环形网络为主体。Codex 在下方，通过向上箭头连接 Hermes，环上的三个节点表示经验可供多个项目复用。系统版本检查及更新也使用这个发送方。[全局 PNG](../../../assets/hermes-global-notification.png) · [全局 SVG](../../../assets/hermes-global-notification.svg)
+- 两份通知 SVG 都引用本目录源稿中的品牌标识。通过同源 HTTP 在浏览器中打开 SVG，以透明背景导出 256 × 256 PNG。文件夹和节点环在 16px 和 32px 下提供轮廓差异。
 - macOS 安装器用系统 `sips`／`iconutil` 从各自的 PNG 创建 16–1024px 和 Retina 尺寸，再放入 App 的 `Contents/Resources/`。文件名带内容摘要，由 `CFBundleIconFile` 指定。
 - [SVG 源稿](./hermes-learning-icon.svg)：底板、箭头和 Hermes 头像是矢量；Codex 云形标识内嵌原始 PNG。
 
