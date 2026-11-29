@@ -38,6 +38,7 @@ def learning_policy(settings: Settings) -> dict:
     backend = sandbox_backend()
     return {
         "proactive": settings.proactive,
+        "codex_skill_hints": settings.codex_skill_hints,
         "checked_publication": settings.checked_publication,
         "quality_checks": settings.quality_checks,
         "retention_enabled": settings.retention_enabled,

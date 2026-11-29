@@ -182,9 +182,9 @@ class Bridge:
         if executor in CODEX_EXECUTORS and enriched.get("_ended_by") in TERMINAL_EVENTS:
             from .delivery import capture_observed_skill_reads
             capture_observed_skill_reads(self.store, enriched, self.settings)
-        from .scheduling import is_explicit_correction
+        from .scheduling import dialogue_priority
         if (self.settings.proactive and enriched["status"] == "incomplete" and enriched.get("_ended_by") == "Stop"
-                and is_explicit_correction(enriched.get("user"))):
+                and dialogue_priority(enriched.get("user"))):
             enriched={**enriched,"status":"completed","learning_basis":"dialogue_with_unresolved_execution",
                       "coverage":sorted(set(enriched.get("coverage",[])) | {"execution_results_unresolved"})}
         projected = observation(enriched)
@@ -1268,6 +1268,10 @@ class Bridge:
                 return PendingReviews(self.settings, store).list(params.get("cwd"), params.get("id"))
         if method == "capabilities":
             return {"build":self.build,"native":self.native_capabilities}
+        if method == "worker_health":
+            return {"build": self.build, "pid": os.getpid(), "ready": self.ready.is_set(),
+                    "learning_api": self.api.version, "source": str(self.settings.source),
+                    "python": sys.executable}
         if method == 'configure_curator':
             if not self.native_capabilities.get('skill_lifecycle'):
                 raise RuntimeError('Activate the verified native lifecycle patch first')

@@ -2,6 +2,8 @@
 
 Codex 接入层把同一聊天的初始目标、原先做法、用户追加要求和后续结果组织为有来源的复盘输入。Hermes 继续负责多轮复盘、Memory／Skills 写入和原生审核；自然表达的追加要求会进入改进候选，由复盘判断是否体现方法变化。用户无需额外说“记住”。
 
+开启 `learning.proactive` 时，已准入、已结束的首轮对话也可以触发优先复盘。例如用户明确说“以后除非我要求，否则……”时，进度中会记录 `standing_preference`，worker 通过原生 idle flush 请求复盘。是否写入、写到哪里以及是否发布，仍取决于证据和本次原生复盘的权限。
+
 ## 证据与预算
 
 原生 observation 已经累计同一 handle 的多轮记录。接入层按 intent 的 revision 截止点只读原生 journal，为请求、结论和工具交换标注证据引用，去除重复的补充请求／相同结论，并保留 observation 与来源回合的对应关系。用户请求时间优先来自已验证宿主记录；缺少时间时注明采集或 journal 到达顺序。迟到结论保留自己的 revision，不能被标成早先追加要求的前一结论。
@@ -64,6 +66,10 @@ MCP `learning_status` 同样接受 `cwd`、`chat`、`turn`、`limit` 和 `after_
 - 父上下文和复盘预算的覆盖缺口、worker 阶段与队列快照年龄。
 
 Hook 在 256 UTF-8 字节内优先放入至多三个完整技能名。召回按当前项目和发布范围筛选，再补充直接相关技能的双向关联。`offered_skills` 记录该回合由 hook 提供的技能名。`offered_versions` 给出当时可读取的正文版本，旧回合可能缺少该字段。按项目和聊天查状态时，`mcp_recommendations` 列出该回合保留的 MCP 召回记录。`context.skills[].artifact_version` 可传给 `skill_load`，确认读取的是召回时的版本。原生目录指纹仍由 `context.skills[].version` 提供。
+
+技能描述可用简短的 `Use when …`、`Use for …`、`适用于…` 或 `用于…` 写出适用任务，再写默认做法和例外。当前请求覆盖该条件中的有效词项（至少两项）时，`context` 优先返回该技能。Codex 的 `learning.codex_skill_hints=false` 使用原生目录发现，hook 只提供记忆。设为 `true` 时，hook 可以提示适用条件匹配的已收录技能。同样的提示和版本会去重。省略此项时沿用原有的未收录技能提示方式。
+
+对于可见的个人记忆，可将条目写成“适用任务，默认做法与例外”。提示优先展示与当前请求匹配的完整条目。条目超过字节预算时，提示会指向 `context` 中的全文。按回合查状态时，`recall.recommendation_recorded` 表示有无推荐记录，`trigger_matched_skills` 是命中适用条件的名称，`offered_skills` 是实际送给宿主的名称。`preference_delivery` 的 `full` 和 `lookup` 分别表示提示包含完整偏好或全文查询入口。旧记录可缺少这些细节。技能正文交付与后续应用另有回执。
 
 Codex 直接读取已发布的技能文件时，桥接层记录版本和正文交付。纯文本输出可通过发布文件的内容校验确认完整读取。摘录需要匹配文件内容和宿主的成功退出记录。同回合的测试结果仍作为该回合的执行证据。
 

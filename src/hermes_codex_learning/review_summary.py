@@ -20,10 +20,12 @@ SUMMARY_PROMPT = (
 )
 
 _PROJECT_MEMORY_PROMPT = (
-    "\n\nFor a user-declared standing convention or a durable fact specific to the source workspace, "
+    "\n\nFor a standing convention specific to this workspace or a durable fact about the source workspace, "
     "use the memory tool with target='memory'. That target writes the current project's MEMORY.md. "
     "Evaluate project memory independently of skill changes. Add a concise, grounded entry for a new "
-    "fact when warranted. USER.md is reserved for user preferences that apply across projects. "
+    "fact when warranted. For a personal default the user explicitly applies across projects, "
+    "start the USER.md entry with its task scope followed by a comma, then preserve the default and "
+    "current-task exceptions, when target='user' is available. "
     "Leave one-off instructions and transient task details out of both stores."
 )
 _PROJECT_SKILL_PROMPT = (

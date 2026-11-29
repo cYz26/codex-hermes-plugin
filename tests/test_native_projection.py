@@ -265,6 +265,110 @@ class NativeProjectionTests(unittest.TestCase):
         view = context_view(ctx, str(self.project), "现在codex+hermes这套框架，skills的发现架构方案如何对比权衡？")
         self.assertEqual(view["recommended_skills"][0], "learned-architecture-comparison")
 
+    def test_projected_skill_triggers_reach_the_prompt_before_planning(self):
+        self.settings = replace(self.settings, codex_skill_hints=True)
+        descriptions = {
+            "game-audio-staging": "Use when developing games. Stage or audit audio.",
+            "learned-game-package-research": "Use when researching games. Verify mechanics with evidence.",
+            "game-design-research": "找游戏灵感、核对参考原型与玩法出处、做改编。 Game research and adaptation.",
+            "invoice-export": "适用于发票导出。核对金额。",
+        }
+        catalog = [{"name": name, "description": desc, "version": "v1", "artifact_version": "body-1"}
+                   for name, desc in descriptions.items()]
+        cache = {
+            "version": "ctx-1", "skills": catalog, "checked_publication": True,
+            "native_projected_skills": list(descriptions),
+            "publications": {s["name"]: {"catalog_entry": s} for s in catalog},
+            "bridge_provenance": {"skills": {s["name"]: {"projects": [str(self.other)]} for s in catalog}},
+        }
+        atomic_json(self.settings.state / "context.json", cache)
+        def emit(event, turn, **fields):
+            return hook({"cwd": str(self.project), "session_id": "fresh", "turn_id": turn,
+                         "hook_event_name": event, **fields}, self.settings)
+
+        emit("SessionStart", "start")
+        cases = [
+            ("开发一个小游戏，跑通第一个可玩版本", "game-audio-staging"),
+            ("调研一下这款游戏的核心玩法和成长规则", "learned-game-package-research"),
+            ("那先按 1v1 阵容镜像做个能玩的原型吧，我想实际玩几局", "game-audio-staging"),
+            ("给我做一份发票导出", "invoice-export"),
+        ]
+        for i, (prompt, expected) in enumerate(cases):
+            with self.subTest(prompt=prompt):
+                turn = str(i)
+                text = emit("UserPromptSubmit", turn, prompt=prompt)["hookSpecificOutput"]["additionalContext"]
+                self.assertIn(expected, text)
+                self.assertLessEqual(len(text.encode()), self.settings.session_context_limit)
+                self.assertEqual(emit("UserPromptSubmit", turn, prompt=prompt), {})
+                self.assertEqual(emit("PostToolUse", turn, tool_name="Read", tool_input={}, tool_response={}), {})
+                receipt = self.store.get("recall-offer:" + digest(["fresh", turn]))
+                self.assertEqual(receipt["offered_versions"], {expected: ["body-1"]})
+
+        for i, prompt in enumerate(["做一个网页原型", "有哪些游戏？", "please use this in future"]):
+            turn = f"weak-{i}"
+            self.assertEqual(emit("UserPromptSubmit", turn, prompt=prompt), {})
+            receipt = self.store.get("recall-offer:" + digest(["fresh", turn]))
+            self.assertIsNotNone(receipt)
+            self.assertFalse(receipt["context_returned"])
+            self.assertEqual(receipt["offered_skills"], [])
+
+        # A catalog name retained for a private prompt cannot supply the
+        # missing subject of that original prompt's applicability clause.
+        private = replace(self.settings, data_policy={"enabled": True, "workflow_projection": True})
+        weak = {"cwd": str(self.project), "session_id": "workflow", "turn_id": "weak",
+                "hook_event_name": "UserPromptSubmit", "prompt": "帮我做一份调研 PRIVATE-SUBJECT"}
+        self.assertEqual(hook(weak, private), {})
+        weak_receipt = self.store.get("recall-offer:" + digest(["workflow", "weak"]))
+        self.assertIn("learned-game-package-research", weak_receipt["names"])
+        self.assertEqual(weak_receipt["trigger_matched_skills"], [])
+        self.assertNotIn("PRIVATE-SUBJECT", self.store.get("recall-query:workflow"))
+
+        # A native-discovery-only installation still ranks skills and records
+        # the distinction between a catalog match and a hint returned to Codex.
+        config = self.root / "bridge.json"
+        atomic_json(config, {"home": str(self.home), "project": str(self.project), "source": str(self.root),
+                             "python": "/usr/bin/python3", "capture_scope": "global", "checked_publication": True,
+                             "learning": {"codex_skill_hints": False}})
+        self.settings = Settings.load(config)
+        cache["native_projected_skills"] = []
+        atomic_json(self.settings.state / "context.json", cache)
+        prompt = "开发游戏，这一轮明确要求加上点击音效"
+        event = {"cwd": str(self.project), "session_id": "native-only", "turn_id": "request",
+                 "hook_event_name": "UserPromptSubmit", "prompt": prompt}
+        result = hook(event, self.settings)
+        self.assertNotIn("game-audio-staging", str(result))
+        receipt = self.store.get("recall-offer:" + digest(["native-only", "request"]))
+        self.assertEqual(receipt["trigger_matched_skills"], ["game-audio-staging"])
+        self.assertEqual(receipt["offered_skills"], [])
+
+    def test_native_only_hook_returns_the_complete_matching_profile_rule_or_a_lookup(self):
+        settings = replace(self.settings, codex_skill_hints=False)
+        audio = "游戏开发时，音效留到后期，除非本轮明确要求。"
+        research = "游戏调研时，" + "先核对证据，" * 20 + "新增操作范围须确认。"
+        local = "项目配置 " * 80
+        cache = {"version": "ctx", "memories": {"MEMORY.md": local, "USER.md": audio + "\n§\n" + research},
+                 "memory_scopes": {"USER.md": "user"},
+                 "bridge_provenance": {"memory": {digest(["MEMORY.md", local]): {"project": str(self.project)}}}}
+        atomic_json(settings.state / "context.json", cache)
+        def emit(event, turn, **fields):
+            return hook({"cwd": str(self.project), "session_id": "profile", "turn_id": turn,
+                         "hook_event_name": event, **fields}, settings)
+
+        initial = emit("SessionStart", "start")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("项目配置", initial)
+        self.assertNotIn(audio, initial)
+        plan = emit("UserPromptSubmit", "build", prompt="开发一个小游戏")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(audio, plan)
+        self.assertEqual(emit("PostToolUse", "build", tool_name="Read", tool_input={}, tool_response={}), {})
+        study = emit("UserPromptSubmit", "research", prompt="研究游戏的关卡")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("用户偏好见 hermes_learning.context", study)
+        self.assertLessEqual(len(study.encode()), settings.session_context_limit)
+        self.assertNotIn("先核对证据", study)
+        for turn, delivery in (("build", "full"), ("research", "lookup")):
+            receipt = self.store.get("recall-offer:" + digest(["profile", turn]))
+            self.assertEqual(receipt["preference_delivery"], delivery)
+        self.assertEqual(emit("UserPromptSubmit", "unrelated", prompt="开发网页，默认先做登录"), {})
+
     def test_native_file_reads_record_delivery_and_leave_test_attribution_to_explicit_feedback(self):
         version, pub = _write_artifact(self.home, "learned-csv-guard", "Always normalize BOM before header split")
         other_version, other_pub = _write_artifact(self.home, "learned-typography", "Choose legible glyphs")

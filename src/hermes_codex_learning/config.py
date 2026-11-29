@@ -61,6 +61,7 @@ class Settings:
     session_context_limit: int = 256
     claude_skills_dir: Path | None = None
     automatic_review_interval_seconds: float = 120
+    codex_skill_hints: bool | None = None
 
     def __post_init__(self):
         if self.shared_profile is not None or self.shared_client_id is not None:
@@ -72,6 +73,8 @@ class Settings:
         if any(not isinstance(value, bool) for value in (self.proactive,self.quality_checks,self.retention_enabled,
                                                        self.review_retry_enabled,self.native_skill_projection)):
             raise ValueError("Learning and retention switches must be booleans")
+        if self.codex_skill_hints is not None and not isinstance(self.codex_skill_hints, bool):
+            raise ValueError("learning.codex_skill_hints must be a boolean")
         if isinstance(self.review_retry_limit, bool) or not isinstance(self.review_retry_limit, int) or not 1 <= self.review_retry_limit <= 10:
             raise ValueError("Review retries must be bounded between one and ten")
         for value in (self.review_retry_delay, self.review_retry_max_delay):
@@ -269,6 +272,7 @@ class Settings:
             site_manifest=Path(data["updates"]["site_manifest"]).resolve() if data.get("updates", {}).get("site_manifest") else None,
             runtime_extras=tuple(data.get("runtime_extras", [])),
             proactive=data.get("learning", {}).get("proactive", False),
+            codex_skill_hints=data.get("learning", {}).get("codex_skill_hints"),
             quality_checks=data.get("learning", {}).get("quality_checks", False),
             retention_enabled=data.get("retention", {}).get("enabled", False),
             review_retry_enabled=data.get("learning", {}).get("retries", {}).get("enabled", True),

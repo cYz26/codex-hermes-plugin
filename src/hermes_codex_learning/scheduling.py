@@ -11,6 +11,11 @@ from .normalize import event_tool_state
 from .store import digest
 
 CORRECTION = re.compile(r"(?i)(?:correction[ \t]*[:：]|(?:更正|纠正)(?:一下)?[：:，,]|不对[，,：:]|应该改为)")
+STANDING_INSTRUCTION = re.compile(
+    r"(?:^|[，,]\s*)(?:以后|今后|从现在起)[^，,：:。！？\n]{0,32}?"
+    r"(?:除非|默认|一律|统一|请|总是|都(?:要|用|按|先|把|留)|时[，,]\s*(?:先|请|优先|主动))"
+    r"|^(?:from now on|for (?:all )?future (?:projects|tasks|sessions))\s*,?\s*"
+    r"(?:please|always|default|unless|use|keep|defer|leave|treat)\b", re.I)
 AUTOMATIC = {"native_threshold", "idle_flush"}
 REVIEW_REASONS = AUTOMATIC | {"retry"}
 SETTLE_SECONDS = 15
@@ -19,6 +24,32 @@ MAX_WAIT_SECONDS = 30 * 60
 
 def is_explicit_correction(prompt):
     return isinstance(prompt, str) and bool(CORRECTION.match(prompt[:65536].lstrip()))
+
+
+def dialogue_priority(prompt):
+    """A declaration schedules a review. The native reviewer decides what to save."""
+    if is_explicit_correction(prompt):
+        return "user_correction"
+    if not isinstance(prompt, str):
+        return None
+    fence = ""
+    for line in prompt[:65536].splitlines():
+        line = line.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        marker = re.match(r"^`{3,}|^~{3,}", line)
+        if marker:
+            fence = marker[0]
+            continue
+        if line.startswith((">", "#")):
+            continue
+        for sentence in re.findall(r"[^。！？.!?]+[。！？.!?]?", line):
+            text = sentence.strip()
+            if not text.rstrip("。.!！").endswith(("?", "？", "吗", "么")) and STANDING_INSTRUCTION.search(text):
+                return "standing_preference"
+    return None
 
 
 def record_dialogue_signals(payload: dict, store) -> None:
@@ -44,8 +75,9 @@ def enqueue(store, data: dict, handle: str, *, recovered_terminal=False):
     # The hook may belong to an older installed client. Base scheduling on the
     # observed text instead of the client's historical correction label.
     signals = set()
-    if is_explicit_correction(data.get("user")):
-        signals.add("user_correction")
+    dialogue = dialogue_priority(data.get("user"))
+    if dialogue:
+        signals.add(dialogue)
     if recovered_terminal:
         signals.add("terminal_evidence_recovered")
     if data["status"] == "completed" and same_test_recovered(store, data):
@@ -54,15 +86,19 @@ def enqueue(store, data: dict, handle: str, *, recovered_terminal=False):
         return
     # Dialogue lessons do not assert that unresolved tools succeeded. Execution
     # recovery still requires the real matching test result.
-    dialogue = "user_correction" in signals
     if data["status"] != "completed" or (not dialogue and any(
             tool["status"] in {"running", "unknown"} for tool in data["tools"].values())):
         return
     identity, revision = digest([source["chat"], source["turn"]]), digest(data)
     with store.db:
+        if dialogue == "standing_preference":
+            store.db.execute("INSERT OR IGNORE INTO learning_signals VALUES (?,?,?,?)",
+                             (source["chat"], source["turn"], dialogue, time.time()))
         store.db.execute("INSERT INTO review_priority VALUES (?,?,?,?,?,NULL) "
                          "ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,handle=excluded.handle,"
-                         "requested=CASE WHEN review_priority.revision=excluded.revision THEN requested ELSE NULL END",
+                         "reason=CASE WHEN review_priority.reason='user_followup' THEN excluded.reason ELSE reason END,"
+                         "requested=CASE WHEN review_priority.revision=excluded.revision "
+                         "AND review_priority.reason<>'user_followup' THEN requested ELSE NULL END",
                          (identity, handle, revision, ",".join(sorted(signals)), time.time()))
 
 
