@@ -30,9 +30,8 @@ class BridgeReviews:
         if not all(isinstance(path, str) and Path(path).is_absolute() for path in (python, bridge, settings)):
             raise ValueError("审批入口需要绝对的 Python、桥接脚本和配置路径")
         self.python, self.bridge, self.settings = python, bridge, settings
-        self.scope, self.client = scope, None
-        self.client_lock = threading.Lock()
-        self.publication_enabled = False
+        self.scope = scope
+        self.publication_enabled = True
         self.publication_first = False
 
     def command(self, args):
@@ -52,16 +51,8 @@ class BridgeReviews:
         return value
 
     def _client(self):
-        with self.client_lock:
-            if self.client is None:
-                status = self._run(["status"], self.bridge)
-                root = status.get("plugin_root")
-                if (status.get("approval_capabilities", {}).get("revision_checked_decisions") is not True
-                        or not isinstance(root, str) or not Path(root).is_absolute()):
-                    raise RuntimeError("当前学习服务没有启用审批入口，请先安装包含审批流程的版本")
-                self.publication_enabled = status["approval_capabilities"].get("publication_reviews") is True
-                self.client = str(Path(root) / "scripts/bridge")
-            return self.client
+        # The local LaunchAgent starts the worker from this bridge's plugin root.
+        return self.bridge
 
     def list(self):
         return self._run(["approvals", "list", "--cwd", self.scope], self._client())
@@ -112,10 +103,26 @@ class RemoteReviews(BridgeReviews):
         super().__init__(config.get("remote_python", "/usr/bin/python3"), config.get("bridge"),
                          config.get("settings"), scope)
         self.host = host
+        self.client = None
+        self.client_lock = threading.Lock()
+        self.publication_enabled = False
 
     def command(self, args):
         return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.host,
                 shlex.join([self.python, *args])]
+
+    def _client(self):
+        with self.client_lock:
+            if self.client is None:
+                status = self._run(["status"], self.bridge)
+                root = status.get("plugin_root")
+                capabilities = status.get("approval_capabilities", {})
+                if (capabilities.get("revision_checked_decisions") is not True
+                        or not isinstance(root, str) or not Path(root).is_absolute()):
+                    raise RuntimeError("当前学习服务没有启用审批入口，请先安装包含审批流程的版本")
+                self.publication_enabled = capabilities.get("publication_reviews") is True
+                self.client = str(Path(root) / "scripts/bridge")
+            return self.client
 
 
 def local_reviews(receipt: Path, home: Path):

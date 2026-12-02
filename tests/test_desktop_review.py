@@ -55,19 +55,18 @@ class DesktopReviewTests(unittest.TestCase):
                 python, "-I", "-B", "/bootstrap/scripts/serve.py", str(settings)]}))
 
             client = review.local_reviews(receipt, home)
-            status = {"plugin_root": "/active/plugin", "approval_capabilities": {"revision_checked_decisions": True}}
             answers = [SimpleNamespace(returncode=0, stdout=json.dumps(value)) for value in (
-                status, {"proposals": []}, {"state": "rejected"})]
+                {"proposals": []}, {"candidates": [], "decisions": []}, {"state": "rejected"})]
             with patch.object(review.subprocess, "run", side_effect=answers) as execute:
                 self.assertEqual(client.list()["proposals"], [])
+                self.assertEqual(client.publications()["candidates"], [])
                 self.assertEqual(client.decide("11111111", "a" * 64, "reject")["state"], "rejected")
-            common = [python, "-I", "-B"]
-            active = [*common, "/active/plugin/scripts/bridge", "approvals"]
+            common = [python, "-I", "-B", "/bootstrap/scripts/bridge"]
             config = ["--settings", str(settings)]
             self.assertEqual([call.args[0] for call in execute.call_args_list], [
-                [*common, "/bootstrap/scripts/bridge", "status", *config],
-                [*active, "list", "--cwd", scope, *config],
-                [*active, "reject", "--cwd", scope, "--id", "11111111", "--revision", "a" * 64, *config],
+                [*common, "approvals", "list", "--cwd", scope, *config],
+                [*common, "publication-review", "list", "--cwd", scope, *config],
+                [*common, "approvals", "reject", "--cwd", scope, "--id", "11111111", "--revision", "a" * 64, *config],
             ])
 
             outside = home / "unbound-receipt.json"
