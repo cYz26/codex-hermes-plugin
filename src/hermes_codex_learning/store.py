@@ -104,6 +104,7 @@ class Store:
             CREATE INDEX IF NOT EXISTS review_retries_due ON review_retries(state,due);
             CREATE INDEX IF NOT EXISTS events_pending ON events(delivered,created,id);
             CREATE INDEX IF NOT EXISTS events_chat_turn ON events(json_extract(payload,'$.session_id'),json_extract(payload,'$.turn_id'));
+            CREATE INDEX IF NOT EXISTS notices_created ON notices(created);
             CREATE INDEX IF NOT EXISTS turns_recovery ON turns(observed_revision,activity);
             CREATE INDEX IF NOT EXISTS latest_turns_activity ON latest_turns(activity);
             CREATE INDEX IF NOT EXISTS turns_open_activity ON turns(activity)

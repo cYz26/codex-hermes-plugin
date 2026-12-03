@@ -49,6 +49,10 @@ hooks 不调用模型。`capture.py` 先确定真实 cwd 对应的 Git 根目录
 
 `notices.py` 管理独立的持久通知队列，按 scope 查询并为各 consumer 保存 sent／read 状态。通知不进入 MCP 或 hook 的模型上下文。macOS 回执窗口和 SSH 接收器使用相同回执结构，sent 表示系统接受，read 表示明细窗口被打开。
 
+即时提醒用于明确待审批、复盘结果需人工核对、重试阻塞或耗尽，以及升级需要确认或发生回滚。发送前会再次核对审批是否仍待处理。常规复盘、技能共享、自动重试进度和普通升级记录进入日报。已归档的回执仍可打开。
+
+学习 worker 每天 09:30 将前一日活动写入学习 home 下的 `reports/self-evolution/YYYY-MM-DD.md`，并更新同目录的 `latest.md`。日报在本地生成，重启后补齐到期日期。默认采用宿主本地时区，可用 `notification_digest.timezone` 指定 IANA 时区，或将 `notification_digest.enabled` 设为 `false` 关闭日报。
+
 ```sh
 python3 -B scripts/check_release.py
 scripts/bridge --help

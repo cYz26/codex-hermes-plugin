@@ -23,7 +23,8 @@ class NotificationTests(unittest.TestCase):
             (pending / "11111111.json").write_text('{"id":"11111111"}')
             fact = {"tool": "memory", "target": "memory", "result": {"pending_id": "11111111"}}
             event = {"id": "review-1", "kind": "review.finished", "project": str(project),
-                     "run_status": "failed", "staged": [fact, fact], "receipt": "Original review receipt"}
+                     "run_status": "failed", "staged": [fact, fact], "receipt": "Original review receipt",
+                     "retry": {"state": "blocked", "reason": "non_transient"}}
 
             bridge.emit(event)
             bridge.emit({**event, "staged": []})  # Replaying an attempt keeps its first notice.
@@ -77,7 +78,7 @@ class NotificationTests(unittest.TestCase):
             self.assertFalse(items[0]["project_approval"])
             self.assertIn("/skills pending", items[0]["text"])
 
-    def test_approval_banner_and_review_summary_keep_their_own_content(self):
+    def test_success_with_a_proposal_sends_only_the_approval_and_keeps_the_review_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             bridge = Bridge(Settings(root, root, root, Path(sys.executable)), object())
@@ -98,14 +99,45 @@ class NotificationTests(unittest.TestCase):
 
             queue = NoticeQueue(bridge.settings.state)
             self.addCleanup(queue.close)
-            reminder, review = queue.sync("fixture")["items"]
-            self.assertIn("1 项变更生效", review["summary"])
-            self.assertNotIn("待审批", review["summary"])
-            self.assertIn("等待批准", review["text"])
-            self.assertIn("拟写入的内容\nproposed fixture", review["text"])
+            reminder, = queue.sync("fixture")["items"]
+            saved = bridge.store.db.execute("SELECT payload FROM notices WHERE id='review-3'").fetchone()[0]
+            review = json.loads(saved)
+            self.assertIn("1 项变更生效", review["message"])
+            self.assertIn("等待批准", review["receipt"])
+            self.assertIn("拟写入的内容\nproposed fixture", review["receipt"])
             self.assertIn("1 项记忆提案、1 项用户档案提案待审批", reminder["summary"])
             self.assertIn("/memory pending", reminder["text"])
             self.assertNotIn("proposed fixture", reminder["text"])
+            with patch("hermes_codex_learning.daemon.sys.platform", "darwin"), \
+                 patch("hermes_codex_learning.daemon.macos_notification", return_value={"dispatched": True}) as post:
+                bridge.notifications()
+            self.assertEqual([call.args[1]["kind"] for call in post.call_args_list], ["approval.required"])
+
+    def test_resolved_proposal_stays_in_history_and_does_not_delay_new_approvals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            settings = Settings(root, root, root, Path(sys.executable), notifications=True)
+            bridge = Bridge(settings, object())
+            self.addCleanup(bridge.store.close)
+            pending = root / "pending" / "memory"
+            pending.mkdir(parents=True)
+            for identifier in ("11111111", "22222222"):
+                (pending / (identifier + ".json")).write_text("{}")
+                bridge.emit({"id": identifier, "kind": "review.finished", "project": str(root),
+                             "run_status": "completed",
+                             "staged": [{"tool": "memory", "result": {"pending_id": identifier}}]})
+            (pending / "11111111.json").unlink()
+
+            queue = NoticeQueue(settings.state, settings=settings)
+            self.addCleanup(queue.close)
+            expected = ["22222222:approval"]
+            self.assertEqual([item["id"] for item in queue.poll("desktop", limit=1)], expected)
+            self.assertEqual([item["id"] for item in queue.sync("desktop", limit=1)["items"]], expected)
+            self.assertEqual(queue.detail("11111111:approval", str(root))["kind"], "approval.required")
+            with patch("hermes_codex_learning.daemon.sys.platform", "darwin"), \
+                 patch("hermes_codex_learning.daemon.macos_notification", return_value={"dispatched": True}) as post:
+                bridge.notifications()
+            self.assertEqual([call.args[1]["id"] for call in post.call_args_list], expected)
 
     @unittest.skipIf(sys.platform == "darwin", "Non-macOS service behavior")
     def test_non_macos_never_dispatches_osascript_even_with_legacy_notifications_enabled(self):

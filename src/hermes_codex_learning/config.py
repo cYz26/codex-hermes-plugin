@@ -7,6 +7,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 NETWORK_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                               "http_proxy", "https_proxy", "all_proxy", "no_proxy"})
@@ -62,6 +63,8 @@ class Settings:
     claude_skills_dir: Path | None = None
     automatic_review_interval_seconds: float = 120
     codex_skill_hints: bool | None = None
+    notification_digest_enabled: bool = True
+    notification_digest_timezone: str | None = None
 
     def __post_init__(self):
         if self.shared_profile is not None or self.shared_client_id is not None:
@@ -75,6 +78,13 @@ class Settings:
             raise ValueError("Learning and retention switches must be booleans")
         if self.codex_skill_hints is not None and not isinstance(self.codex_skill_hints, bool):
             raise ValueError("learning.codex_skill_hints must be a boolean")
+        if not isinstance(self.notification_digest_enabled, bool):
+            raise ValueError("notification_digest.enabled must be a boolean")
+        if self.notification_digest_timezone is not None:
+            try:
+                ZoneInfo(self.notification_digest_timezone)
+            except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+                raise ValueError("notification_digest.timezone must be an IANA timezone") from exc
         if isinstance(self.review_retry_limit, bool) or not isinstance(self.review_retry_limit, int) or not 1 <= self.review_retry_limit <= 10:
             raise ValueError("Review retries must be bounded between one and ten")
         for value in (self.review_retry_delay, self.review_retry_max_delay):
@@ -223,6 +233,9 @@ class Settings:
         data = json.loads(config.read_text())
         shared = data.get("shared_learning") or {}
         projection = data.get("projection") or {}
+        notification_digest = data.get("notification_digest", {})
+        if not isinstance(notification_digest, dict):
+            raise ValueError("notification_digest configuration must be an object")
         if not isinstance(projection, dict):
             raise ValueError("projection configuration must be an object")
         projection_enabled = projection.get("enabled", True)
@@ -295,4 +308,6 @@ class Settings:
             session_context_limit=int(data.get("hook", {}).get("session_context_limit", 256)),
             claude_skills_dir=Path(projection["claude_skills_dir"]).expanduser() if projection.get("claude_skills_dir") else None,
             automatic_review_interval_seconds=data.get("learning", {}).get("automatic_review_interval_seconds", 120),
+            notification_digest_enabled=notification_digest.get("enabled", True),
+            notification_digest_timezone=notification_digest.get("timezone"),
         )

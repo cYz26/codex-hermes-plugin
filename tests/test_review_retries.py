@@ -436,7 +436,8 @@ fixture.bridge(review_timeout_seconds=1).reviews()
         self.assertIn("自动重试", notices[0]["message"])
         self.assertIn("重试完成", notices[-1]["message"])
         from hermes_codex_learning.notify import should_notify
-        self.assertTrue(should_notify(notices[-1]))
+        self.assertFalse(should_notify(notices[0]))
+        self.assertFalse(should_notify(notices[-1]))
         self.now = 2000.0
         bridge.reviews()
         self.assertEqual(len(self.service.runtime.reviews), 2)

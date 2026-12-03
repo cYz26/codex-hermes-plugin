@@ -218,7 +218,7 @@ class ReviewReceiptTests(unittest.TestCase):
         self.assertIn("状态简述", receipt)
         self.assertIn("复盘：完成", receipt)
         self.assertIn("写入：1 项变更已生效", receipt)
-        self.assertIn("技能共享：尚未确认", receipt)
+        self.assertIn("技能共享：以发布检查记录为准", receipt)
         self.assertIn("后续任务验证：尚未确认", receipt)
         self.assertLess(receipt.index("复盘简述"), receipt.index("匹配的原文"))
         self.assertLess(receipt.index("状态简述"), receipt.index("匹配的原文"))

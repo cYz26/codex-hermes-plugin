@@ -67,7 +67,7 @@ python3 -B -m pm.build_env --source . --out /absolute/learning/runtime --group d
 python3 -B scripts/bridge launchd --settings /absolute/learning/pilot/bridge.json --start
 ```
 
-可选运行 `scripts/bridge install-notifier` 安装 **Hermes 学习**（蓝色文件夹）和 **Hermes 全局共享**（琥珀色节点环）。两个图标都带有 Codex 和 Hermes 标识，发送方在系统设置中分别管理。待审批使用系统提示音，普通回执保持静音。交互详见[待审批通知](./PENDING-REVIEWS.zh-CN.md#mac-桌面入口)。
+可选运行 `scripts/bridge install-notifier` 安装 **Hermes 学习**（蓝色文件夹）和 **Hermes 全局共享**（琥珀色节点环）。两个图标都带有 Codex 和 Hermes 标识，发送方在系统设置中分别管理。待审批使用系统提示音，其余重要提醒以静音横幅显示。交互详见[待审批通知](./PENDING-REVIEWS.zh-CN.md#mac-桌面入口)。
 
 从初版全局发送方 `com.cy.hermes-learning-global-receipts` 升级时，为新版「Hermes 全局共享」单独允许通知。旧发送方保留用于打开历史回执。更新学习服务后再升级通知 App。
 

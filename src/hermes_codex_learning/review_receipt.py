@@ -167,7 +167,7 @@ def _status_lines(event):
             lines.append(f"{label}：{len(event[key])} {unit}")
     if any(fact.get("tool") == "skill_manage" for key in ("applied", "staged", "uncertain")
            for fact in event.get(key, []) if isinstance(fact, dict)):
-        lines.append("技能共享：尚未确认，检查结果另行通知")
+        lines.append("技能共享：以发布检查记录为准")
     lines.append("后续任务验证：尚未确认")
     return lines
 

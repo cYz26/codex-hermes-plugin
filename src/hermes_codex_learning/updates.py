@@ -766,10 +766,10 @@ class Updater:
         detail = {key: result[key] for key in ("state", "tag", "latest", "reason", "assessment", "error") if key in result}
         store = Store(self.settings.state)
         try:
-            store.notice({"id": "update:" + identity, "kind": "update.notice", "message": summaries[state],
-                          "receipt": summaries[state] + "\n\n" + json.dumps(detail, ensure_ascii=False, indent=2)})
+            event = store.notice({"id": "update:" + identity, "kind": "update.notice", "update_state": state,
+                                  "message": summaries[state],
+                                  "receipt": summaries[state] + "\n\n" + json.dumps(detail, ensure_ascii=False, indent=2)})
             from .notices import publish
-            publish(self.settings, {"id": "update:" + identity, "kind": "update.notice", "message": summaries[state],
-                                   "receipt": summaries[state] + "\n" + json.dumps(detail, ensure_ascii=False, indent=2)})
+            publish(self.settings, event)
         finally:
             store.close()

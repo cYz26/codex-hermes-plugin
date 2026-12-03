@@ -107,7 +107,7 @@ class PublicationReviewTests(unittest.TestCase):
             self.review_action('file', cwd=foreign, **params)
         with self.assertRaises(ValueError):
             self.review_action('file', **{**params, 'file': '../../private.txt'})
-        queue = NoticeQueue(self.settings.state)
+        queue = NoticeQueue(self.settings.state, settings=self.settings)
         self.addCleanup(queue.close)
         notice, = queue.sync('test')['items']
         self.assertEqual((notice['kind'], notice['approval_subject'], notice['scope']),
@@ -116,6 +116,10 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertIn('通用技能待审', notice['summary'])
         self.assertNotIn('Reusable checks.', json.dumps(notice))
         self.assertIsNone(self.bridge.store.get('publication-reviews-v1'))
+        with patch('hermes_codex_learning.native_reads.skill', return_value=self.value):
+            self.review_action('keep_project', name='portable', revision=candidate['revision'])
+        self.assertEqual(queue.sync('reconnected')['items'], [])
+        self.assertEqual(queue.detail(notice['id'], str(self.root))['approval_subject'], 'publication')
 
     def test_keep_new_revision_preserves_last_shared_copy_and_new_changes_return_to_review(self):
         self.add_resources('v2', **{'SKILL.md': self.value['content'], 'references/old.md': 'Old reference'})

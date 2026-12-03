@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import socketserver
 import threading
@@ -18,7 +19,9 @@ from .delegation import exclude_internal, register_delegation, task_input
 from .knowledge import context_view, memory_entries, reconcile
 from .learning_health import native_policy, record_capacity_refusal, snapshot as learning_health
 from .normalize import CODEX_EXECUTORS, TERMINAL_EVENTS, close_claude_turns, end_without_stop, merge_event, observation
-from .notify import approval_notice, macos_notification, message, notification_events, should_notify
+from .notify import (
+    APPROVAL_REQUIRED, approval_is_pending, approval_notice, macos_notification, message, notification_events,
+)
 from .publication_guardian import PublicationGuardian
 from .review_deadline import run_review
 from .review_receipt import ReviewWrites, receipt_text
@@ -63,7 +66,7 @@ class Bridge:
         if reminder:
             event = {**event, "approval_notice": reminder}
         event = {**event, "message": message(event)}
-        if calls is not None and (reminder or should_notify(event)):
+        if calls is not None:
             event["receipt"] = receipt_text(event, calls, event["finished_at"], started_at=event["started_at"])
         from .notices import publish
         publish(self.settings, self.store.notice(event))
@@ -1101,14 +1104,8 @@ class Bridge:
             return
         for event in self.store.consume("os-notification", 20):
             for notice in notification_events(event):
-                if notice.get('approval_subject') == 'publication':
-                    from .publication_review import pending
-                    name = notice["name"]
-                    current = self.store.get("publication-decisions", {}).get(name, {})
-                    matches = current.get("review_notice") == notice["id"]
-                    if not any(matches or digest(candidate) == notice.get('review_candidate') for candidate, *_ in pending(
-                            self.settings, self.store, notice['project'], name=name)):
-                        continue
+                if notice["kind"] == APPROVAL_REQUIRED and not approval_is_pending(self.settings, self.store, notice):
+                    continue
                 result = macos_notification(self.settings.state, notice)
                 self.store.set("notification:" + notice["id"], result)
 
@@ -1138,6 +1135,7 @@ class Bridge:
         last_completion_scan = float("-inf")
         last_context_recovery = float("-inf")
         last_maintenance = float("-inf")
+        last_digest_check = float("-inf")
         while not self.stop.is_set():
             if self.drain.is_set():
                 break
@@ -1199,6 +1197,16 @@ class Bridge:
                     self.store.set("state", "idle")
                 self.store.set("loop-progress",{**self.store.get("loop-progress",{}),"phase":"idle","updated_at":time.time()})
                 self.notifications()
+                if self.settings.notification_digest_enabled and time.monotonic() - last_digest_check >= 60:
+                    from .notification_digest import write_due
+                    last_digest_check = time.monotonic()
+                    try:
+                        write_due(self.settings, self.store)
+                    except (OSError, sqlite3.Error) as exc:
+                        self.store.set("notification-digest:error", f"{type(exc).__name__}: {exc}")
+                    else:
+                        if self.store.get("notification-digest:error"):
+                            self.store.set("notification-digest:error", None)
                 if self.store.get("retention-request") or (self.settings.retention_enabled and
                         time.time() - self.store.get("retention:last", {}).get("at", 0) >= 86400):
                     from .retention import run as retain

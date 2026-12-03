@@ -24,7 +24,8 @@ class NoticeSyncTests(unittest.TestCase):
                     return queue.sync(client.consumer, after=body['after'], acknowledgements=body['acks'])
                 self.fail('Unexpected legacy operation: ' + action)
             def add(identifier):
-                queue.publish(dict(id=identifier, kind='update.notice', message='Synthetic notice', receipt=identifier))
+                queue.publish(dict(id=identifier, kind='update.notice', update_state='rolled_back',
+                                   message='Synthetic notice', receipt=identifier))
             try:
                 for i in range(20):
                     add(str(i))
@@ -49,7 +50,8 @@ class NoticeSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             queue = NoticeQueue(Path(directory))
             try:
-                queue.publish(dict(id='n', kind='update.notice', message='fixture', receipt='fixture'))
+                queue.publish(dict(id='n', kind='update.notice', update_state='plan_required',
+                                   message='fixture', receipt='fixture'))
                 first = queue.sync('desktop', after=0)
                 self.assertEqual(first['items'][0]['text'], 'fixture')
                 bad = [{'id':'n', 'scope':'wrong', 'stage':'sent'}]

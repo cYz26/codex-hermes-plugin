@@ -9,8 +9,8 @@ from hermes_codex_learning.capture import hook
 from hermes_codex_learning.config import Settings
 from hermes_codex_learning.notices import NoticeQueue, entities
 from hermes_codex_learning.macos_bundle import APP_EXECUTABLE, APP_ID, GLOBAL_APP_ID, global_notifier_app
-from hermes_codex_learning.notify import macos_notification, message, persist_receipt
-from hermes_codex_learning.store import atomic_json
+from hermes_codex_learning.notify import macos_notification, message, notification_scope, persist_receipt
+from hermes_codex_learning.store import Store, atomic_json
 
 
 class NoticeTests(unittest.TestCase):
@@ -32,9 +32,17 @@ class NoticeTests(unittest.TestCase):
     def test_skill_files_count_as_one_entity(self):
         self.assertEqual(entities(self.event()["applied"]), ["skill:portable"])
 
+    def test_legacy_memory_writes_are_counted_by_distinct_content(self):
+        write = {"tool": "memory", "operation": {"target": "memory", "content": "Fixture"}}
+        self.assertEqual(len(entities([write, write])), 1)
+
+    def important_event(self):
+        return {**self.event(), "uncertain": [{"tool": "memory"}]}
+
     def test_disconnect_replays_until_sent_and_restart_does_not_repeat(self):
-        self.queue.publish(self.event())
+        self.queue.publish(self.important_event())
         first = self.queue.poll("desktop")
+        self.assertEqual(len(first), 1)
         self.assertEqual(first, self.queue.poll("desktop"))
         self.queue.acknowledge("desktop", "review-1", "/work/a", "sent")
         self.assertEqual(self.queue.poll("desktop"), [])
@@ -45,7 +53,7 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(self.queue.acknowledge("desktop", "review-1", "/work/a", "read")["visibility"], "opened")
 
     def test_private_receipt_requires_its_workspace(self):
-        self.queue.publish(self.event())
+        self.queue.publish(self.important_event())
         with self.assertRaises(PermissionError):
             self.queue.detail("review-1", "/work/b")
         self.assertEqual(self.queue.detail("review-1", "/work/a")["text"], "PRIVATE-NOTICE-BODY")
@@ -57,7 +65,7 @@ class NoticeTests(unittest.TestCase):
         hook(event, settings)  # Initial business recall has its own delivery cursor.
         before = hook(event, settings)
         cached = (settings.state / "context.json").read_bytes()
-        self.queue.publish(self.event())
+        self.queue.publish(self.important_event())
         self.queue.detail("review-1", "/work/a")
         after = hook(event, settings)
         self.assertEqual(before, after)
@@ -65,7 +73,7 @@ class NoticeTests(unittest.TestCase):
         self.assertNotIn("PRIVATE-NOTICE-BODY", str(after))
 
     def test_review_explanation_reaches_both_ssh_protocols_with_legacy_fields(self):
-        event = {**self.event(), "review_summary": "本轮依据回归结果补充了接口检查步骤。"}
+        event = {**self.important_event(), "review_summary": "本轮依据回归结果补充了接口检查步骤。"}
         event.pop("receipt")
         event["message"] = message(event)
         self.queue.publish(event)
@@ -82,7 +90,7 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(item["presentation"], detail["presentation"])
         banner = item["presentation"]
         self.assertEqual((banner["title"], banner["subtitle"], banner["body"], banner["tone"]),
-                         ("已生效 1 项", "a", event["review_summary"], "success"))
+                         ("已生效 1 项", "a", event["review_summary"], "warning"))
         self.assertIn("技能 portable", banner["sections"][1]["text"])
 
     def test_review_presentations_separate_partial_effects_and_retry_states(self):
@@ -129,11 +137,16 @@ class NoticeTests(unittest.TestCase):
             ("system-update", "update.notice", None, None, "system", "system"),
         ):
             with self.subTest(identifier=identifier):
-                event = {**self.event(), "id": identifier, "kind": kind, "project": source, "name": "portable"}
+                event = {**self.important_event(), "id": identifier, "kind": kind, "project": source,
+                         "name": "portable", "update_state": "rolled_back"}
                 if kind == APPROVAL_REQUIRED:
                     event.update(pending_entities=["fixture"], project_approval=True, approval_subject=subject)
+                self.assertEqual(notification_scope(event), display)
                 self.queue.publish(event)
-                item = next(item for item in self.queue.sync("desktop")["items"] if item["id"] == identifier)
+                item = next((item for item in self.queue.sync("desktop")["items"] if item["id"] == identifier), None)
+                if kind in {"publication.pending", "publication.applied"}:
+                    self.assertIsNone(item)
+                    continue
                 self.assertEqual((item["kind"], item["notification_scope"], item["scope"]), (kind, display, access))
                 detail = self.queue.detail(identifier, access)
                 self.assertEqual((detail["notification_scope"], detail.get("approval_subject")), (display, subject))
@@ -198,3 +211,47 @@ class NoticeTests(unittest.TestCase):
         event["applied"] = []
         self.queue.publish(event)
         self.assertEqual(self.queue.poll("desktop"), [])
+
+    def test_only_actionable_updates_and_review_outcomes_are_delivered(self):
+        events = [
+            dict(id="ordinary-review", kind="review.finished", run_status="completed", applied_entities=["skill:portable"]),
+            dict(id="automatic-retry", kind="review.retry_scheduled", run_status="failed",
+                 retry=dict(state="waiting", next_retry_at=2_000_000_000)),
+            dict(id="recovered", kind="review.finished", run_status="completed", retry=dict(state="completed", retry_index=1)),
+            dict(id="auto-failover", kind="review.finished", run_status="failed", retry=dict(state="blocked"),
+                 model_failover={"target_model": "fixture"}),
+            dict(id="ordinary-upgrade", kind="update.notice", update_state="committed"),
+            dict(id="check-failure", kind="update.notice", update_state="check_failed"),
+            dict(id="review-blocked", kind="review.finished", run_status="failed", retry=dict(state="blocked")),
+            dict(id="retries-exhausted", kind="review.retry_scheduled", run_status="failed", retry=dict(state="exhausted")),
+            dict(id="unconfirmed", kind="review.finished", run_status="unknown"),
+            dict(id="upgrade-review", kind="update.notice", update_state="plan_required"),
+            dict(id="upgrade-rollback", kind="update.notice", update_state="rolled_back"),
+        ]
+        for event in events:
+            self.queue.publish({**event, "message": event["id"], "receipt": event["id"]})
+        expected = ["review-blocked", "retries-exhausted", "unconfirmed", "upgrade-review", "upgrade-rollback"]
+        self.assertEqual([item["id"] for item in self.queue.sync("desktop")["items"]], expected)
+        self.assertCountEqual([item["id"] for item in self.queue.poll("desktop")], expected)
+
+    def test_upgrade_filters_the_legacy_backlog_and_preserves_historical_details(self):
+        history = Store(self.queue.state)
+        self.addCleanup(history.close)
+        routine = self.event()
+        important = {"id": "legacy-rollback", "kind": "update.notice", "message": "Rollback",
+                     "receipt": 'Rollback\n\n{"state":"rolled_back"}'}
+        for event in (routine, important):
+            history.notice(event)
+            with self.queue.db:
+                self.queue._publish(event)
+        with self.queue.db:
+            self.queue.db.execute("UPDATE notices SET payload=json_remove(payload,'$.immediate')")
+            self.queue.db.execute("PRAGMA user_version=2")
+
+        self.queue.close()
+        self.queue = NoticeQueue(self.root / "bridge")
+        self.assertEqual([item["id"] for item in self.queue.poll("desktop", limit=1)], ["legacy-rollback"])
+        first = self.queue.sync("desktop", limit=1)
+        self.assertEqual([item["id"] for item in first["items"]], ["legacy-rollback"])
+        self.assertEqual(self.queue.sync("desktop", after=first["cursor"])["items"], [])
+        self.assertEqual(self.queue.detail(routine["id"], routine["project"])["text"], routine["receipt"])

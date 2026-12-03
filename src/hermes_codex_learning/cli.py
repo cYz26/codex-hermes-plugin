@@ -361,7 +361,8 @@ def main() -> int:
             return 2
     if args.command == "notices":
         from .notices import NoticeQueue
-        queue = NoticeQueue(Settings.load(args.settings).state)
+        settings = Settings.load(args.settings)
+        queue = NoticeQueue(settings.state, settings=settings)
         try:
             if args.notice_action == "poll":
                 result = queue.poll(args.consumer, args.scope)

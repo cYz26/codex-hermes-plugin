@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import plistlib
 import subprocess
 import time
 from pathlib import Path
 
-from .approvals import pending_proposal_id
+from .approvals import ID_PATTERN, pending_proposal_id
 from .notice_presentation import notice_presentation
 from .review_input import BUDGET_EXHAUSTED
 from .review_receipt import receipt_text
@@ -15,6 +16,8 @@ from .macos_bundle import (APP_ID, APP_EXECUTABLE, GLOBAL_APP_ID, LEGACY_GLOBAL_
                            global_notifier_app, installed_legacy_project_notifier, notifier_app)
 
 APPROVAL_REQUIRED = "approval.required"
+IMPORTANT_UPDATE_STATES = frozenset({"plan_required", "mechanism_review_required", "unknown", "rolled_back"})
+PROPOSAL_DIRECTORIES = {"memory": "memory", "user": "memory", "skills": "skills"}
 
 
 def notification_scope(event: dict) -> str:
@@ -22,6 +25,11 @@ def notification_scope(event: dict) -> str:
             or (event["kind"] == APPROVAL_REQUIRED and event.get("approval_subject") == "publication")):
         return "global"
     return "project" if event.get("project") else "system"
+
+
+def _pending_file(home: Path, target: str, identifier: str) -> bool:
+    path = home / "pending" / PROPOSAL_DIRECTORIES[target] / (identifier + ".json")
+    return not path.is_symlink() and path.is_file()
 
 
 def approval_notice(settings, event: dict) -> dict | None:
@@ -36,11 +44,9 @@ def approval_notice(settings, event: dict) -> dict | None:
         if not identifier or fact.get("tool") not in ("memory", "skill_manage"):
             continue
         subsystem = "memory" if fact["tool"] == "memory" else "skills"
-        path = settings.home / "pending" / subsystem / (identifier + ".json")
-        if path.is_symlink() or not path.is_file():
-            continue
         target = "user" if subsystem == "memory" and fact.get("target") == "user" else subsystem
-        proposals[target].add(identifier)
+        if _pending_file(settings.home, target, identifier):
+            proposals[target].add(identifier)
 
     counts, details, entities = [], [], []
     for target, label, instruction in (
@@ -62,14 +68,55 @@ def approval_notice(settings, event: dict) -> dict | None:
             "pending_entities": entities, "project_approval": bool(proposals["memory"])}
 
 
+def approval_is_pending(settings, store, notice: dict) -> bool:
+    project = notice.get("project") or notice.get("scope")
+    if not project or settings.project_for(project) != project:
+        return False
+    proposals = [entity.partition(":") for entity in notice.get("pending_entities", []) if isinstance(entity, str)]
+    if notice.get("approval_subject") == "publication":
+        from .publication_review import pending
+
+        name = next((identifier for target, _, identifier in proposals if target == "publication"), None)
+        if not name:
+            return False
+        current = store.get("publication-decisions", {}).get(name, {})
+        matches = current.get("review_notice") == notice["id"]
+        return any(matches or digest(candidate) == notice.get("review_candidate")
+                   for candidate, *_ in pending(settings, store, project, name=name))
+    return any(target in PROPOSAL_DIRECTORIES and ID_PATTERN.fullmatch(identifier)
+               and _pending_file(settings.home, target, identifier) for target, _, identifier in proposals)
+
+
+def update_notice_state(event: dict) -> str | None:
+    state = event.get("update_state")
+    if isinstance(state, str):
+        return state
+    # Older updater events recorded the structured state in the receipt.
+    _, _, detail = (event.get("receipt") or "").partition("\n")
+    if detail:
+        try:
+            result = json.loads(detail)
+        except ValueError:
+            return None
+        if isinstance(result, dict):
+            state = result.get("state")
+            if isinstance(state, str):
+                return state
+    return None
+
+
 def should_notify(event: dict) -> bool:
-    if event["kind"] in {APPROVAL_REQUIRED, "update.notice", "publication.applied", "publication.pending", "review.retry_scheduled"}:
+    kind = event.get("kind")
+    if kind == APPROVAL_REQUIRED:
         return True
-    return event["kind"] == "review.finished" and bool(
-        event.get("applied_entities", event.get("applied")) or event.get("run_status") != "completed"
-        or (event.get("refused") if event.get("approval_notice") else event.get("staged"))
-        or (event.get("retry") or {}).get("retry_index")
-    )
+    if kind == "update.notice":
+        return update_notice_state(event) in IMPORTANT_UPDATE_STATES
+    if kind in {"review.finished", "review.retry_scheduled"}:
+        if event.get("uncertain") or event.get("run_status") == "unknown":
+            return True
+        retry = event.get("retry") or {}
+        return retry.get("state") in {"blocked", "exhausted"} and not event.get("model_failover")
+    return False
 
 
 def notification_events(event: dict):
