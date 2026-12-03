@@ -1,0 +1,62 @@
+{
+  "upstream": "https://github.com/NousResearch/hermes-agent.git",
+  "tag": "v0.23.6",
+  "base_commit": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
+  "patch_sha256": "2bc0f5f289570bd0f4926f8d735e2ab71f47d05cda3c0df8e7608b093fe8ab7e",
+  "replay_matches_working_source": true,
+  "files": {
+    "agent/background_review.py": "5c84e6901f24c2e5e15e3068b535519bf0f56960f981b5190a7cfb326ea805c4",
+    "agent/codex_runtime.py": "18b73b77f5b260dd53ec8f77a5c6dd1d2be553bf5fc36729ee371853d269e96a",
+    "agent/learning_api.py": "0ab0b488a268e14b83385c8e4c5af410337db8034bb31ef1f66aeb9c8699ccf8",
+    "agent/learning_artifacts.py": "b7d6d3a95fa4310fadb78bd45dfb58e89b08d27d651678c52f437d25f4ac51f7",
+    "agent/learning_maintenance.py": "0a2ade7b4b5d55d1771fa2aea8022c8bff77329bb4f6eb19a4045ba490bee41a",
+    "agent/learning_policy.py": "261d9e0ea1d5e09dc36687b931f8a8982fd95a911c5d32c11a7d674c8d6e67be",
+    "agent/learning_results.py": "b7f72d16f0244e827b3953601a8293a7c27a1c44c17bef6f04b5647eeb0131a9",
+    "agent/learning_runtime.py": "95511173511e7b8b851515bc90e6eeebc4c8f4b3ca4a3d0469cc4962f2dfc39a",
+    "agent/learning_service.py": "08b5d671da89dd8d61bc2013a1a5304d103f59a4a18ad521dab05d358a489d74",
+    "agent/shared_learning_scope.py": "bbaf9397c2edb33c21327f6a58d9e2e9b47b10641f54d0dee38c0b4574c2fc23",
+    "approval/write_approval.py": "246ff96b82ebc6c1b4cda7f01abca3435abd6d6bdcb0f1045313a4b8b5bca3a4",
+    "hermes_cli/plugin_isolation.py": "5e3ec3af32f746b614bfa8f9c60a54d6bcf1f6b8f38639fee5ae453922fdee54",
+    "hermes_cli/plugins_capability_ctx.py": "b1b72c8e20b578ae9622f244ffad3b8c91bf6e83d737b351b4eb6679eba6e290",
+    "tests/agent/test_learning_cloud_contracts.py": "666b7e48bcef66318a10723d32a0efbc889344eeb09b7bf6f974b7f0a990c7bd",
+    "tests/agent/test_learning_lifecycle.py": "199218365b9662ed7f40da583f51d94a86e7151aebe7d69c9373104ffe61d293",
+    "tests/agent/test_learning_native_loop.py": "74ea8ad6441cb61a1f21b7b54296986547ea2fecfb1148ded30179d31e8f0dc0",
+    "tests/agent/test_learning_service.py": "cc0f133d9cece322da9f242245f89a235db329ae731724cd99dc22740c2114e6",
+    "tests/hermes_cli/test_learning_profile_auth.py": "fc9af1e77755047303d0805f7c6ef751e529740a4226cfbc712618b34995ce6e",
+    "tests/hermes_cli/test_plugin_learning_api.py": "9a04aee873b35384e9bd7ee3e7b6073c14af195767f099db3b936bdd2202aed0",
+    "tools/calls.py": "5d1f0c9389a2a27763dacd775abeb37f3dd71dcefc6d60bec164a32702f9d288",
+    "tools/memory_tool.py": "26bc2b8ea84d5ab85a96e3356615498883d1bb48cc66fba27b991d87bbe886a0",
+    "tools/memory_tool_store.py": "0bd2c56bcddc0b4034f3d5187aa6f77aca905ca52f618c54f9bd9cf89ee16969",
+    "tools/skill_manager_tool.py": "154f3fe409ce938a3b5564da328df7bfc3af460c30fdf848428e512adce0a178",
+    "tools/skills_tool.py": "47fe77d80459a7fb5a8d714a0067c6fa45557be226da7ed6ef7cb3fc9aeb9476"
+  },
+  "previous_custom_inputs": [],
+  "source_committed": false,
+  "patch_file": "native-learning-api-v1.patch",
+  "mechanism_review": {
+    "classification": "compatible",
+    "reason": "Learning API v1 mechanisms (background review triggers/execution, Curator, idle schedule, memory/skill tools, plugin capability/isolation, and additive SQLite schema 33->34 backfill) and the resolve_source_target-v1 native updater contract remain compatible in v0.23.6. The patch mechanically rebases tool dispatch from model_tools.py to tools/calls.py, write approval from tools/write_approval.py to approval/write_approval.py, and two import contexts in tools/memory_tool*.py, while preserving all 6 injected Learning API contract tests byte-for-byte.",
+    "from_commit": "a428f5344f777ccafe389c79d5b09384abef1437",
+    "to_commit": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
+    "source_tree": "74bf6725285e7bfc25f2bb25f8abe5c9dfb42ae1"
+  },
+  "additional_native_tests": [
+    "tests/agent/test_learning_cloud_contracts.py",
+    "tests/agent/test_learning_lifecycle.py",
+    "tests/tools/test_skill_background_review_scan.py",
+    "tests/agent/test_idle_compaction_reference.py",
+    "tests/agent/test_memory_provider_egress.py",
+    "tests/agent/test_skills_index_format.py",
+    "tests/gateway/test_background_idle_compaction.py",
+    "tests/hermes_cli/test_plugin_home_moved.py"
+  ],
+  "native_updater": {
+    "protocol": "resolve_source_target-v1",
+    "files": {
+      "hermes_cli/source_releases.py": "22bb497bc480dff8c52c524b2cd3c75645731e72cff0ec4f53d5e9acc42d0602",
+      "hermes_cli/update_cmd.py": "61db87f5ccf1ada74b9f73fff69c2eefcc2001d1906df215bf5e7883ab35df2c",
+      "hermes_cli/update_lock.py": "0228ae4da105532713f6ebc27c7b148308664ead3b6117b3da95cf37ba14269a"
+    }
+  },
+  "shared_learning_protocol": 0
+}
