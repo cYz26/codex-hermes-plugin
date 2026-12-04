@@ -7,6 +7,7 @@ the existing Mac SSH receiver configuration. Never calls models or writes to Cod
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -16,6 +17,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -66,15 +68,48 @@ class BridgeConsole:
     def _client(self) -> str:
         return self.bridge
 
-    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60) -> dict:
+    def _parse_json_stdout(self, stdout: str, returncode: int) -> dict | None:
+        text = (stdout or "").strip()
+        if not text:
+            return None
+        try:
+            value = json.loads(text)
+            return value if isinstance(value, dict) else None
+        except ValueError:
+            if returncode != 0:
+                return None
+            # Ignore benign remote shell MOTD lines printed before the JSON object.
+            idx = text.find("{")
+            while idx != -1:
+                try:
+                    value = json.loads(text[idx:])
+                    if isinstance(value, dict):
+                        return value
+                except ValueError:
+                    pass
+                idx = text.find("{", idx + 1)
+            return None
+
+    def _format_failure(self, returncode: int, stderr: str) -> str:
+        detail = " ".join((stderr or "").strip().splitlines()[:2]).strip()
+        detail = re.sub(r"(?i)(Bearer\s+)[\w.\-]+", r"\1[REDACTED]", detail)
+        detail = re.sub(r"\b(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9_]{16,})", "[REDACTED]", detail)
+        if len(detail) > 200:
+            detail = detail[:197] + "..."
+        if detail:
+            return f"{self.connection_error}（exit {returncode}: {detail}）"
+        if returncode:
+            return f"{self.connection_error}（exit {returncode}）"
+        return self.connection_error
+
+    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True) -> dict:
         command = self.command([bridge or self._client(), *args, "--settings", self.settings])
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-        try:
-            value = json.loads(result.stdout)
-        except ValueError:
-            raise RuntimeError(self.connection_error) from None
-        if not isinstance(value, dict):
-            raise RuntimeError(self.connection_error)
+        value = self._parse_json_stdout(result.stdout, result.returncode)
+        if value is None:
+            message = self._format_failure(result.returncode, result.stderr)
+            print(f"[console] command failed: {message}", file=sys.stderr, flush=True)
+            raise RuntimeError(message)
         if result.returncode or value.get("state") == "failed":
             raise RuntimeError(value.get("error") or value.get("reason") or "学习服务未完成本次操作")
         return value
@@ -149,16 +184,16 @@ class BridgeConsole:
         project = self.ensure_authorized_project(project)
         if decision not in {"approve", "reject"} or not HEX8.fullmatch(identifier) or not HEX64.fullmatch(revision):
             raise ValueError("请先查看提案差异，再提交带精确版本的决定")
-        return self._run(["approvals", decision, "--cwd", project, "--id", identifier, "--revision", revision])
+        return self._run(["approvals", decision, "--cwd", project, "--id", identifier, "--revision", revision], retryable=False)
 
     def approvals_prune(self, project: str, revision: str) -> dict:
         project = self.ensure_authorized_project(project)
         if not HEX64.fullmatch(revision):
             raise ValueError("请先刷新待审队列，再执行重复与过期清理")
-        return self._run(["approvals", "prune", "--cwd", project, "--revision", revision, "--apply"])
+        return self._run(["approvals", "prune", "--cwd", project, "--revision", revision, "--apply"], retryable=False)
 
     def approvals_self_test(self) -> dict:
-        return self._run(["approvals", "self-test"], timeout=120)
+        return self._run(["approvals", "self-test"], timeout=120, retryable=False)
 
     def publications_list(self, project: str) -> dict:
         if not self.publication_enabled:
@@ -184,7 +219,7 @@ class BridgeConsole:
             raise ValueError("请刷新共享候选并核对精确版本")
         if not self.publication_enabled:
             raise RuntimeError("当前学习服务未启用通用技能审批")
-        return self._run(["publication-review", action, "--cwd", project, "--name=" + name, "--revision", revision])
+        return self._run(["publication-review", action, "--cwd", project, "--name=" + name, "--revision", revision], retryable=False)
 
     def publication_policy(self, mode: str | None = None) -> dict:
         args = ["publication-policy"]
@@ -192,7 +227,7 @@ class BridgeConsole:
             if mode not in POLICY_MODES:
                 raise ValueError("共享策略仅支持 manual、smart 或 autonomous")
             args.append(mode)
-        return self._run(args)
+        return self._run(args, retryable=mode is None)
 
     def retry_preview(self, attempt: str) -> dict:
         if not isinstance(attempt, str) or not ATTEMPT_RE.fullmatch(attempt):
@@ -202,14 +237,14 @@ class BridgeConsole:
     def retry_apply(self, attempt: str) -> dict:
         if not isinstance(attempt, str) or not ATTEMPT_RE.fullmatch(attempt):
             raise ValueError("重试尝试编号格式无效")
-        return self._run(["review-retry", "--attempt", attempt, "--apply"])
+        return self._run(["review-retry", "--attempt", attempt, "--apply"], retryable=False)
 
     def retry_close(self, attempt: str, note: str) -> dict:
         if not isinstance(attempt, str) or not ATTEMPT_RE.fullmatch(attempt):
             raise ValueError("重试尝试编号格式无效")
         if not isinstance(note, str) or not 1 <= len(note.strip()) <= 500 or "\x00" in note:
             raise ValueError("关闭重试记录需要填写简短说明")
-        return self._run(["review-retry", "--attempt", attempt, "--close-without-retry", "--note", note.strip(), "--apply"])
+        return self._run(["review-retry", "--attempt", attempt, "--close-without-retry", "--note", note.strip(), "--apply"], retryable=False)
 
     def approvals_inbox(self, project: str | None = None) -> dict:
         ov = self.overview(project)
@@ -260,12 +295,71 @@ class RemoteConsole(BridgeConsole):
         self._client_lock = threading.Lock()
         self._resolved_client: str | None = None
         self.publication_enabled = False
+        self._control_path = self._prepare_control_path(host)
+
+    def _prepare_control_path(self, host: str) -> Path | None:
+        try:
+            uid = os.getuid()
+            directory = Path(tempfile.gettempdir()) / f"hlc-{uid}"
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if directory.is_symlink() or directory.stat().st_uid != uid:
+                return None
+            os.chmod(directory, 0o700)
+            token = hashlib.sha256(f"{host}:{self.settings}".encode("utf-8")).hexdigest()[:12]
+            path = directory / f"{token}.sock"
+            return path if len(str(path).encode("utf-8")) < 96 else None
+        except OSError:
+            return None
+
+    def _clear_control_socket(self) -> None:
+        if self._control_path is None:
+            return
+        try:
+            if self._control_path.exists() and not self._control_path.is_dir():
+                self._control_path.unlink()
+        except OSError:
+            pass
 
     def command(self, args: list[str]) -> list[str]:
+        opts = [
+            "ssh", "-T",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "LogLevel=ERROR",
+        ]
+        if self._control_path is not None:
+            opts.extend([
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPersist=120",
+                "-o", f"ControlPath={self._control_path}",
+            ])
         return [
-            "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            *opts,
             self.host, shlex.join([self.python, *args]),
         ]
+
+    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True) -> dict:
+        command = self.command([bridge or self._client(), *args, "--settings", self.settings])
+        attempts = 2 if retryable else 1
+        last_result = None
+        for attempt in range(attempts):
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            value = self._parse_json_stdout(result.stdout, result.returncode)
+            if value is not None:
+                if result.returncode or value.get("state") == "failed":
+                    raise RuntimeError(value.get("error") or value.get("reason") or "学习服务未完成本次操作")
+                return value
+            last_result = result
+            if attempt + 1 < attempts and result.returncode == 255:
+                self._clear_control_socket()
+                time.sleep(0.3)
+                continue
+            break
+        message = self._format_failure(last_result.returncode if last_result else 1, last_result.stderr if last_result else "")
+        print(f"[console] ssh failed: {message}", file=sys.stderr, flush=True)
+        raise RuntimeError(message)
 
     def _client(self) -> str:
         with self._client_lock:

@@ -255,6 +255,7 @@ const state = {
   digest: null,
   selectedDigestDate: "",
   busy: false,
+  silentFailures: 0,
 };
 
 const byId = id => document.getElementById(id);
@@ -1056,8 +1057,14 @@ async function refreshActive(silent = false) {
       renderRetriesAndHealth(state.overview);
     }
     if (!silent) showToast("已刷新最新自进化状态", "ok");
+    state.silentFailures = 0;
   } catch (err) {
-    showToast(err.message || "刷新失败", "err");
+    if (silent) {
+      state.silentFailures += 1;
+      if (state.silentFailures >= 2) showToast(err.message || "后台刷新失败", "err");
+    } else {
+      showToast(err.message || "刷新失败", "err");
+    }
   } finally {
     state.busy = false;
     btn.disabled = false;
@@ -1136,7 +1143,7 @@ byId("policy-select").onchange = async e => {
 
 setInterval(() => {
   if (!document.hidden && !state.busy) refreshActive(true);
-}, 20000);
+}, 60000);
 
 refreshActive(true);
 </script>

@@ -44,6 +44,7 @@ class DesktopConsoleTests(unittest.TestCase):
             self.assertEqual(ov["projects"][0]["path"], "/proj")
         first, second = [call.args[0] for call in execute.call_args_list]
         self.assertEqual(first[:2], ["ssh", "-T"])
+        self.assertIn("ControlMaster=auto", first)
         self.assertIn("/old/bridge status", first[-1])
         self.assertIn("/active/plugin/scripts/bridge console overview", second[-1])
 
@@ -51,6 +52,36 @@ class DesktopConsoleTests(unittest.TestCase):
         with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(old_status))):
             with self.assertRaisesRegex(RuntimeError, "自进化控制台接口"):
                 mod.RemoteConsole(config).overview()
+
+    def test_remote_console_retries_readonly_exit_255_once_and_surfaces_stderr_without_retrying_writes(self):
+        mod = self.console_module()
+        config = {"host": "devbox", "remote_python": "/usr/bin/python3", "bridge": "/old/bridge",
+                  "settings": "/learning/bridge.json"}
+        status = {
+            "plugin_root": "/active/plugin",
+            "approval_capabilities": {"revision_checked_decisions": True, "publication_reviews": True},
+            "console_capabilities": {"overview": True},
+        }
+        answers = [
+            SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr=""),
+            SimpleNamespace(returncode=255, stdout="", stderr="Connection closed by remote host"),
+            SimpleNamespace(returncode=0, stdout="Welcome MOTD\n" + json.dumps({"projects": [{"path": "/proj"}]}), stderr=""),
+        ]
+        with patch.object(mod.subprocess, "run", side_effect=answers) as execute, patch.object(mod.time, "sleep"):
+            client = mod.RemoteConsole(config)
+            ov = client.overview()
+            self.assertEqual(ov["projects"][0]["path"], "/proj")
+        self.assertEqual(execute.call_count, 3)
+
+        # Write calls must never auto-retry on exit 255 and must surface sanitized stderr.
+        fail = SimpleNamespace(returncode=255, stdout="", stderr="Permission denied (publickey) Bearer secret-tok")
+        with patch.object(mod.subprocess, "run", return_value=fail) as execute:
+            with self.assertRaises(RuntimeError) as ctx:
+                client.approvals_decide("/proj", "11111111", "a" * 64, "approve")
+        self.assertEqual(execute.call_count, 1)
+        self.assertIn("exit 255", str(ctx.exception))
+        self.assertIn("Permission denied", str(ctx.exception))
+        self.assertNotIn("secret-tok", str(ctx.exception))
 
     def _server(self):
         mod = self.console_module()
