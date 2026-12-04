@@ -1416,6 +1416,8 @@ class Bridge:
                                                   "native_memory_only": True, "publication_reviews": True,
                                                   "publication_mode": policy(store)["mode"] if enabled(self.settings) else None,
                                                   "automatic_approval": False},
+                        "console_capabilities": {"overview": True, "timeline": True, "turns": True,
+                                                 "knowledge": True, "digest": True},
                         "coverage": {
                             "pending_events":store.db.execute("SELECT COUNT(*) FROM events WHERE delivered IS NULL").fetchone()[0],
                             "incomplete_turns":store.db.execute("SELECT COUNT(*) FROM turns WHERE json_extract(payload,'$.status')='incomplete'").fetchone()[0],

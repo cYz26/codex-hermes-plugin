@@ -1,0 +1,186 @@
+import json
+import re
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+
+@unittest.skipUnless(shutil.which("node"), "Requires Node for the browser logic contract")
+class ConsoleFrontendTests(unittest.TestCase):
+    def test_console_renders_process_approvals_diff_and_guards_writes(self):
+        html = (Path(__file__).resolve().parents[1] / "desktop/console.html").read_text(encoding="utf-8")
+        script = re.search(r'<script nonce="[^"]+">(.*?)</script>', html, re.S)[1]
+        script = (
+            script
+            .replace("__TOKEN_JSON__", '"synthetic-console-token"')
+            .replace("__BOOTSTRAP_JSON__", '{"mode":"SSH (devbox)","base_url":"http://127.0.0.1:18765"}')
+        )
+        harness = r'''
+const vm = require('vm'), assert = require('assert');
+class ClassList {
+  constructor(owner) { this.owner = owner; }
+  toggle(name, force) {
+    const set = new Set((this.owner.className || '').split(' ').filter(Boolean));
+    if (force) set.add(name); else set.delete(name);
+    this.owner.className = [...set].join(' ');
+  }
+}
+class Element {
+  constructor(tag, id = '') {
+    this.tag = tag; this.id = id; this.children = []; this.disabled = false; this.hidden = false;
+    this.dataset = {}; this.style = {}; this.className = ''; this.value = ''; this.textContent = '';
+    this.classList = new ClassList(this);
+  }
+  get firstChild() { return this.children[0] || null; }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  setAttribute(k, v) { this[k] = v; }
+}
+const ids = new Map();
+const tabs = ['process', 'approvals', 'knowledge', 'reports'].map(name => {
+  const b = new Element('button'); b.className = 'tab'; b.dataset.tab = name; return b;
+});
+const subviews = ['timeline', 'turns'].map(name => {
+  const b = new Element('button'); b.className = 'chip'; b.dataset.subview = name; return b;
+});
+const kinds = ['all', 'review'].map(name => {
+  const b = new Element('button'); b.className = 'chip'; b.dataset.kind = name; return b;
+});
+const skillStates = ['all', 'published'].map(name => {
+  const b = new Element('button'); b.className = 'chip'; b.dataset.skillState = name; return b;
+});
+const document = {
+  hidden: false,
+  getElementById(id) { if (!ids.has(id)) ids.set(id, new Element('div', id)); return ids.get(id); },
+  createElement(tag) { return new Element(tag); },
+  querySelectorAll(sel) {
+    if (sel === 'button.tab') return tabs;
+    if (sel === '[data-subview]') return subviews;
+    if (sel === '[data-kind]') return kinds;
+    if (sel === '[data-skill-state]') return skillStates;
+    return [];
+  }
+};
+function flatten(node) { return [node, ...node.children.flatMap(flatten)]; }
+function fullText(node) { return (node.textContent || '') + node.children.map(fullText).join(''); }
+
+let confirmOk = false;
+const calls = [];
+const overview = {
+  runtime: {worker: {online: true, state: 'idle', pid: 100, learning_api: 1}, model: {active_model: 'ark:gpt-6-2-sol', effort: 'medium'},
+            publication_policy: 'autonomous', publication_policy_enabled: true, update: {mode: 'auto', state: 'current', current: 'v0.23.6'}},
+  pipeline: {total_turns: 42, pending_events: 0, incomplete_turns: 1, queued_reviews: 0, applications: {verified: 2}},
+  counts: {reviews_7d: 5, reviews_total: 20, applied_changes_7d: 4, applied_changes_total: 15, reviews_failed_7d: 0,
+           pending_memory: 1, pending_publication: 0, pending_total: 1, rollbacks: 1, published_skills: 3, open_retries: 1},
+  projects: [{path: '/proj-a', name: 'proj-a', review_count: 5, pending_total: 1}],
+  retries: [{attempt_id: 'att-1', project_name: 'proj-a', state: 'waiting', reason: 'timeout', updated: 1700000000}],
+  digests: [{date: '2026-12-03', preview: '复盘 10 轮'}],
+};
+const timeline = {
+  items: [{
+    seq: 10, id: 'r1', kind: 'review.finished', created: 1700000000, project_name: 'proj-a',
+    run_status: 'completed', reason: 'native_threshold', executor: 'Codex App', duration_seconds: 12.5,
+    summary: '<script>alert(1)</script>已学习新规则',
+    applied_entities: ['skill:demo-skill'], staged_entities: [], refused_count: 0, refused_reasons: [],
+    usage: {model: 'ark:gpt-6-2-sol', input_tokens: 1000, output_tokens: 200},
+    stages: {trigger: {reason: 'native_threshold', turns: 3}, review: {model: 'ark:gpt-6-2-sol', duration_seconds: 12.5, api_calls: 2},
+             write: {applied: 1, staged: 0, refused: 0}, publication: [{name: 'demo-skill', state: 'published', applications: 2}], recall: {applications: 2}},
+    receipt: '回执全文',
+  }],
+  has_more: false, next_before: null,
+};
+const approvals = {
+  publication_policy: 'autonomous', publication_policy_enabled: true,
+  groups: [{
+    project: '/proj-a', name: 'proj-a',
+    memory: {
+      review_revision: 'f'.repeat(64), decisions: [],
+      proposals: [{
+        id: '11111111', revision: 'a'.repeat(64), state: 'pending', summary: '更新记忆', reason: '等待审核',
+        can_approve: true, can_reject: true,
+        operations: [{action: 'patch', before: '每 30 分钟检查', after: '每 60 分钟检查'}],
+      }],
+    },
+    publication: {
+      candidates: [], decisions: [],
+      rollbacks: [{name: 'demo-skill', version: 'v2', previous_version: 'v1', revision: 'b'.repeat(64)}],
+    },
+  }],
+};
+const knowledge = {
+  skills: [{name: 'demo-skill', state: 'published', origin_names: ['proj-a'], current_version: 'v2', files: ['SKILL.md'], applications: 2, verified: 1}],
+  memory_counts: [{name: 'proj-a', count: 3}],
+  recent_applications: [],
+};
+const digest = {date: '2026-12-03', available: [{date: '2026-12-03', preview: '复盘 10 轮'}], content: '# 日报\n\n- 复盘 10 轮。'};
+
+const context = {
+  document, TextEncoder, URLSearchParams,
+  confirm: () => confirmOk,
+  prompt: () => 'closed',
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1,
+  fetch: async (path, options) => {
+    calls.push({path, method: options.method || 'GET', headers: options.headers, body: options.body});
+    assert.strictEqual(options.headers['X-Hermes-Console-Token'], 'synthetic-console-token');
+    if (options.method === 'POST') return {ok: true, json: async () => ({state: 'ok'})};
+    if (path.startsWith('/api/overview')) return {ok: true, json: async () => overview};
+    if (path.startsWith('/api/timeline')) return {ok: true, json: async () => timeline};
+    if (path.startsWith('/api/approvals')) return {ok: true, json: async () => approvals};
+    if (path.startsWith('/api/knowledge')) return {ok: true, json: async () => knowledge};
+    if (path.startsWith('/api/digest')) return {ok: true, json: async () => digest};
+    return {ok: true, json: async () => ({})};
+  }
+};
+vm.runInNewContext(JSON.parse(require('fs').readFileSync(0, 'utf8')), context);
+const tick = () => new Promise(r => setImmediate(r));
+(async () => {
+  await tick(); await tick();
+  // Initial load renders overview + timeline safely (XSS escaped as textContent)
+  assert(calls.some(c => c.path === '/api/overview'));
+  assert(calls.some(c => c.path.startsWith('/api/timeline')));
+  const tlBox = document.getElementById('timeline-list');
+  assert(fullText(tlBox).includes('<script>alert(1)</script>已学习新规则'));
+  assert(!flatten(tlBox).some(n => n.tag === 'script'));
+  assert.strictEqual(document.getElementById('tab-approvals-badge').textContent, '1');
+
+  // Switch to approvals tab, check diff marks and confirmation guard
+  tabs[1].onclick();
+  await tick(); await tick();
+  const appBox = document.getElementById('approvals-container');
+  const marks = flatten(appBox).filter(n => n.tag === 'mark').map(fullText);
+  assert.deepStrictEqual(marks, ['30', '60']);
+  const approveBtn = flatten(appBox).find(n => n.tag === 'button' && n.textContent === '批准此修改');
+  const rollbackBtn = flatten(appBox).find(n => n.tag === 'button' && n.textContent === '撤回自动共享');
+  assert(approveBtn && rollbackBtn);
+  confirmOk = false;
+  await approveBtn.onclick();
+  assert.strictEqual(calls.filter(c => c.method === 'POST').length, 0);
+  confirmOk = true;
+  await approveBtn.onclick();
+  await rollbackBtn.onclick();
+  const posts = calls.filter(c => c.method === 'POST').map(c => JSON.parse(c.body));
+  assert.deepStrictEqual(posts, [
+    {action: 'memory_approve', project: '/proj-a', id: '11111111', revision: 'a'.repeat(64)},
+    {action: 'publication_rollback', project: '/proj-a', name: 'demo-skill', revision: 'b'.repeat(64)},
+  ]);
+
+  // Switch to knowledge & reports tabs
+  tabs[2].onclick(); await tick(); await tick();
+  assert(fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));
+  tabs[3].onclick(); await tick(); await tick();
+  assert(fullText(document.getElementById('digest-content')).includes('复盘 10 轮'));
+})().catch(err => { console.error(err); process.exit(1); });
+'''
+        result = subprocess.run(
+            ["node", "-e", harness],
+            input=json.dumps(script),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

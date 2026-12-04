@@ -1,0 +1,167 @@
+import http.client
+import importlib.util
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+
+
+def _load_module(name: str, relative: str):
+    path = Path(__file__).resolve().parents[1] / relative
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class DesktopConsoleTests(unittest.TestCase):
+    def console_module(self):
+        return _load_module("desktop_console", "desktop/console.py")
+
+    def setup_module(self):
+        return _load_module("desktop_setup_console", "desktop/setup_console.py")
+
+    def test_remote_console_resolves_active_plugin_and_checks_console_capabilities(self):
+        mod = self.console_module()
+        config = {"host": "devbox", "remote_python": "/usr/bin/python3", "bridge": "/old/bridge",
+                  "settings": "/learning/bridge.json"}
+        status = {
+            "plugin_root": "/active/plugin",
+            "approval_capabilities": {"revision_checked_decisions": True, "publication_reviews": True},
+            "console_capabilities": {"overview": True},
+        }
+        answers = [
+            SimpleNamespace(returncode=0, stdout=json.dumps(status)),
+            SimpleNamespace(returncode=0, stdout=json.dumps({"projects": [{"path": "/proj"}]})),
+        ]
+        with patch.object(mod.subprocess, "run", side_effect=answers) as execute:
+            client = mod.RemoteConsole(config)
+            ov = client.overview()
+            self.assertEqual(ov["projects"][0]["path"], "/proj")
+        first, second = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(first[:2], ["ssh", "-T"])
+        self.assertIn("/old/bridge status", first[-1])
+        self.assertIn("/active/plugin/scripts/bridge console overview", second[-1])
+
+        old_status = {"plugin_root": "/active/plugin", "approval_capabilities": {"revision_checked_decisions": True}}
+        with patch.object(mod.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(old_status))):
+            with self.assertRaisesRegex(RuntimeError, "自进化控制台接口"):
+                mod.RemoteConsole(config).overview()
+
+    def _server(self):
+        mod = self.console_module()
+        backend = SimpleNamespace(
+            mode_label="SSH (devbox)",
+            overview=Mock(return_value={"projects": [{"path": "/proj-a", "name": "proj-a"}], "counts": {}}),
+            timeline=Mock(return_value={"items": [], "has_more": False}),
+            turns=Mock(return_value={"turns": [], "total_returned": 0}),
+            knowledge=Mock(return_value={"skills": [], "memory_counts": []}),
+            digest=Mock(return_value={"date": "2026-12-03", "available": [], "content": "# 日报"}),
+            approvals_inbox=Mock(return_value={"groups": [], "publication_policy": "autonomous", "publication_policy_enabled": True}),
+            publication_file=Mock(return_value={"before": "old", "after": "new"}),
+            retry_preview=Mock(return_value={"state": "ready"}),
+            approvals_decide=Mock(return_value={"state": "approved", "applied": True}),
+            approvals_prune=Mock(return_value={"applied": True, "removed": ["11111111"]}),
+            publication_action=Mock(return_value={"state": "rolled_back"}),
+            publication_policy=Mock(return_value={"mode": "smart"}),
+            retry_apply=Mock(return_value={"state": "queued"}),
+            retry_close=Mock(return_value={"state": "closed"}),
+            approvals_self_test=Mock(return_value={"state": "passed", "tests": 5}),
+        )
+        server = mod.ConsoleServer(backend, port=0, token="fixture-console-token-0123456789")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        return server, backend
+
+    def _request(self, server, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.status, resp.read(), dict(resp.getheaders())
+        conn.close()
+        return data
+
+    def test_loopback_only_token_and_origin_gates_and_actions(self):
+        mod = self.console_module()
+        with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+            mod.ConsoleServer(SimpleNamespace(), host="0.0.0.0", port=0, token="t" * 32)
+
+        server, backend = self._server()
+        token = "fixture-console-token-0123456789"
+        self.assertEqual(self._request(server, "GET", "/")[0], 403)
+        status, html, headers = self._request(server, "GET", "/?" + urlencode({"token": token}))
+        self.assertEqual(status, 200)
+        self.assertIn("Hermes 自进化工作台", html.decode("utf-8"))
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+
+        self.assertEqual(self._request(server, "GET", "/api/overview")[0], 403)
+        auth = {"X-Hermes-Console-Token": token}
+        self.assertEqual(self._request(server, "GET", "/api/overview", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/timeline?kind=review&limit=10", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/turns?limit=5", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/knowledge", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/digest?date=2026-12-03", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/approvals", headers=auth)[0], 200)
+        self.assertEqual(self._request(server, "GET", "/api/retry-preview?attempt=att-1", headers=auth)[0], 200)
+
+        # Missing Origin on write must fail 403
+        approve = {"action": "memory_approve", "project": "/proj-a", "id": "11111111", "revision": "a" * 64}
+        self.assertEqual(self._request(server, "POST", "/api/action", approve, auth)[0], 403)
+        backend.approvals_decide.assert_not_called()
+
+        write_headers = {**auth, "Origin": server.base_url}
+        status, body, _ = self._request(server, "POST", "/api/action", approve, write_headers)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["applied"])
+        backend.approvals_decide.assert_called_once_with("/proj-a", "11111111", "a" * 64, "approve")
+
+        rollback = {"action": "publication_rollback", "project": "/proj-a", "name": "demo", "revision": "b" * 64}
+        self.assertEqual(self._request(server, "POST", "/api/action", rollback, write_headers)[0], 200)
+        backend.publication_action.assert_called_once_with("/proj-a", "rollback", "demo", "b" * 64)
+
+        policy = {"action": "publication_policy", "mode": "smart"}
+        self.assertEqual(self._request(server, "POST", "/api/action", policy, write_headers)[0], 200)
+        backend.publication_policy.assert_called_once_with("smart")
+
+        retry_close = {"action": "retry_close", "attempt": "att-1", "note": "checked"}
+        self.assertEqual(self._request(server, "POST", "/api/action", retry_close, write_headers)[0], 200)
+        backend.retry_close.assert_called_once_with("att-1", "checked")
+
+        # Extra injected keys rejected
+        bad = {**approve, "extra": "inject"}
+        self.assertEqual(self._request(server, "POST", "/api/action", bad, write_headers)[0], 400)
+
+    def test_setup_console_installs_assets_and_rolls_back_cleanly(self):
+        setup = self.setup_module()
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary).resolve() / "HermesLearningSSH"
+            state.mkdir()
+            config = state / "config.json"
+            config.write_text(json.dumps({"host": "devbox", "state": str(state), "bridge": "/b", "settings": "/s"}))
+
+            record = setup.install_assets(config, root, port=18765)
+            self.assertTrue((state / "console.py").is_file())
+            self.assertTrue((state / "console.html").is_file())
+            self.assertTrue((state / "open-console.command").is_file())
+            token_file = state / "console-token"
+            self.assertTrue(token_file.is_file())
+            self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+            plist = setup.build_launch_agent(state, config, port=18765, python="/usr/bin/python3")
+            self.assertEqual(plist["Label"], setup.LABEL)
+            self.assertTrue(plist["KeepAlive"])
+
+            setup.rollback_assets(state, record)
+            self.assertFalse((state / "console.py").exists())
+            self.assertFalse((state / "open-console.command").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

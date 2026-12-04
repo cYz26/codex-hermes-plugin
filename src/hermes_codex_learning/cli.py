@@ -132,6 +132,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     from .approvals import add_parsers as approval_parsers
     approval_parsers(commands)
+    from .console import add_parsers as console_parsers
+    console_parsers(commands)
     from .operations import add_parsers
     add_parsers(commands)
     from .learning_cli import add_parser as add_learning_parser
@@ -339,6 +341,15 @@ def main() -> int:
             result = execute(args)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 2 if result.get("state") == "failed" else 0
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"state": "failed", "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
+            return 2
+    if args.command == "console":
+        from .console import execute
+        try:
+            result = execute(args)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(json.dumps({"state": "failed", "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
             return 2

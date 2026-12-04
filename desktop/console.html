@@ -1,0 +1,1143 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hermes 自进化工作台</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f6fa, #14171d);
+  --surface: light-dark(#ffffff, #1d212a);
+  --surface-alt: light-dark(#f8f9fc, #242934);
+  --border: light-dark(#dce1eb, #333a48);
+  --text: light-dark(#1d2330, #edf0f5);
+  --muted: light-dark(#5b6578, #9ca6b8);
+  --accent: light-dark(#2c5cc5, #5e8ef7);
+  --accent-soft: light-dark(#e9f0fe, #22304d);
+  --ok: light-dark(#166534, #86efac);
+  --ok-bg: light-dark(#e8f8ee, #1d3528);
+  --warn: light-dark(#92400e, #fcd34d);
+  --warn-bg: light-dark(#fef3c7, #3d3119);
+  --err: light-dark(#991b1b, #fca5a5);
+  --err-bg: light-dark(#fee2e2, #3e2226);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+header {
+  position: sticky; top: 0; z-index: 10;
+  background: var(--surface); border-bottom: 1px solid var(--border);
+  padding: 12px 24px;
+}
+.topbar { max-width: 1280px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.brand h1 { font-size: 18px; margin: 0; letter-spacing: -.01em; }
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tabs-wrap { max-width: 1280px; margin: 10px auto 0; display: flex; gap: 6px; flex-wrap: wrap; }
+main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 72px; }
+select, button, input[type="text"] {
+  font: inherit; color: inherit; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
+}
+button { cursor: pointer; transition: background .12s, border-color .12s; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--err); border-color: var(--err); }
+button:disabled { opacity: .45; cursor: default; }
+button.tab { border-radius: 8px; padding: 7px 14px; background: transparent; border-color: transparent; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
+button.tab.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; }
+button.chip { padding: 4px 11px; font-size: 13px; border-radius: 16px; }
+button.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 9px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); white-space: nowrap; }
+.pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+.pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.pill.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
+.pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.count-dot { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn); }
+.muted { color: var(--muted); }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
+.card h2 { font-size: 16px; margin: 0 0 10px; }
+.card h3 { font-size: 15px; margin: 0 0 6px; }
+.pipeline { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.stage-box { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 13px 14px; position: relative; }
+.stage-num { font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: .04em; }
+.stage-title { font-weight: 600; margin: 2px 0 6px; font-size: 14px; }
+.stage-val { font-size: 22px; font-weight: 700; line-height: 1.2; }
+.stage-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 12px 0 16px; }
+.summary-box { background: var(--surface-alt); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 12px; margin: 10px 0; white-space: pre-wrap; }
+.mini-stages { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.mini-stage { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--border); }
+.entity-list { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+pre { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 12px; border-radius: 8px; background: var(--surface-alt); border: 1px solid var(--border); }
+details { margin-top: 10px; }
+summary { cursor: pointer; font-weight: 500; color: var(--accent); }
+.grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.digest-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
+.date-btn { width: 100%; text-align: left; margin-bottom: 6px; display: block; padding: 9px 11px; }
+.date-btn.active { background: var(--accent-soft); border-color: var(--accent); }
+.table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.table th, .table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.table th { color: var(--muted); font-weight: 600; font-size: 12px; }
+.empty { text-align: center; padding: 36px 16px; color: var(--muted); }
+/* Side-by-side Diff (aligned with desktop/review.html) */
+.diff { margin: 10px 0 14px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.diff-header, .diff-row, .originals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.diff-header { font-weight: 600; font-size: 12px; background: var(--surface-alt); }
+.diff-header > span, .diff-mobile-label { padding: 6px 10px; }
+.diff-after { border-inline-start: 1px solid var(--border); }
+.diff-line { display: grid; grid-template-columns: 3ch 1ch minmax(0, 1fr); gap: 8px; padding: 3px 9px;
+  font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface); }
+.diff-line.diff-empty { background: var(--surface-alt); }
+.diff-number { text-align: end; color: var(--muted); user-select: none; }
+.diff-sign { font-weight: 700; user-select: none; }
+.diff-code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-removed { background: light-dark(#fff0ee, #3f282b); color: light-dark(#781f24, #ffd6d7); }
+.diff-added { background: light-dark(#eaf7ee, #23382e); color: light-dark(#155333, #bceecf); }
+.diff mark { color: inherit; border-radius: 2px; }
+.diff-removed mark { background: light-dark(#fcbfba, #793b43); }
+.diff-added mark { background: light-dark(#abe2b9, #335f48); }
+.diff-context > summary { padding: 5px 10px; font-size: 12px; background: var(--accent-soft); }
+.diff-mobile-label { display: none; }
+.originals { gap: 12px; padding: 10px; }
+#toast:not(:empty) {
+  position: fixed; z-index: 20; inset: auto 24px 24px auto;
+  max-width: min(460px, calc(100vw - 48px));
+  padding: 11px 16px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--border);
+  box-shadow: 0 8px 28px #0004; overflow-wrap: anywhere;
+}
+#toast.ok { border-color: var(--ok); color: var(--ok); }
+#toast.warn { border-color: var(--warn); color: var(--warn); }
+#toast.err { border-color: var(--err); color: var(--err); }
+@media (max-width: 960px) {
+  .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid-2, .grid-3, .digest-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 700px) {
+  header, main { padding-left: 14px; padding-right: 14px; }
+  .diff-header, .diff-line.diff-empty { display: none; }
+  .diff-hunk { display: flex; flex-direction: column; }
+  .diff-row { display: contents; }
+  .diff-mobile-label { display: block; font-size: 12px; font-weight: 600; background: var(--surface-alt); }
+  .diff-mobile-label.diff-before { order: -1; }
+  .diff-mobile-label.diff-after { order: 1; }
+  .diff-line.diff-after { order: 2; }
+  .diff-after { border-inline-start: 0; }
+}
+</style>
+<header>
+  <div class="topbar">
+    <div class="brand">
+      <h1>Hermes 自进化工作台</h1>
+      <span id="mode-badge" class="pill accent"></span>
+      <span id="worker-badge" class="pill">连接中…</span>
+      <span id="model-badge" class="pill muted"></span>
+    </div>
+    <div class="controls">
+      <select id="project-select" aria-label="选择项目">
+        <option value="">全部项目</option>
+      </select>
+      <button id="refresh-btn">刷新</button>
+      <span id="updated-at" class="muted" style="font-size:12px;"></span>
+    </div>
+  </div>
+  <nav class="tabs-wrap" role="tablist">
+    <button class="tab active" data-tab="process" role="tab">自进化过程</button>
+    <button class="tab" data-tab="approvals" role="tab">审批与撤回 <span id="tab-approvals-badge" class="count-dot" hidden>0</span></button>
+    <button class="tab" data-tab="knowledge" role="tab">知识资产</button>
+    <button class="tab" data-tab="reports" role="tab">日报与健康 <span id="tab-retries-badge" class="count-dot" hidden>0</span></button>
+  </nav>
+</header>
+<main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <section id="view-process">
+    <div id="pipeline-strip" class="pipeline"></div>
+    <div class="toolbar">
+      <div class="row">
+        <button class="chip active" data-subview="timeline">复盘与变更时间线</button>
+        <button class="chip" data-subview="turns">实时回合追踪</button>
+      </div>
+      <div id="kind-filters" class="row">
+        <button class="chip active" data-kind="all">全部</button>
+        <button class="chip" data-kind="review">复盘</button>
+        <button class="chip" data-kind="publication">技能共享</button>
+        <button class="chip" data-kind="retry">重试</button>
+        <button class="chip" data-kind="update">更新</button>
+      </div>
+    </div>
+    <div id="timeline-list"></div>
+    <div id="turns-list" hidden></div>
+    <div class="row" style="justify-content:center; margin-top:12px;">
+      <button id="load-more-btn" hidden>加载更早记录</button>
+    </div>
+  </section>
+
+  <section id="view-approvals" hidden>
+    <div class="card between">
+      <div>
+        <strong>统一审批与撤回中心</strong>
+        <div class="muted" style="font-size:13px;">所有决定均校验当前显示版本（revision），需明确确认后提交。</div>
+      </div>
+      <div class="row">
+        <label class="muted" for="policy-select" style="font-size:13px;">技能共享策略</label>
+        <select id="policy-select" disabled>
+          <option value="manual">manual（人工确认）</option>
+          <option value="smart">smart（基线智能）</option>
+          <option value="autonomous">autonomous（自主审查）</option>
+        </select>
+        <button id="selftest-btn">运行隔离自检</button>
+      </div>
+    </div>
+    <div id="approvals-container"></div>
+  </section>
+
+  <section id="view-knowledge" hidden>
+    <div class="toolbar">
+      <div class="row" id="skill-state-filters">
+        <button class="chip active" data-skill-state="all">全部技能</button>
+        <button class="chip" data-skill-state="published">已跨项目共享</button>
+        <button class="chip" data-skill-state="pending_review">待审批</button>
+        <button class="chip" data-skill-state="project_only">仅本项目</button>
+        <button class="chip" data-skill-state="withheld">已拦截</button>
+      </div>
+    </div>
+    <div id="knowledge-skills"></div>
+    <div class="grid-2">
+      <div class="card">
+        <h2>项目记忆概览</h2>
+        <div id="knowledge-memories"></div>
+      </div>
+      <div class="card">
+        <h2>最近技能应用与验证记录</h2>
+        <div id="knowledge-applications"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-reports" hidden>
+    <div class="card">
+      <h2>每日自进化日报</h2>
+      <div class="digest-layout">
+        <div id="digest-dates"></div>
+        <div id="digest-content"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>异常与重试队列</h2>
+      <div id="retries-container"></div>
+    </div>
+    <div class="card">
+      <h2>学习运行时与更新状态</h2>
+      <div id="runtime-health" class="grid-3"></div>
+    </div>
+  </section>
+</main>
+<script nonce="__CSP_NONCE__">
+const consoleToken = __TOKEN_JSON__;
+const bootstrap = __BOOTSTRAP_JSON__;
+
+const state = {
+  tab: "process",
+  subview: "timeline",
+  project: "",
+  kind: "all",
+  skillState: "all",
+  overview: null,
+  timeline: [],
+  nextBefore: null,
+  turns: [],
+  approvals: null,
+  knowledge: null,
+  digest: null,
+  selectedDigestDate: "",
+  busy: false,
+};
+
+const byId = id => document.getElementById(id);
+byId("mode-badge").textContent = bootstrap.mode || "学习服务";
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+}
+
+function formatTime(ts) {
+  if (!ts) return "—";
+  try {
+    return new Date(ts * 1000).toLocaleString("zh-CN", {hour12: false});
+  } catch {
+    return String(ts);
+  }
+}
+
+let toastTimer;
+function showToast(text, tone = "") {
+  const box = byId("toast");
+  box.textContent = text;
+  box.className = tone;
+  clearTimeout(toastTimer);
+  if (text) toastTimer = setTimeout(() => { box.textContent = ""; box.className = ""; }, 5000);
+}
+
+async function apiGet(path) {
+  const response = await fetch(path, {
+    headers: {"X-Hermes-Console-Token": consoleToken},
+    cache: "no-store",
+  });
+  const value = await response.json();
+  if (!response.ok || value.state === "failed") {
+    throw new Error(value.error || value.reason || "读取工作台数据失败");
+  }
+  return value;
+}
+
+async function apiPost(body) {
+  const response = await fetch("/api/action", {
+    method: "POST",
+    headers: {
+      "X-Hermes-Console-Token": consoleToken,
+      "Content-Type": "application/json",
+    },
+    cache: "no-store",
+    body: JSON.stringify(body),
+  });
+  const value = await response.json();
+  if (!response.ok || value.state === "failed") {
+    throw new Error(value.error || value.reason || "操作未完成");
+  }
+  return value;
+}
+
+// --- Diff engine (shared algorithm with desktop/review.html) ---
+const diffLimits = {bytes: 128 * 1024, lines: 2000, comparisons: 250000};
+const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity: "grapheme"}) : null;
+const lineEnding = /(?:\r\n|\r|\n)$/;
+
+function matchingPairs(left, right, budget, allowPartial = false) {
+  let start = 0, endLeft = left.length, endRight = right.length;
+  while (start < endLeft && start < endRight && left[start] === right[start]) start++;
+  while (endLeft > start && endRight > start && left[endLeft - 1] === right[endRight - 1]) { endLeft--; endRight--; }
+  const cost = (endLeft - start) * (endRight - start);
+  if (cost > budget.remaining && !allowPartial) return null;
+  const pairs = Array.from({length: start}, (_, i) => [i, i]);
+  if (cost > 0 && cost <= budget.remaining) {
+    budget.remaining -= cost;
+    const width = endRight - start + 1;
+    const lengths = new Uint16Array((endLeft - start + 1) * width);
+    const offset = (i, j) => (i - start) * width + j - start;
+    for (let i = endLeft - 1; i >= start; i--) {
+      for (let j = endRight - 1; j >= start; j--) {
+        lengths[offset(i, j)] = left[i] === right[j]
+          ? lengths[offset(i + 1, j + 1)] + 1
+          : Math.max(lengths[offset(i + 1, j)], lengths[offset(i, j + 1)]);
+      }
+    }
+    let i = start, j = start;
+    while (i < endLeft && j < endRight) {
+      if (left[i] === right[j]) pairs.push([i++, j++]);
+      else if (lengths[offset(i + 1, j)] >= lengths[offset(i, j + 1)]) i++;
+      else j++;
+    }
+  }
+  while (endLeft < left.length) pairs.push([endLeft++, endRight++]);
+  return pairs;
+}
+
+function alignLines(left, right) {
+  const pairs = matchingPairs(left, right, {remaining: diffLimits.comparisons});
+  if (!pairs) return null;
+  const rows = [];
+  let i = 0, j = 0;
+  for (const [nextLeft, nextRight] of [...pairs, [left.length, right.length]]) {
+    while (i < nextLeft || j < nextRight) rows.push([i < nextLeft ? i++ : null, j < nextRight ? j++ : null, true]);
+    if (i < left.length && j < right.length) rows.push([i++, j++, false]);
+  }
+  return rows;
+}
+
+function inlineParts(left, right, budget) {
+  if (!graphemes || left.length + right.length > 1024) return null;
+  const symbols = [left, right].map(text => {
+    const tokens = [];
+    for (const {segment} of graphemes.segment(text)) {
+      const last = tokens.length - 1;
+      if (/^\p{Decimal_Number}$/u.test(segment) && /^\p{Decimal_Number}+$/u.test(tokens[last] || "")) tokens[last] += segment;
+      else tokens.push(segment);
+    }
+    return tokens;
+  });
+  const pairs = matchingPairs(...symbols, budget, true);
+  return symbols.map((side, idx) => {
+    const same = new Set(pairs.map(p => p[idx]));
+    const parts = [];
+    for (const [pos, sym] of side.entries()) {
+      const changed = !same.has(pos);
+      const last = parts[parts.length - 1];
+      if (last?.changed === changed) last.text += sym;
+      else parts.push({text: sym, changed});
+    }
+    return parts;
+  });
+}
+
+function renderDiff(before, after, labels, absentLabel = "无", emptyLabel = "空") {
+  const texts = [before ?? "", after ?? ""];
+  const inBudget = texts[0].length + texts[1].length <= diffLimits.bytes && new TextEncoder().encode(texts.join("")).length <= diffLimits.bytes;
+  const lines = inBudget ? texts.map(t => t.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) || []) : null;
+  const rows = lines && lines[0].length + lines[1].length <= diffLimits.lines ? alignLines(...lines) : null;
+  if (!rows) {
+    const details = el("details", undefined, "diff");
+    details.append(el("summary", "差异较长，展开完整原文对照"));
+    const cols = el("div", undefined, "originals");
+    [before, after].forEach((t, idx) => {
+      const col = el("div");
+      col.append(el("h3", labels[idx]), el("pre", t === null ? absentLabel : t || emptyLabel));
+      cols.append(col);
+    });
+    details.append(cols);
+    return details;
+  }
+  const panel = el("div", undefined, "diff");
+  const captions = [before, after].map((t, idx) => labels[idx] + (t === null ? " · " + absentLabel : t === "" ? " · " + emptyLabel : ""));
+  const head = el("div", undefined, "diff-header");
+  head.append(el("span", captions[0]), el("span", captions[1], "diff-after"));
+  panel.append(head);
+  const visible = new Array(rows.length).fill(false);
+  rows.forEach(([, , changed], idx) => { if (changed) visible.fill(true, Math.max(0, idx - 3), Math.min(rows.length, idx + 4)); });
+  const budget = {remaining: diffLimits.comparisons};
+  let start = 0;
+  while (start < rows.length) {
+    let end = start + 1;
+    while (end < rows.length && visible[end] === visible[start]) end++;
+    const hunk = el("div", undefined, "diff-hunk");
+    hunk.append(el("div", captions[0], "diff-mobile-label diff-before"), el("div", captions[1], "diff-mobile-label diff-after"));
+    for (const [i, j, changed] of rows.slice(start, end)) {
+      const oldText = (lines[0][i] ?? "").replace(lineEnding, "");
+      const newText = (lines[1][j] ?? "").replace(lineEnding, "");
+      const parts = changed && i !== null && j !== null ? inlineParts(oldText, newText, budget) : null;
+      const row = el("div", undefined, "diff-row");
+      [true, false].forEach((isBefore, idx) => {
+        const lineIdx = isBefore ? i : j;
+        const side = isBefore ? "diff-before" : "diff-after";
+        if (lineIdx === null) { row.append(el("div", undefined, "diff-line diff-empty " + side)); return; }
+        const line = el("div", undefined, "diff-line " + side + (changed ? (isBefore ? " diff-removed" : " diff-added") : ""));
+        const code = el("span", parts ? undefined : (isBefore ? oldText : newText), "diff-code");
+        if (parts) for (const part of parts[idx]) code.append(el(part.changed ? "mark" : "span", part.text));
+        line.append(el("span", String(lineIdx + 1), "diff-number"), el("span", changed ? (isBefore ? "−" : "+") : "", "diff-sign"), code);
+        row.append(line);
+      });
+      hunk.append(row);
+    }
+    if (visible[start]) panel.append(hunk);
+    else {
+      const folded = el("details", undefined, "diff-context");
+      folded.append(el("summary", "展开 " + (end - start) + " 行未变内容"), hunk);
+      panel.append(folded);
+    }
+    start = end;
+  }
+  return panel;
+}
+
+// --- Header & Overview ---
+const reasonLabels = {
+  native_threshold: "达到复盘阈值",
+  idle_flush: "空闲自动复盘",
+  explicit_request: "主动请求复盘",
+  user_correction: "用户纠偏触发",
+  standing_preference: "长期偏好触发",
+  retry: "自动重试复盘",
+};
+const statusLabels = {completed: "已完成", failed: "失败", interrupted: "中断", unknown: "待核对"};
+const skillStateLabels = {
+  published: "已跨项目共享",
+  pending_review: "待共享审批",
+  withheld: "共享检查拦截",
+  automatic_kept: "自动保留在项目内",
+  kept_in_project: "人工保留在项目内",
+  project_only: "仅本项目可用",
+};
+const proposalStateLabels = {
+  pending: "待审批", duplicate: "重复提案", stale: "原条目已变化",
+  already_applied: "新内容已存在", unsupported: "需原生终端审核",
+};
+const memoryActionLabels = {add: "新增记忆", patch: "修订记忆", replace: "替换记忆", remove: "删除记忆"};
+
+function renderHeader(ov) {
+  const worker = ov.runtime?.worker || {};
+  const wb = byId("worker-badge");
+  if (worker.online) {
+    wb.textContent = "后台在线 · " + (worker.state || "idle");
+    wb.className = "pill ok";
+  } else {
+    wb.textContent = "后台离线（只读历史）";
+    wb.className = "pill warn";
+  }
+  const model = ov.runtime?.model || {};
+  const mb = byId("model-badge");
+  mb.textContent = model.active_model ? ("复盘模型：" + model.active_model + (model.effort ? " (" + model.effort + ")" : "")) : "复盘模型：默认";
+
+  const select = byId("project-select");
+  const previous = state.project;
+  select.replaceChildren(el("option", "全部项目（" + (ov.projects?.length || 0) + "）"));
+  select.firstChild.value = "";
+  for (const proj of ov.projects || []) {
+    const label = proj.name + (proj.pending_total ? " · 待审 " + proj.pending_total : "") + " (" + proj.review_count + " 轮)";
+    const opt = el("option", label);
+    opt.value = proj.path;
+    select.append(opt);
+  }
+  select.value = previous;
+
+  const appBadge = byId("tab-approvals-badge");
+  const pendingTotal = ov.counts?.pending_total || 0;
+  appBadge.textContent = String(pendingTotal);
+  appBadge.hidden = pendingTotal === 0;
+
+  const retryBadge = byId("tab-retries-badge");
+  const openRetries = ov.counts?.open_retries || 0;
+  retryBadge.textContent = String(openRetries);
+  retryBadge.hidden = openRetries === 0;
+
+  byId("updated-at").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", {hour12: false});
+}
+
+function renderPipeline(ov) {
+  const p = ov.pipeline || {};
+  const c = ov.counts || {};
+  const appsTotal = Object.values(p.applications || {}).reduce((a, b) => a + b, 0);
+  const stages = [
+    ["01 采集", "Hook 事件采集", String(p.total_turns ?? 0) + " 回合", "待消费事件 " + (p.pending_events ?? 0) + " · 进行中 " + (p.incomplete_turns ?? 0)],
+    ["02 复盘", "Hermes 后台复盘", String(c.reviews_7d ?? 0) + " 轮 / 7天", "累计 " + (c.reviews_total ?? 0) + " 轮 · 排队 " + (p.queued_reviews ?? 0)],
+    ["03 写入", "知识变更生效", String(c.applied_changes_7d ?? 0) + " 项 / 7天", "累计 " + (c.applied_changes_total ?? 0) + " 项 · 失败 " + (c.reviews_failed_7d ?? 0)],
+    ["04 审批", "人工审核与共享", String(c.pending_total ?? 0) + " 项待审", "记忆 " + (c.pending_memory ?? 0) + " · 共享 " + (c.pending_publication ?? 0) + " · 可撤回 " + (c.rollbacks ?? 0)],
+    ["05 召回", "跨项目共享与复用", String(c.published_skills ?? 0) + " 项共享技能", "已记录应用证据 " + appsTotal + " 次"],
+  ];
+  const strip = byId("pipeline-strip");
+  strip.replaceChildren(...stages.map(([num, title, val, sub]) => {
+    const box = el("div", undefined, "stage-box");
+    box.append(el("div", num, "stage-num"), el("div", title, "stage-title"), el("div", val, "stage-val"), el("div", sub, "stage-sub"));
+    return box;
+  }));
+}
+
+// --- Process Tab ---
+function renderTimelineItem(item) {
+  const card = el("article", undefined, "card");
+  const head = el("div", undefined, "between");
+  const left = el("div", undefined, "row");
+  left.append(el("span", item.project_name || "全局", "pill accent"));
+  if (item.kind === "review.finished") {
+    const tone = item.run_status === "completed" ? "ok" : item.run_status === "failed" ? "err" : "warn";
+    left.append(el("span", "复盘 · " + (statusLabels[item.run_status] || item.run_status), "pill " + tone));
+    if (item.reason) left.append(el("span", reasonLabels[item.reason] || item.reason, "pill"));
+    if (item.executor) left.append(el("span", item.executor, "pill"));
+  } else if (item.kind === "publication.applied") {
+    left.append(el("span", "技能已跨项目共享", "pill ok"));
+  } else if (item.kind === "publication.pending") {
+    left.append(el("span", "共享候选待检查", "pill warn"));
+  } else if (item.kind === "review.retry_scheduled") {
+    left.append(el("span", "已安排重试", "pill warn"));
+  } else if (item.kind === "update.notice") {
+    left.append(el("span", "运行时更新 · " + (item.update_state || ""), "pill"));
+  } else {
+    left.append(el("span", item.kind, "pill"));
+  }
+  head.append(left, el("span", formatTime(item.finished_at || item.created), "muted"));
+  card.append(head);
+
+  if (item.kind === "review.finished") {
+    if (item.summary) {
+      card.append(el("div", item.summary, "summary-box"));
+    } else if (item.message) {
+      card.append(el("p", item.message));
+    }
+    const st = item.stages || {};
+    const strip = el("div", undefined, "mini-stages");
+    strip.append(
+      el("span", "① 触发：" + (reasonLabels[st.trigger?.reason] || st.trigger?.reason || "后台") + (st.trigger?.turns ? " (" + st.trigger.turns + " 回合)" : ""), "mini-stage"),
+      el("span", "② 复盘：" + (st.review?.model || "默认模型") + (st.review?.duration_seconds != null ? " · " + st.review.duration_seconds + "s" : "") + (st.review?.api_calls ? " · " + st.review.api_calls + " 次调用" : ""), "mini-stage"),
+      el("span", "③ 写入：生效 " + (st.write?.applied || 0) + " / 待审 " + (st.write?.staged || 0) + (st.write?.refused ? " / 拒绝 " + st.write.refused : ""), "mini-stage"),
+    );
+    if (st.publication?.length) {
+      strip.append(el("span", "④ 共享：" + st.publication.map(p => p.name + " (" + (skillStateLabels[p.state] || p.state) + ")").join("、"), "mini-stage"));
+      strip.append(el("span", "⑤ 召回应用：" + (st.recall?.applications || 0) + " 次", "mini-stage"));
+    }
+    card.append(strip);
+
+    const entities = el("div", undefined, "entity-list");
+    for (const name of item.applied_entities || []) entities.append(el("span", "生效 " + name, "pill ok"));
+    for (const name of item.staged_entities || []) entities.append(el("span", "待审 " + name, "pill warn"));
+    if (item.refused_count) entities.append(el("span", "拒绝 " + item.refused_count + " 次操作", "pill err"));
+    if (item.usage?.input_tokens || item.usage?.output_tokens) {
+      entities.append(el("span", "Token " + (item.usage.input_tokens || 0) + " / " + (item.usage.output_tokens || 0)
+        + (item.usage.cache_read_tokens ? " · 缓存 " + item.usage.cache_read_tokens : ""), "pill"));
+    }
+    if (entities.children.length) card.append(entities);
+    for (const err of item.refused_reasons || []) card.append(el("p", "被拒绝原因：" + err, "muted"));
+    if (item.error) card.append(el("p", "错误：" + item.error, "pill err"));
+  } else {
+    card.append(el("p", item.message || item.skill || item.kind));
+    if (item.reason) card.append(el("p", "说明：" + item.reason, "muted"));
+  }
+
+  if (item.receipt) {
+    const details = el("details");
+    details.append(el("summary", "查看完整执行回执"), el("pre", item.receipt));
+    card.append(details);
+  }
+  return card;
+}
+
+function renderTimeline() {
+  const list = byId("timeline-list");
+  if (!state.timeline.length) {
+    list.replaceChildren(el("div", "当前筛选条件下暂无自进化记录。", "empty card"));
+  } else {
+    list.replaceChildren(...state.timeline.map(renderTimelineItem));
+  }
+  byId("load-more-btn").hidden = !state.nextBefore || state.subview !== "timeline";
+}
+
+function renderTurns() {
+  const container = byId("turns-list");
+  if (!state.turns.length) {
+    container.replaceChildren(el("div", "当前筛选条件下暂无已采集回合。", "empty card"));
+    return;
+  }
+  const card = el("div", undefined, "card");
+  const table = el("table", undefined, "table");
+  const thead = el("thead");
+  const tr = el("tr");
+  ["时间 / 项目", "来源", "采集与消费", "复盘进度", "召回与应用"].forEach(h => tr.append(el("th", h)));
+  thead.append(tr);
+  const tbody = el("tbody");
+  for (const t of state.turns) {
+    const row = el("tr");
+    const c1 = el("td");
+    c1.append(el("div", (t.source?.project || "").split("/").pop() || "全局"), el("div", formatTime(t.capture?.first_at), "muted"));
+    const c2 = el("td");
+    c2.append(el("div", t.source?.executor || "Codex App"), el("div", (t.source?.chat || "").slice(0, 12) + " / " + (t.source?.turn || "").slice(0, 10), "muted"));
+    const c3 = el("td");
+    c3.append(el("span", (t.consumption?.state === "consumed" ? "已消费" : "待消费") + " · " + (t.capture?.events || 0) + " 事件", "pill " + (t.consumption?.state === "consumed" ? "ok" : "warn")));
+    if (t.execution?.turn_status) c3.append(el("div", "终态：" + t.execution.turn_status, "muted"));
+    const c4 = el("td");
+    const revState = t.review?.state || "unknown";
+    const revTone = revState === "completed" ? "ok" : (revState === "failed" || revState === "blocked") ? "err" : "accent";
+    c4.append(el("span", revState, "pill " + revTone));
+    if (t.review?.writes) {
+      c4.append(el("div", "生效 " + (t.review.writes.applied || 0) + " · 待审 " + (t.review.writes.staged || 0), "muted"));
+    }
+    const c5 = el("td");
+    const offered = t.recall?.offered_skills || t.recall?.recommended_skills || [];
+    const delivered = t.recall?.body_deliveries || [];
+    const apps = t.recall?.application_evidence || [];
+    c5.append(el("div", offered.length ? "推荐：" + offered.slice(0, 3).join("、") : "无技能推荐", "muted"));
+    if (delivered.length || apps.length) {
+      c5.append(el("div", "加载 " + delivered.length + " · 应用证据 " + apps.length, "pill ok"));
+    }
+    row.append(c1, c2, c3, c4, c5);
+    tbody.append(row);
+  }
+  table.append(thead, tbody);
+  card.append(table);
+  container.replaceChildren(card);
+}
+
+// --- Approvals Tab ---
+function renderApprovals(data) {
+  const policySelect = byId("policy-select");
+  policySelect.disabled = !data.publication_policy_enabled;
+  if (data.publication_policy) policySelect.value = data.publication_policy;
+
+  const container = byId("approvals-container");
+  const groups = data.groups || [];
+  if (!groups.length) {
+    container.replaceChildren(el("div", "当前没有待审批项目，也没有可撤回的自动共享版本。", "empty card"));
+    return;
+  }
+  const fragments = [];
+  for (const group of groups) {
+    const card = el("section", undefined, "card");
+    const header = el("div", undefined, "between");
+    const titleBox = el("div");
+    titleBox.append(el("h2", group.name), el("div", group.project, "muted"));
+    const memory = group.memory || {proposals: [], decisions: []};
+    const pub = group.publication || {candidates: [], decisions: [], rollbacks: []};
+    const prunable = (memory.proposals || []).filter(p => ["duplicate", "stale", "already_applied"].includes(p.state));
+    const actions = el("div", undefined, "row");
+    if (prunable.length) {
+      const pruneBtn = el("button", "清理 " + prunable.length + " 项重复/过期提案");
+      pruneBtn.onclick = async () => {
+        if (!confirm("确认清理项目 " + group.name + " 中的 " + prunable.length + " 项重复或过期提案？")) return;
+        await runAction({action: "memory_prune", project: group.project, revision: memory.review_revision}, "已清理重复或过期提案");
+      };
+      actions.append(pruneBtn);
+    }
+    header.append(titleBox, actions);
+    card.append(header);
+
+    // Memory proposals
+    card.append(el("h3", "记忆待审（" + (memory.proposals?.length || 0) + "）"));
+    if (!memory.proposals?.length) {
+      card.append(el("p", "当前无待审记忆提案。", "muted"));
+    } else {
+      for (const p of memory.proposals) {
+        const item = el("div", undefined, "card");
+        item.style.background = "var(--surface-alt)";
+        const top = el("div", undefined, "between");
+        const meta = el("div", undefined, "row");
+        meta.append(el("strong", p.summary || "记忆提案 " + p.id), el("span", proposalStateLabels[p.state] || p.state, "pill " + (p.state === "pending" ? "warn" : "")));
+        top.append(meta, el("span", "ID " + p.id + " · " + formatTime(p.created_at), "muted"));
+        item.append(top);
+        if (p.reason) item.append(el("p", p.reason, "muted"));
+        for (const op of p.operations || []) {
+          item.append(el("div", memoryActionLabels[op.action] || op.action, "muted"));
+          item.append(renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容"));
+        }
+        const btns = el("div", undefined, "row");
+        const approve = el("button", "批准此修改", "primary");
+        approve.disabled = !p.can_approve;
+        approve.onclick = async () => {
+          if (!confirm("确认批准提案 " + p.id + " 并写入项目记忆？")) return;
+          await runAction({action: "memory_approve", project: group.project, id: p.id, revision: p.revision}, "已提交批准决定");
+        };
+        const reject = el("button", "丢弃提案", "danger");
+        reject.disabled = !p.can_reject;
+        reject.onclick = async () => {
+          if (!confirm("确认丢弃提案 " + p.id + "？")) return;
+          await runAction({action: "memory_reject", project: group.project, id: p.id, revision: p.revision}, "已丢弃该提案");
+        };
+        btns.append(approve, reject);
+        item.append(btns);
+        card.append(item);
+      }
+    }
+
+    // Publication candidates
+    card.append(el("h3", "通用技能待审（" + (pub.candidates?.length || 0) + "）"));
+    if (!pub.candidates?.length) {
+      card.append(el("p", "当前无待审跨项目共享候选。", "muted"));
+    } else {
+      for (const c of pub.candidates) {
+        const item = el("div", undefined, "card");
+        item.style.background = "var(--surface-alt)";
+        const top = el("div", undefined, "between");
+        top.append(el("strong", c.name), el("span", "版本 " + c.version, "pill accent"));
+        item.append(top);
+        if (c.reason) item.append(el("p", c.reason, "muted"));
+        for (const res of c.resources || []) {
+          const panel = el("details");
+          const body = el("div", "展开以加载文件差异…", "muted");
+          let loaded = false;
+          panel.append(el("summary", res.path + "（" + res.change + "）"), body);
+          panel.ontoggle = async () => {
+            if (!panel.open || loaded) return;
+            try {
+              const qs = new URLSearchParams({project: group.project, name: c.name, revision: c.revision, file: res.path});
+              const fileData = await apiGet("/api/publication-file?" + qs.toString());
+              loaded = true;
+              if (fileData.previous_unavailable) {
+                body.replaceChildren(el("p", "已共享版本的文件不可用，仅展示待审正文。", "muted"), el("pre", fileData.after || ""));
+              } else {
+                body.replaceChildren(renderDiff(fileData.before, fileData.after, ["已共享版本", "待审版本"], "无文件", "空文件"));
+              }
+            } catch (err) {
+              body.textContent = "加载文件差异失败：" + err.message;
+            }
+          };
+          item.append(panel);
+        }
+        const btns = el("div", undefined, "row");
+        btns.style.marginTop = "10px";
+        const shareBtn = el("button", "批准跨项目共享", "primary");
+        shareBtn.onclick = async () => {
+          if (!confirm("确认批准将技能 " + c.name + "（版本 " + c.version + "）跨项目共享？")) return;
+          await runAction({action: "publication_approve", project: group.project, name: c.name, revision: c.revision}, "已提交共享批准，等待后台发布检查");
+        };
+        const keepBtn = el("button", "保留在本项目");
+        keepBtn.onclick = async () => {
+          if (!confirm("确认将技能 " + c.name + " 保留在本项目内、不跨项目共享？")) return;
+          await runAction({action: "publication_keep", project: group.project, name: c.name, revision: c.revision}, "已将候选保留在本项目");
+        };
+        btns.append(shareBtn, keepBtn);
+        item.append(btns);
+        card.append(item);
+      }
+    }
+
+    // Autonomous rollbacks
+    if (pub.rollbacks?.length) {
+      card.append(el("h3", "可撤回的自动共享版本（" + pub.rollbacks.length + "）"));
+      for (const rb of pub.rollbacks) {
+        const row = el("div", undefined, "between");
+        row.style.padding = "8px 0";
+        row.style.borderTop = "1px solid var(--border)";
+        const info = el("div");
+        info.append(el("strong", rb.name + " · " + rb.version),
+          el("div", rb.previous_version ? "撤回后将恢复至 " + rb.previous_version : "撤回后将从跨项目目录移除（来源项目仍保留）", "muted"));
+        const btn = el("button", "撤回自动共享", "danger");
+        btn.onclick = async () => {
+          if (!confirm("确认撤回技能 " + rb.name + " 的自动共享版本 " + rb.version + "？")) return;
+          await runAction({action: "publication_rollback", project: group.project, name: rb.name, revision: rb.revision}, "已撤回自动共享版本");
+        };
+        row.append(info, btn);
+        card.append(row);
+      }
+    }
+
+    // Recent decisions
+    const recentMem = (memory.decisions || []).slice(-5).reverse();
+    const recentPub = (pub.decisions || []).slice(0, 5);
+    if (recentMem.length || recentPub.length) {
+      const det = el("details");
+      det.append(el("summary", "查看最近处理记录（记忆 " + recentMem.length + " · 共享 " + recentPub.length + "）"));
+      for (const d of recentMem) {
+        det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + d.decision + " → " + d.state, "muted"));
+      }
+      for (const d of recentPub) {
+        det.append(el("p", formatTime(d.at) + " · 共享 " + d.name + " (" + d.version + ") → " + d.state + (d.reason ? " · " + d.reason : ""), "muted"));
+      }
+      card.append(det);
+    }
+    fragments.push(card);
+  }
+  container.replaceChildren(...fragments);
+}
+
+// --- Knowledge Tab ---
+function renderKnowledge(data) {
+  const filtered = (data.skills || []).filter(s => state.skillState === "all" || s.state === state.skillState);
+  const skillsBox = byId("knowledge-skills");
+  if (!filtered.length) {
+    skillsBox.replaceChildren(el("div", "当前筛选条件下没有技能记录。", "empty card"));
+  } else {
+    const card = el("div", undefined, "card");
+    card.append(el("h2", "技能资产目录（" + filtered.length + "）"));
+    const table = el("table", undefined, "table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["技能名", "共享状态", "来源项目", "版本 / 文件", "应用与验证"].forEach(h => hr.append(el("th", h)));
+    thead.append(hr);
+    const tbody = el("tbody");
+    for (const s of filtered) {
+      const tr = el("tr");
+      const tone = s.state === "published" ? "ok" : s.state === "pending_review" ? "warn" : s.state === "withheld" ? "err" : "";
+      const c1 = el("td");
+      c1.append(el("strong", s.name));
+      if (s.reason) c1.append(el("div", s.reason, "muted"));
+      const c2 = el("td");
+      c2.append(el("span", skillStateLabels[s.state] || s.state, "pill " + tone));
+      if (s.automatic_shared) c2.append(el("div", "自主审查共享", "muted"));
+      const c3 = el("td", (s.origin_names || []).join("、") || "—");
+      const c4 = el("td");
+      c4.append(el("div", "当前：" + (s.current_version || "—").slice(0, 14)),
+        el("div", (s.files || []).join(", ") || "—", "muted"));
+      const c5 = el("td", "应用 " + (s.applications || 0) + " · 已验证 " + (s.verified || 0));
+      tr.append(c1, c2, c3, c4, c5);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    card.append(table);
+    skillsBox.replaceChildren(card);
+  }
+
+  const memBox = byId("knowledge-memories");
+  memBox.replaceChildren();
+  if (data.memory_entries && data.memory_entries.length) {
+    for (const entry of data.memory_entries) {
+      const p = el("div", undefined, "summary-box");
+      p.textContent = entry.text;
+      memBox.append(p);
+    }
+  } else {
+    if (data.memory_note) memBox.append(el("p", data.memory_note, "muted"));
+    if (!data.memory_counts?.length) memBox.append(el("p", "暂无已索引的项目记忆。", "muted"));
+    for (const row of data.memory_counts || []) {
+      const line = el("div", undefined, "between");
+      line.style.padding = "6px 0";
+      line.style.borderBottom = "1px solid var(--border)";
+      line.append(el("span", row.name), el("span", row.count + " 条记忆", "pill"));
+      memBox.append(line);
+    }
+    if (!state.project) memBox.append(el("p", "在顶部选择具体项目后，可在线查看该项目记忆正文。", "muted"));
+  }
+
+  const appBox = byId("knowledge-applications");
+  if (!data.recent_applications?.length) {
+    appBox.replaceChildren(el("p", "暂无已记录的技能应用证据。", "muted"));
+  } else {
+    appBox.replaceChildren(...data.recent_applications.slice(0, 15).map(a => {
+      const row = el("div", undefined, "between");
+      row.style.padding = "7px 0";
+      row.style.borderBottom = "1px solid var(--border)";
+      const left = el("div");
+      left.append(el("strong", a.name || "—"), el("div", (a.project_name || "") + " · " + formatTime(a.created), "muted"));
+      const right = el("span", (a.validation || a.application || "recorded"), "pill " + (a.validation === "verified" ? "ok" : ""));
+      row.append(left, right);
+      return row;
+    }));
+  }
+}
+
+// --- Reports & Health Tab ---
+function renderDigest(data) {
+  const datesBox = byId("digest-dates");
+  const contentBox = byId("digest-content");
+  const available = data.available || [];
+  if (!available.length) {
+    datesBox.replaceChildren(el("p", "尚未生成每日自进化日报（每天 09:30 生成前一日汇总）。", "muted"));
+    contentBox.replaceChildren(el("div", "暂无日报正文。", "empty"));
+    return;
+  }
+  datesBox.replaceChildren(...available.map(item => {
+    const btn = el("button", undefined, "date-btn" + (item.date === data.date ? " active" : ""));
+    btn.append(el("div", item.date), el("div", item.preview || "查看日报", "muted"));
+    btn.onclick = () => { state.selectedDigestDate = item.date; loadDigest(); };
+    return btn;
+  }));
+  if (!data.content) {
+    contentBox.replaceChildren(el("div", "该日期没有日报文件。", "empty"));
+    return;
+  }
+  const wrap = el("div");
+  for (const rawLine of data.content.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("# ")) wrap.append(el("h2", line.slice(2)));
+    else if (line.startsWith("## ")) wrap.append(el("h3", line.slice(3)));
+    else if (line.startsWith("- ")) wrap.append(el("div", "• " + line.slice(2), "summary-box"));
+    else wrap.append(el("p", line, "muted"));
+  }
+  contentBox.replaceChildren(wrap);
+}
+
+function renderRetriesAndHealth(ov) {
+  const retriesBox = byId("retries-container");
+  const retries = ov.retries || [];
+  if (!retries.length) {
+    retriesBox.replaceChildren(el("p", "当前无异常或重试队列记录。", "muted"));
+  } else {
+    const table = el("table", undefined, "table");
+    const thead = el("thead");
+    const hr = el("tr");
+    ["项目 / 尝试 ID", "状态", "原因", "更新时间", "操作"].forEach(h => hr.append(el("th", h)));
+    thead.append(hr);
+    const tbody = el("tbody");
+    for (const r of retries) {
+      const tr = el("tr");
+      const c1 = el("td");
+      c1.append(el("div", r.project_name || "全局"), el("div", r.attempt_id, "muted"));
+      const tone = r.state === "completed" || r.state === "closed" ? "ok" : (r.state === "blocked" || r.state === "exhausted") ? "err" : "warn";
+      const c2 = el("td");
+      c2.append(el("span", r.state, "pill " + tone));
+      if (r.due) c2.append(el("div", "计划：" + formatTime(r.due), "muted"));
+      const c3 = el("td", r.reason || "—");
+      const c4 = el("td", formatTime(r.updated));
+      const c5 = el("td");
+      if (["waiting", "blocked", "exhausted", "ready"].includes(r.state)) {
+        const row = el("div", undefined, "row");
+        const retryBtn = el("button", "重试");
+        retryBtn.onclick = async () => {
+          try {
+            const preview = await apiGet("/api/retry-preview?attempt=" + encodeURIComponent(r.attempt_id));
+            if (!confirm("确认立即重试尝试 " + r.attempt_id + "？（预览状态：" + (preview.state || "ready") + "）")) return;
+            await runAction({action: "retry_apply", attempt: r.attempt_id}, "已提交复盘重试");
+          } catch (err) {
+            showToast(err.message, "err");
+          }
+        };
+        const closeBtn = el("button", "关闭", "danger");
+        closeBtn.onclick = async () => {
+          const note = prompt("填写关闭该异常重试记录的原因：", "已在工作台核对并关闭");
+          if (!note || !note.trim()) return;
+          await runAction({action: "retry_close", attempt: r.attempt_id, note: note.trim()}, "已关闭该重试记录");
+        };
+        row.append(retryBtn, closeBtn);
+        c5.append(row);
+      } else {
+        c5.textContent = "—";
+      }
+      tr.append(c1, c2, c3, c4, c5);
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    retriesBox.replaceChildren(table);
+  }
+
+  const rt = ov.runtime || {};
+  const cards = [
+    ["学习后台", (rt.worker?.online ? "在线" : "离线") + " · " + (rt.worker?.state || "unknown"),
+      "PID " + (rt.worker?.pid || "—") + " · API v" + (rt.worker?.learning_api || "—") + " · 采集范围 " + (rt.capture_scope || "—")],
+    ["模型与共享策略", (rt.model?.active_model || "默认") + (rt.model?.effort ? " (" + rt.model.effort + ")" : ""),
+      "共享策略：" + (rt.publication_policy || "未启用") + " · 日报时区：" + (rt.notification_digest?.timezone || "local")],
+    ["运行时更新", (rt.update?.state || "unknown") + (rt.update?.current ? " · " + rt.update.current : ""),
+      "更新策略：" + (rt.update?.mode || "—") + (rt.update?.latest ? " · 最新稳定版 " + rt.update.latest : "")],
+  ];
+  byId("runtime-health").replaceChildren(...cards.map(([title, val, sub]) => {
+    const box = el("div", undefined, "stage-box");
+    box.append(el("div", title, "stage-title"), el("div", val, "muted"), el("div", sub, "stage-sub"));
+    return box;
+  }));
+}
+
+// --- Data Loading & Actions ---
+async function loadOverview() {
+  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
+  const ov = await apiGet("/api/overview" + qs);
+  state.overview = ov;
+  renderHeader(ov);
+  renderPipeline(ov);
+  if (state.tab === "reports") renderRetriesAndHealth(ov);
+}
+
+async function loadTimeline(append = false) {
+  const params = new URLSearchParams({kind: state.kind, limit: "25"});
+  if (state.project) params.set("project", state.project);
+  if (append && state.nextBefore) params.set("before", String(state.nextBefore));
+  const data = await apiGet("/api/timeline?" + params.toString());
+  state.timeline = append ? [...state.timeline, ...data.items] : data.items;
+  state.nextBefore = data.has_more ? data.next_before : null;
+  renderTimeline();
+}
+
+async function loadTurns() {
+  const params = new URLSearchParams({limit: "25"});
+  if (state.project) params.set("project", state.project);
+  const data = await apiGet("/api/turns?" + params.toString());
+  state.turns = data.turns || [];
+  renderTurns();
+}
+
+async function loadApprovals() {
+  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
+  const data = await apiGet("/api/approvals" + qs);
+  state.approvals = data;
+  renderApprovals(data);
+}
+
+async function loadKnowledge() {
+  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
+  const data = await apiGet("/api/knowledge" + qs);
+  state.knowledge = data;
+  renderKnowledge(data);
+}
+
+async function loadDigest() {
+  const qs = state.selectedDigestDate ? "?date=" + encodeURIComponent(state.selectedDigestDate) : "";
+  const data = await apiGet("/api/digest" + qs);
+  state.digest = data;
+  state.selectedDigestDate = data.date || "";
+  renderDigest(data);
+}
+
+async function refreshActive(silent = false) {
+  if (state.busy) return;
+  state.busy = true;
+  const btn = byId("refresh-btn");
+  btn.disabled = true;
+  try {
+    await loadOverview();
+    if (state.tab === "process") {
+      if (state.subview === "timeline") await loadTimeline(false);
+      else await loadTurns();
+    } else if (state.tab === "approvals") {
+      await loadApprovals();
+    } else if (state.tab === "knowledge") {
+      await loadKnowledge();
+    } else if (state.tab === "reports") {
+      await loadDigest();
+      renderRetriesAndHealth(state.overview);
+    }
+    if (!silent) showToast("已刷新最新自进化状态", "ok");
+  } catch (err) {
+    showToast(err.message || "刷新失败", "err");
+  } finally {
+    state.busy = false;
+    btn.disabled = false;
+  }
+}
+
+async function runAction(payload, successMessage) {
+  try {
+    const res = await apiPost(payload);
+    showToast(successMessage + (res.state ? "（状态：" + res.state + "）" : ""), "ok");
+    await refreshActive(true);
+  } catch (err) {
+    showToast(err.message || "提交失败", "err");
+  }
+}
+
+// --- Event Wiring ---
+document.querySelectorAll("button.tab").forEach(btn => {
+  btn.onclick = () => {
+    state.tab = btn.dataset.tab;
+    document.querySelectorAll("button.tab").forEach(b => b.classList.toggle("active", b === btn));
+    ["process", "approvals", "knowledge", "reports"].forEach(name => {
+      byId("view-" + name).hidden = name !== state.tab;
+    });
+    refreshActive(true);
+  };
+});
+
+document.querySelectorAll("[data-subview]").forEach(btn => {
+  btn.onclick = () => {
+    state.subview = btn.dataset.subview;
+    document.querySelectorAll("[data-subview]").forEach(b => b.classList.toggle("active", b === btn));
+    byId("timeline-list").hidden = state.subview !== "timeline";
+    byId("turns-list").hidden = state.subview !== "turns";
+    byId("kind-filters").hidden = state.subview !== "timeline";
+    byId("load-more-btn").hidden = state.subview !== "timeline" || !state.nextBefore;
+    refreshActive(true);
+  };
+});
+
+document.querySelectorAll("[data-kind]").forEach(btn => {
+  btn.onclick = () => {
+    state.kind = btn.dataset.kind;
+    document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("active", b === btn));
+    loadTimeline(false).catch(err => showToast(err.message, "err"));
+  };
+});
+
+document.querySelectorAll("[data-skill-state]").forEach(btn => {
+  btn.onclick = () => {
+    state.skillState = btn.dataset.skillState;
+    document.querySelectorAll("[data-skill-state]").forEach(b => b.classList.toggle("active", b === btn));
+    if (state.knowledge) renderKnowledge(state.knowledge);
+  };
+});
+
+byId("project-select").onchange = e => {
+  state.project = e.target.value;
+  refreshActive(true);
+};
+byId("refresh-btn").onclick = () => refreshActive(false);
+byId("load-more-btn").onclick = () => loadTimeline(true).catch(err => showToast(err.message, "err"));
+byId("selftest-btn").onclick = async () => {
+  if (!confirm("运行隔离自检会在临时目录验证原生审批契约，不调用模型、不修改现有知识。确认继续？")) return;
+  await runAction({action: "self_test"}, "隔离自检已通过");
+};
+byId("policy-select").onchange = async e => {
+  const nextMode = e.target.value;
+  const prevMode = state.approvals?.publication_policy || "manual";
+  if (!confirm("确认将通用技能共享策略从 " + prevMode + " 切换为 " + nextMode + "？")) {
+    e.target.value = prevMode;
+    return;
+  }
+  await runAction({action: "publication_policy", mode: nextMode}, "已更新技能共享策略为 " + nextMode);
+};
+
+setInterval(() => {
+  if (!document.hidden && !state.busy) refreshActive(true);
+}, 20000);
+
+refreshActive(true);
+</script>
+</html>

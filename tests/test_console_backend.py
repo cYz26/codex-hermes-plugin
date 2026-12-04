@@ -1,0 +1,208 @@
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from hermes_codex_learning import console, mcp
+from hermes_codex_learning.config import Settings
+from hermes_codex_learning.store import ReadStore, Store, digest
+
+
+class ConsoleBackendTests(unittest.TestCase):
+    def _make_env(self, tmp: Path, *, data_policy=None):
+        home = tmp / "home"
+        home.mkdir(parents=True)
+        proj_a = tmp / "proj-a"
+        proj_b = tmp / "proj-b"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        settings = Settings(
+            home=home,
+            project=proj_a,
+            source=tmp / "hermes",
+            python=Path(sys.executable),
+            capture_scope="global",
+            checked_publication=True,
+            data_policy=data_policy or {},
+        )
+        return settings, proj_a, proj_b
+
+    def test_overview_timeline_turns_knowledge_and_digest_aggregate_real_store(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            settings, proj_a, proj_b = self._make_env(tmp)
+            store = Store(settings.state)
+            now = time.time()
+            try:
+                # Pending native memory proposal file referenced by a review notice
+                pending_dir = settings.home / "pending" / "memory"
+                pending_dir.mkdir(parents=True)
+                (pending_dir / "11111111.json").write_text(json.dumps({"id": "11111111"}))
+
+                store.notice({
+                    "id": "rev-1:result",
+                    "intent_id": "intent-1",
+                    "kind": "review.finished",
+                    "project": str(proj_a),
+                    "executor": "Codex App",
+                    "reason": "native_threshold",
+                    "run_status": "completed",
+                    "started_at": now - 60,
+                    "finished_at": now - 40,
+                    "applied_entities": ["skill:demo-skill"],
+                    "staged": [{"tool": "memory", "result": {"pending_id": "11111111"}}],
+                    "refused": [{"tool": "skill_manage", "result": {"error": "Budget exceeded"}}],
+                    "usage": {"model": "ark:gpt-6-2-sol", "api_calls": 3, "input_tokens": 1200, "output_tokens": 300},
+                    "review_summary": "沉淀了工作台验证步骤，令牌 Bearer secret-token-123 应被过滤。",
+                    "receipt": "完整回执正文",
+                })
+                store.notice({
+                    "id": "pub-1",
+                    "kind": "publication.applied",
+                    "project": str(proj_b),
+                    "name": "demo-skill",
+                    "message": "Hermes 已发布 1 项通用技能：demo-skill",
+                })
+                store.set("review-input:intent-1", {"turns": [{"ref": "t1"}, {"ref": "t2"}], "coverage_gaps": []})
+                store.set("knowledge-index-v1", {
+                    "memory": {digest(["MEMORY.md", "m1"]): {"project": str(proj_a)}},
+                    "skills": {"demo-skill": {"projects": [str(proj_a)]}},
+                })
+                store.set("artifact-read-cache", {
+                    "demo-skill": {"artifact": {"version": "v2", "files": {"SKILL.md": "sha-1"}}},
+                })
+                store.set("publications-v1", {
+                    "demo-skill": {"artifact": {"version": "v2", "files": {"SKILL.md": "sha-1"}}, "sources": [str(proj_a)]},
+                })
+                with store.db:
+                    store.db.execute(
+                        "INSERT INTO application_evidence(id, payload, created) VALUES (?,?,?)",
+                        ("app-1", json.dumps({"id": "app-1", "name": "demo-skill", "version": "v2",
+                                              "project": str(proj_a), "validation": "verified"}), now - 10),
+                    )
+                    store.db.execute(
+                        "INSERT INTO review_retries(id, handle, state, due, payload, updated) VALUES (?,?,?,?,?,?)",
+                        ("att-1", "h1", "waiting", now + 300,
+                         json.dumps({"project": str(proj_a), "root_intent": "intent-0", "reason": "timeout"}), now - 5),
+                    )
+                store.capture({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "chat-1",
+                    "turn_id": "turn-1",
+                    "bridge_project": str(proj_a),
+                    "bridge_host": "host-1",
+                    "bridge_executor": "Codex App",
+                })
+                digest_dir = settings.home / "reports" / "self-evolution"
+                digest_dir.mkdir(parents=True)
+                (digest_dir / "2026-12-03.md").write_text("# Hermes 自进化日报 · 2026-12-03\n\n- 复盘 1 轮。\n", encoding="utf-8")
+            finally:
+                store.close()
+
+            read_store = ReadStore(settings.state)
+            try:
+                ov = console.overview(settings, read_store, now=now)
+                self.assertEqual(ov["counts"]["reviews_total"], 1)
+                self.assertEqual(ov["counts"]["pending_memory"], 1)
+                self.assertEqual(ov["counts"]["published_skills"], 1)
+                self.assertEqual(ov["counts"]["open_retries"], 1)
+                self.assertEqual(ov["digests"][0]["date"], "2026-12-03")
+                proj_entry = next(p for p in ov["projects"] if p["path"] == str(proj_a))
+                self.assertEqual(proj_entry["pending_memory_count"], 1)
+                self.assertEqual(proj_entry["memory_count"], 1)
+
+                tl = console.timeline(settings, read_store, kind="review", limit=10)
+                self.assertEqual(len(tl["items"]), 1)
+                item = tl["items"][0]
+                self.assertIn("[REDACTED]", item["summary"])
+                self.assertNotIn("secret-token-123", item["summary"])
+                self.assertEqual(item["stages"]["trigger"]["turns"], 2)
+                self.assertEqual(item["stages"]["write"], {"applied": 1, "staged": 1, "refused": 1})
+                self.assertEqual(item["stages"]["publication"][0]["state"], "published")
+                self.assertEqual(item["stages"]["recall"]["applications"], 1)
+
+                turn_view = console.turns(settings, read_store, project=str(proj_a), limit=5)
+                self.assertEqual(turn_view["total_returned"], 1)
+                self.assertEqual(turn_view["turns"][0]["source"]["turn"], "turn-1")
+
+                kn = console.knowledge(settings, read_store)
+                self.assertEqual(len(kn["skills"]), 1)
+                self.assertEqual(kn["skills"][0]["state"], "published")
+                self.assertEqual(kn["skills"][0]["verified"], 1)
+
+                dg = console.digest(settings, day="2026-12-03")
+                self.assertIn("复盘 1 轮", dg["content"])
+                with self.assertRaises(ValueError):
+                    console.digest(settings, day="../secret")
+                with self.assertRaises(ValueError):
+                    console.overview(settings, read_store, project="relative/path")
+            finally:
+                read_store.close()
+
+    def test_enterprise_inactive_boundary_withholds_bodies_and_console_not_in_mcp(self):
+        self.assertFalse(any("console" in tool["name"] for tool in mcp.TOOLS))
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            settings, proj_a, _ = self._make_env(tmp, data_policy={"mode": "trusted_enterprise"})
+            store = Store(settings.state)
+            try:
+                store.notice({
+                    "id": "rev-ent:result",
+                    "kind": "review.finished",
+                    "project": str(proj_a),
+                    "run_status": "completed",
+                    "review_summary": "机密总结正文",
+                    "receipt": "机密回执正文",
+                })
+            finally:
+                store.close()
+            read_store = ReadStore(settings.state)
+            try:
+                tl = console.timeline(settings, read_store)
+                self.assertIsNone(tl["items"][0]["summary"])
+                self.assertNotIn("机密回执正文", tl["items"][0]["receipt"])
+            finally:
+                read_store.close()
+
+    def test_scoped_storage_counts_only_scoped_project_pending_files(self):
+        from hermes_codex_learning.shared_storage import directories
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            home = tmp / "home"
+            home.mkdir(parents=True)
+            proj_a = tmp / "proj-a"
+            proj_a.mkdir()
+            settings = Settings(
+                home=home,
+                project=proj_a,
+                source=tmp / "hermes",
+                python=Path(sys.executable),
+                capture_scope="global",
+                checked_publication=True,
+                scoped_storage=True,
+            )
+            # Legacy home/pending/memory file should NOT be counted in scoped_storage mode
+            legacy_dir = settings.home / "pending" / "memory"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "aaaaaaaa.json").write_text(json.dumps({"id": "aaaaaaaa"}))
+            # Scoped project pending file SHOULD be counted
+            scoped_dir = directories(settings, str(proj_a))[0] / "pending" / "memory"
+            scoped_dir.mkdir(parents=True)
+            (scoped_dir / "bbbbbbbb.json").write_text(json.dumps({"id": "bbbbbbbb"}))
+            store = Store(settings.state)
+            store.close()
+            read_store = ReadStore(settings.state)
+            try:
+                ov = console.overview(settings, read_store)
+                self.assertEqual(ov["counts"]["pending_memory"], 1)
+                self.assertEqual(ov["projects"][0]["pending_memory_count"], 1)
+            finally:
+                read_store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
