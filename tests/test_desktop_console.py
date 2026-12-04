@@ -83,6 +83,25 @@ class DesktopConsoleTests(unittest.TestCase):
         self.assertIn("Permission denied", str(ctx.exception))
         self.assertNotIn("secret-tok", str(ctx.exception))
 
+    def test_approvals_inbox_skips_shared_status_when_bridge_supports_it(self):
+        mod = self.console_module()
+        project = "/proj-a"
+        for supported in (False, True):
+            with self.subTest(supported=supported):
+                client = mod.BridgeConsole("/python", "/bridge", "/learning/bridge.json")
+                overview = {"projects": [{"path": project, "pending_memory_count": 1}]}
+                if supported:
+                    overview["capabilities"] = {"compact_approvals": True}
+                memory = {"proposals": [{"id": "11111111", "revision": "a" * 64}], "decisions": []}
+                publication = {"candidates": [], "decisions": []}
+                with patch.object(client, "_run", side_effect=[overview, memory, publication]) as read:
+                    inbox = client.approvals_inbox()
+                expected = ["approvals", "list", "--cwd", project]
+                if supported:
+                    expected.append("--omit-shared-status")
+                self.assertEqual(read.call_args_list[1].args[0], expected)
+                self.assertEqual(inbox["groups"][0]["memory"], memory)
+
     def _server(self):
         mod = self.console_module()
         backend = SimpleNamespace(

@@ -113,6 +113,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 #toast.ok { border-color: var(--ok); color: var(--ok); }
 #toast.warn { border-color: var(--warn); color: var(--warn); }
 #toast.err { border-color: var(--err); color: var(--err); }
+#panel-status { margin: 0 0 12px; }
 @media (max-width: 960px) {
   .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-2, .grid-3, .digest-layout { grid-template-columns: 1fr; }
@@ -154,6 +155,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 </header>
 <main>
   <div id="toast" role="status" aria-live="polite"></div>
+  <p id="panel-status" class="muted" role="status" hidden></p>
   <section id="view-process">
     <div id="pipeline-strip" class="pipeline"></div>
     <div class="toolbar">
@@ -252,10 +254,7 @@ const state = {
   turns: [],
   approvals: null,
   knowledge: null,
-  digest: null,
   selectedDigestDate: "",
-  busy: false,
-  silentFailures: 0,
 };
 
 const byId = id => document.getElementById(id);
@@ -900,7 +899,7 @@ function renderDigest(data) {
   datesBox.replaceChildren(...available.map(item => {
     const btn = el("button", undefined, "date-btn" + (item.date === data.date ? " active" : ""));
     btn.append(el("div", item.date), el("div", item.preview || "查看日报", "muted"));
-    btn.onclick = () => { state.selectedDigestDate = item.date; loadDigest(); };
+    btn.onclick = () => { state.selectedDigestDate = item.date; loadPanel(); };
     return btn;
   }));
   if (!data.content) {
@@ -989,85 +988,140 @@ function renderRetriesAndHealth(ov) {
 }
 
 // --- Data Loading & Actions ---
-async function loadOverview() {
-  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
-  const ov = await apiGet("/api/overview" + qs);
-  state.overview = ov;
-  renderHeader(ov);
-  renderPipeline(ov);
-  if (state.tab === "reports") renderRetriesAndHealth(ov);
+const panels = {
+  timeline: {
+    containers: ["timeline-list"],
+    render(data, append) {
+      state.timeline = append ? [...state.timeline, ...data.items] : data.items;
+      state.nextBefore = data.has_more ? data.next_before : null;
+      renderTimeline();
+    },
+  },
+  turns: {
+    containers: ["turns-list"],
+    render(data) {
+      state.turns = data.turns || [];
+      renderTurns();
+    },
+  },
+  approvals: {
+    containers: ["approvals-container"],
+    render(data) {
+      state.approvals = data;
+      renderApprovals(data);
+    },
+  },
+  knowledge: {
+    containers: ["knowledge-skills", "knowledge-memories", "knowledge-applications"],
+    render(data) {
+      state.knowledge = data;
+      renderKnowledge(data);
+    },
+  },
+  digest: {containers: ["digest-dates", "digest-content"], render: renderDigest},
+};
+const pendingReads = new Map();
+const renderedPanels = new Map();
+let overviewRequest, panelRequest;
+
+function readData(path, force) {
+  if (!force && pendingReads.has(path)) return pendingReads.get(path);
+  const request = apiGet(path).finally(() => {
+    if (pendingReads.get(path) === request) pendingReads.delete(path);
+  });
+  pendingReads.set(path, request);
+  return request;
 }
 
-async function loadTimeline(append = false) {
-  const params = new URLSearchParams({kind: state.kind, limit: "25"});
-  if (state.project) params.set("project", state.project);
-  if (append && state.nextBefore) params.set("before", String(state.nextBefore));
-  const data = await apiGet("/api/timeline?" + params.toString());
-  state.timeline = append ? [...state.timeline, ...data.items] : data.items;
-  state.nextBefore = data.has_more ? data.next_before : null;
-  renderTimeline();
-}
-
-async function loadTurns() {
-  const params = new URLSearchParams({limit: "25"});
-  if (state.project) params.set("project", state.project);
-  const data = await apiGet("/api/turns?" + params.toString());
-  state.turns = data.turns || [];
-  renderTurns();
-}
-
-async function loadApprovals() {
-  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
-  const data = await apiGet("/api/approvals" + qs);
-  state.approvals = data;
-  renderApprovals(data);
-}
-
-async function loadKnowledge() {
-  const qs = state.project ? "?project=" + encodeURIComponent(state.project) : "";
-  const data = await apiGet("/api/knowledge" + qs);
-  state.knowledge = data;
-  renderKnowledge(data);
-}
-
-async function loadDigest() {
-  const qs = state.selectedDigestDate ? "?date=" + encodeURIComponent(state.selectedDigestDate) : "";
-  const data = await apiGet("/api/digest" + qs);
-  state.digest = data;
-  state.selectedDigestDate = data.date || "";
-  renderDigest(data);
-}
-
-async function refreshActive(silent = false) {
-  if (state.busy) return;
-  state.busy = true;
-  const btn = byId("refresh-btn");
-  btn.disabled = true;
+async function loadOverview(force) {
+  const project = state.project;
+  const query = project ? "?project=" + encodeURIComponent(project) : "";
+  const request = readData("/api/overview" + query, force);
+  overviewRequest = request;
   try {
-    await loadOverview();
-    if (state.tab === "process") {
-      if (state.subview === "timeline") await loadTimeline(false);
-      else await loadTurns();
-    } else if (state.tab === "approvals") {
-      await loadApprovals();
-    } else if (state.tab === "knowledge") {
-      await loadKnowledge();
-    } else if (state.tab === "reports") {
-      await loadDigest();
-      renderRetriesAndHealth(state.overview);
+    const overview = await request;
+    if (overviewRequest !== request || state.project !== project) return true;
+    state.overview = overview;
+    renderHeader(overview);
+    renderPipeline(overview);
+    if (state.tab === "reports") renderRetriesAndHealth(overview);
+    return true;
+  } catch {
+    if (overviewRequest === request && state.project === project && !state.overview) {
+      const badge = byId("worker-badge");
+      badge.textContent = "概览暂不可用";
+      badge.className = "pill warn";
     }
-    if (!silent) showToast("已刷新最新自进化状态", "ok");
-    state.silentFailures = 0;
-  } catch (err) {
-    if (silent) {
-      state.silentFailures += 1;
-      if (state.silentFailures >= 2) showToast(err.message || "后台刷新失败", "err");
-    } else {
-      showToast(err.message || "刷新失败", "err");
+    return false;
+  }
+}
+
+function setPanelStatus(text) {
+  const status = byId("panel-status");
+  status.textContent = text;
+  status.hidden = !text;
+}
+
+async function loadPanel({force = false, append = false} = {}) {
+  const name = state.tab === "process" ? state.subview : state.tab === "reports" ? "digest" : state.tab;
+  const panel = panels[name];
+  const params = new URLSearchParams();
+  if (name === "digest") {
+    if (state.selectedDigestDate) params.set("date", state.selectedDigestDate);
+  } else {
+    if (state.project) params.set("project", state.project);
+    if (name === "timeline") params.set("kind", state.kind);
+    if (name === "timeline" || name === "turns") params.set("limit", "25");
+  }
+  const query = params.toString();
+  const path = "/api/" + name + (query ? "?" + query : "");
+  const hasContent = renderedPanels.get(name) === path;
+  if (append && (name !== "timeline" || !hasContent || !state.nextBefore)) return true;
+  if (!hasContent) {
+    for (const id of panel.containers) byId(id).replaceChildren();
+    renderedPanels.delete(name);
+    if (name === "knowledge") state.knowledge = null;
+    if (name === "approvals") {
+      state.approvals = null;
+      byId("policy-select").disabled = true;
+    }
+    if (name === "timeline") {
+      state.nextBefore = null;
+      byId("load-more-btn").hidden = true;
+    }
+  }
+  if (name === "digest" && state.overview) renderRetriesAndHealth(state.overview);
+  setPanelStatus(hasContent ? "" : "正在加载当前页面…");
+  const url = append ? path + "&before=" + encodeURIComponent(state.nextBefore) : path;
+  const read = {request: readData(url, force)};
+  panelRequest = read;
+  if (name === "timeline") byId("load-more-btn").disabled = true;
+  try {
+    const data = await read.request;
+    if (panelRequest !== read) return true;
+    panel.render(data, append);
+    renderedPanels.set(name, path);
+    setPanelStatus("");
+    return true;
+  } catch (error) {
+    if (panelRequest === read) setPanelStatus(error.message || "读取失败，可点击刷新重试。");
+    return false;
+  } finally {
+    if (name === "timeline" && panelRequest === read) byId("load-more-btn").disabled = false;
+  }
+}
+
+async function refreshActive({notify = false, force = false} = {}) {
+  const button = byId("refresh-btn");
+  if (notify) button.disabled = true;
+  try {
+    const results = await Promise.all([loadPanel({force}), loadOverview(force)]);
+    if (notify) {
+      if (results.every(Boolean)) showToast("已刷新最新自进化状态", "ok");
+      else showToast("部分数据读取失败，可重试刷新。", "err");
     }
   } finally {
-    state.busy = false;
-    btn.disabled = false;
+    if (notify) button.disabled = false;
   }
 }
 
@@ -1075,7 +1129,7 @@ async function runAction(payload, successMessage) {
   try {
     const res = await apiPost(payload);
     showToast(successMessage + (res.state ? "（状态：" + res.state + "）" : ""), "ok");
-    await refreshActive(true);
+    await refreshActive({force: true});
   } catch (err) {
     showToast(err.message || "提交失败", "err");
   }
@@ -1089,7 +1143,7 @@ document.querySelectorAll("button.tab").forEach(btn => {
     ["process", "approvals", "knowledge", "reports"].forEach(name => {
       byId("view-" + name).hidden = name !== state.tab;
     });
-    refreshActive(true);
+    loadPanel();
   };
 });
 
@@ -1101,7 +1155,7 @@ document.querySelectorAll("[data-subview]").forEach(btn => {
     byId("turns-list").hidden = state.subview !== "turns";
     byId("kind-filters").hidden = state.subview !== "timeline";
     byId("load-more-btn").hidden = state.subview !== "timeline" || !state.nextBefore;
-    refreshActive(true);
+    loadPanel();
   };
 });
 
@@ -1109,7 +1163,7 @@ document.querySelectorAll("[data-kind]").forEach(btn => {
   btn.onclick = () => {
     state.kind = btn.dataset.kind;
     document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("active", b === btn));
-    loadTimeline(false).catch(err => showToast(err.message, "err"));
+    loadPanel();
   };
 });
 
@@ -1123,10 +1177,12 @@ document.querySelectorAll("[data-skill-state]").forEach(btn => {
 
 byId("project-select").onchange = e => {
   state.project = e.target.value;
-  refreshActive(true);
+  state.overview = null;
+  for (const id of ["pipeline-strip", "retries-container", "runtime-health"]) byId(id).replaceChildren();
+  refreshActive();
 };
-byId("refresh-btn").onclick = () => refreshActive(false);
-byId("load-more-btn").onclick = () => loadTimeline(true).catch(err => showToast(err.message, "err"));
+byId("refresh-btn").onclick = () => refreshActive({notify: true, force: true});
+byId("load-more-btn").onclick = () => loadPanel({append: true});
 byId("selftest-btn").onclick = async () => {
   if (!confirm("运行隔离自检会在临时目录验证原生审批契约，不调用模型、不修改现有知识。确认继续？")) return;
   await runAction({action: "self_test"}, "隔离自检已通过");
@@ -1142,9 +1198,9 @@ byId("policy-select").onchange = async e => {
 };
 
 setInterval(() => {
-  if (!document.hidden && !state.busy) refreshActive(true);
+  if (!document.hidden) refreshActive();
 }, 60000);
 
-refreshActive(true);
+refreshActive();
 </script>
 </html>

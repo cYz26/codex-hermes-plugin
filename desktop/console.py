@@ -177,8 +177,11 @@ class BridgeConsole:
             args.extend(["--date", day])
         return self._run(args)
 
-    def approvals_list(self, project: str) -> dict:
-        return self._run(["approvals", "list", "--cwd", _validate_abs_path(project, "项目路径")])
+    def approvals_list(self, project: str, *, omit_shared_status: bool = False) -> dict:
+        args = ["approvals", "list", "--cwd", _validate_abs_path(project, "项目路径")]
+        if omit_shared_status:
+            args.append("--omit-shared-status")
+        return self._run(args)
 
     def approvals_decide(self, project: str, identifier: str, revision: str, decision: str) -> dict:
         project = self.ensure_authorized_project(project)
@@ -262,10 +265,11 @@ class BridgeConsole:
             if not target_projects and all_projects:
                 target_projects = all_projects[:1]
 
+        omit_shared_status = (ov.get("capabilities") or {}).get("compact_approvals") is True
         groups = []
         for proj in target_projects[:12]:
             path = proj["path"]
-            memory_view = self.approvals_list(path)
+            memory_view = self.approvals_list(path, omit_shared_status=omit_shared_status)
             pub_view = self.publications_list(path)
             groups.append({
                 "project": path,

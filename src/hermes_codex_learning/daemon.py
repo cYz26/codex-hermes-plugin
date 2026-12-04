@@ -1300,7 +1300,8 @@ class Bridge:
             if self.settings.uses_scoped_storage:
                 from .shared_storage import approval_list
                 with StoreConnection(self.settings, read_only=True) as store:
-                    return approval_list(self.settings, store, self.request_project(params), params.get("id"))
+                    return approval_list(self.settings, store, self.request_project(params), params.get("id"),
+                                         include_shared_status=params.get("include_shared_status") is not False)
             from .approvals import PendingReviews
             with StoreConnection(self.settings, read_only=True) as store:
                 return PendingReviews(self.settings, store).list(params.get("cwd"), params.get("id"))

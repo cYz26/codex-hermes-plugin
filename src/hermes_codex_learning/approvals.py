@@ -244,6 +244,9 @@ def add_parsers(commands):
         sub = actions.add_parser(action)
         sub.add_argument("--settings")
         sub.add_argument("--cwd", required=True)
+        if action == "list":
+            sub.add_argument("--omit-shared-status", action="store_true",
+                             help="Skip contribution and delivery statistics for the workbench inbox")
         if action in {"show", "approve", "reject"}:
             sub.add_argument("--id", required=True)
         if action in {"approve", "reject"}:
@@ -289,6 +292,8 @@ def execute(args):
         if action in {"approve", "reject"}:
             return request(settings, "shared_approval_decision", {
                 **params, "decision": action, "revision": args.revision}, timeout=15)
+        if getattr(args, "omit_shared_status", False):
+            params["include_shared_status"] = False
         data = request(settings, "pending_reviews", params)
         if action == "history":
             return {"project": data["project"], "decisions": data["decisions"]}

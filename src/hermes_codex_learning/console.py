@@ -380,6 +380,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     return {
         "generated_at": now,
         "selected_project": selected_project,
+        "capabilities": {"compact_approvals": True},
         "runtime": _live_runtime_info(settings, store),
         "pipeline": {
             "pending_events": pending_events,

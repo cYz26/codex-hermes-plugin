@@ -67,13 +67,20 @@ function fullText(node) { return (node.textContent || '') + node.children.map(fu
 
 let confirmOk = false;
 const calls = [];
+const blocked = new Map();
+function pauseResponse(path) {
+  let release;
+  blocked.set(path, new Promise(resolve => { release = resolve; }));
+  return () => { blocked.delete(path); release(); };
+}
 const overview = {
   runtime: {worker: {online: true, state: 'idle', pid: 100, learning_api: 1}, model: {active_model: 'ark:gpt-6-2-sol', effort: 'medium'},
             publication_policy: 'autonomous', publication_policy_enabled: true, update: {mode: 'auto', state: 'current', current: 'v0.23.6'}},
   pipeline: {total_turns: 42, pending_events: 0, incomplete_turns: 1, queued_reviews: 0, applications: {verified: 2}},
   counts: {reviews_7d: 5, reviews_total: 20, applied_changes_7d: 4, applied_changes_total: 15, reviews_failed_7d: 0,
            pending_memory: 1, pending_publication: 0, pending_total: 1, rollbacks: 1, published_skills: 3, open_retries: 1},
-  projects: [{path: '/proj-a', name: 'proj-a', review_count: 5, pending_total: 1}],
+  projects: [{path: '/proj-a', name: 'proj-a', review_count: 5, pending_total: 1},
+             {path: '/proj-b', name: 'proj-b', review_count: 0, pending_total: 0}],
   retries: [{attempt_id: 'att-1', project_name: 'proj-a', state: 'waiting', reason: 'timeout', updated: 1700000000}],
   digests: [{date: '2026-12-03', preview: '复盘 10 轮'}],
 };
@@ -123,11 +130,16 @@ const context = {
   fetch: async (path, options) => {
     calls.push({path, method: options.method || 'GET', headers: options.headers, body: options.body});
     assert.strictEqual(options.headers['X-Hermes-Console-Token'], 'synthetic-console-token');
+    if (blocked.has(path)) await blocked.get(path);
     if (options.method === 'POST') return {ok: true, json: async () => ({state: 'ok'})};
     if (path.startsWith('/api/overview')) return {ok: true, json: async () => overview};
     if (path.startsWith('/api/timeline')) return {ok: true, json: async () => timeline};
     if (path.startsWith('/api/approvals')) return {ok: true, json: async () => approvals};
-    if (path.startsWith('/api/knowledge')) return {ok: true, json: async () => knowledge};
+    if (path.startsWith('/api/knowledge')) {
+      const project = new URL(path, 'http://127.0.0.1:18765').searchParams.get('project');
+      const data = project ? {...knowledge, skills: [{...knowledge.skills[0], name: 'skill-from-' + project.slice(1)}]} : knowledge;
+      return {ok: true, json: async () => data};
+    }
     if (path.startsWith('/api/digest')) return {ok: true, json: async () => digest};
     return {ok: true, json: async () => ({})};
   }
@@ -143,6 +155,17 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(fullText(tlBox).includes('<script>alert(1)</script>已学习新规则'));
   assert(!flatten(tlBox).some(n => n.tag === 'script'));
   assert.strictEqual(document.getElementById('tab-approvals-badge').textContent, '1');
+
+  // A slow approvals response must not block the next tab or re-read the overview.
+  const releaseApprovals = pauseResponse('/api/approvals');
+  const clickStart = calls.length;
+  tabs[1].onclick(); await tick();
+  assert(calls.slice(clickStart).some(c => c.path === '/api/approvals'));
+  tabs[2].onclick(); await tick(); await tick();
+  assert(fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));
+  assert(!calls.slice(clickStart).some(c => c.path.startsWith('/api/overview')));
+  releaseApprovals();
+  await tick();
 
   // Switch to approvals tab, check diff marks and confirmation guard
   tabs[1].onclick();
@@ -170,6 +193,23 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));
   tabs[3].onclick(); await tick(); await tick();
   assert(fullText(document.getElementById('digest-content')).includes('复盘 10 轮'));
+
+  // Project-specific results must render independently of the overview and ignore late responses.
+  tabs[2].onclick(); await tick(); await tick();
+  const releaseOldProject = pauseResponse('/api/knowledge?project=%2Fproj-a');
+  const releaseOverview = pauseResponse('/api/overview?project=%2Fproj-b');
+  const projectSelect = document.getElementById('project-select');
+  projectSelect.onchange({target: {value: '/proj-a'}});
+  await tick();
+  assert(!fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));
+  projectSelect.onchange({target: {value: '/proj-b'}});
+  await tick(); await tick();
+  assert(fullText(document.getElementById('knowledge-skills')).includes('skill-from-proj-b'));
+  releaseOldProject();
+  releaseOverview();
+  await tick(); await tick();
+  assert(fullText(document.getElementById('knowledge-skills')).includes('skill-from-proj-b'));
+  assert(!fullText(document.getElementById('knowledge-skills')).includes('skill-from-proj-a'));
 })().catch(err => { console.error(err); process.exit(1); });
 '''
         result = subprocess.run(

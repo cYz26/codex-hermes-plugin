@@ -356,7 +356,7 @@ def _pending(settings, project, args):
             "records": [{**sanitize(record), "revision": digest(record)} for record in records]}
 
 
-def approval_list(settings, store, project, identifier=None):
+def approval_list(settings, store, project, identifier=None, *, include_shared_status=True):
     from collections import Counter
     from .approvals import STATES, change_fingerprint, inspect_record
     from .enterprise import MODE, boundary, scrub
@@ -370,7 +370,7 @@ def approval_list(settings, store, project, identifier=None):
                 "counts": {state: 0 for state in STATES}, "decisions": [],
                 "automatic_approval": False, "state": "withheld",
                 "reason": "enterprise_boundary_unavailable_or_changed",
-                "shared_learning": status(store, project, settings=settings)}
+                "shared_learning": status(store, project, settings=settings) if include_shared_status else None}
     with native_scope(settings, project):
         records = wa.list_pending("memory")
     targets = _memory_snapshot(settings, store, project)
@@ -403,7 +403,8 @@ def approval_list(settings, store, project, identifier=None):
     return {"project": project, "proposals": [p for p in proposals if identifier is None or p["id"] == identifier],
             "review_revision": digest([(p["id"], p["revision"], p["state"]) for p in proposals]),
             "counts": {state: counts[state] for state in STATES}, "decisions": list(reversed(history)),
-            "automatic_approval": False, "shared_learning": status(store, project, settings=settings)}
+            "automatic_approval": False,
+            "shared_learning": status(store, project, settings=settings) if include_shared_status else None}
 
 
 def approval_decision(bridge, project, params):
