@@ -189,6 +189,17 @@ class DesktopConsoleTests(unittest.TestCase):
             self.assertEqual(plist["Label"], setup.LABEL)
             self.assertTrue(plist["KeepAlive"])
 
+            apps_dir = Path(temporary).resolve() / "Applications"
+            bin_dir = Path(temporary).resolve() / "bin"
+            app = setup.install_launcher_app(root, token_file, state / "agent.plist", port=18765, applications_dir=apps_dir)
+            self.assertEqual(app.name, setup.APP_NAME)
+            self.assertTrue((app / "Contents/MacOS" / setup.APP_EXECUTABLE).is_file())
+            self.assertTrue((app / "Contents/Resources/AppIcon.icns").is_file())
+            self.assertIn("launchctl kickstart", (app / "Contents/MacOS" / setup.APP_EXECUTABLE).read_text(encoding="utf-8"))
+            cli = setup.install_cli_shortcut(state / "open-console.command", bin_dir=bin_dir)
+            self.assertTrue(cli.is_symlink())
+            self.assertEqual(cli.resolve(), (state / "open-console.command").resolve())
+
             setup.rollback_assets(state, record)
             self.assertFalse((state / "console.py").exists())
             self.assertFalse((state / "open-console.command").exists())

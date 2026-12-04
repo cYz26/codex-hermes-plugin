@@ -28,7 +28,11 @@ python3 desktop/setup_console.py --dry-run
 python3 desktop/setup_console.py --open
 ```
 
-安装器在 `~/Library/Application Support/HermesLearningSSH/` 写入 `console.py`、`console.html`、私有权限 `0600` 的 `console-token` 和双击入口 `open-console.command`，并安装仅监听 `127.0.0.1:18765` 的用户级 LaunchAgent（`com.cy.hermes-learning-console`）。日常可直接双击 `open-console.command` 打开工作台，不依赖桌面通知触发。
+安装器在 `~/Library/Application Support/HermesLearningSSH/` 写入 `console.py`、`console.html`、私有权限 `0600` 的 `console-token` 与 `open-console.command`，安装仅监听 `127.0.0.1:18765` 的用户级 LaunchAgent（`com.cy.hermes-learning-console`），并生成三种一键快捷方式（均会在后台未启动时自动拉起服务并打开浏览器，不弹终端窗口）：
+
+- **Spotlight / Dock / Finder 应用**：`~/Applications/Hermes 自进化工作台.app`（`⌘ + 空格` 搜「Hermes 自进化工作台」回车即开，也可直接拖到程序坞 Dock 固定）。
+- **终端命令**：`~/.local/bin/hermes-console`（若 `~/.local/bin` 在 `PATH` 中，直接输入 `hermes-console`）。
+- **双击脚本**：`~/Library/Application Support/HermesLearningSSH/open-console.command`。
 
 如需临时单次启动（例如在开发机配合 SSH 端口转发或本机调试）：
 
