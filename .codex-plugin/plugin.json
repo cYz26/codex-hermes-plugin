@@ -1,6 +1,6 @@
 {
   "name": "hermes-learning",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Automatic Hermes native learning from Codex tasks, with visible feedback and learned skills.",
   "skills": "./skills/",
   "hooks": "./hooks/codex.json",

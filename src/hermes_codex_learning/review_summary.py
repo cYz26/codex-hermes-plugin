@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from .review_input import is_pending_tool_reply
 from .enterprise import scrub
@@ -34,6 +35,72 @@ _PROJECT_SKILL_PROMPT = (
     "to the current project, check for an existing owned skill or create a distinct project skill "
     "without a global_candidate designation."
 )
+
+ROUTING_PROMPT = """
+Review the observed conversation. Split each durable finding into individual claims, even when
+a single sentence or attachment mixes a reusable procedure, a project rule and a user preference.
+Route all supported parts on this pass. Use these same boundaries for catalog descriptions,
+SKILL.md, examples, scripts and every supporting file.
+
+* A general method must remain useful and correct in an unrelated project. Use skills_list and
+  skill_view to find an applicable editable skill. Read each file before editing it. Keep only
+  the independent method, its applicability, evidence limits and verification. Use
+  learning_scope: global_candidate in the frontmatter of a shareable new method. Existing
+  publication review decides what other projects can actually load.
+* For a durable rule specific to the source workspace use memory(target='memory'). A detailed
+  procedure unique to the project can use a separate owned project skill. Keep product names,
+  local exceptions, IDs, balance values and local release rules in that scope.
+* Only an explicit ongoing personal default in the user's own words merits memory(target='user').
+  For target='user' add the user's own verbatim preference clause, including scope and exceptions,
+  as the proposed content. Submit it for human review. Check current
+  entries first. A one-off request, an assistant suggestion or repeated behavior alone does
+  not establish a preference. Never copy a personal default into a shared skill or attachment.
+* Leave uncertain attributions in the source evidence. Respect read_only results, ownership,
+  native capacity and approvals. Report refused or staged writes accurately. Finish without
+  a write if the supported learning is already present.
+"""
+
+_ROUTED_REQUESTS = ContextVar("routed_review_requests", default=None)
+
+
+@contextmanager
+def routed_requests(handle, history, settings):
+    from .review_relevance import task_evidence
+    evidence, _ = task_evidence(history)
+    messages = [v["text"] for v in evidence.values()
+                if (v["role"], v["scope"], v["kind"]) == ("user", "own", "request")]
+    token = _ROUTED_REQUESTS.set((handle, messages, settings, {}))
+    try:
+        yield
+    finally:
+        _ROUTED_REQUESTS.reset(token)
+
+
+def preference_guard(*, session_id=None, tool_name=None, args=None, **_):
+    context = _ROUTED_REQUESTS.get()
+    if (context is None or context[0] != session_id or tool_name != "memory" or not isinstance(args, dict)
+            or args.get("target") != "user"):
+        return None
+    ops = args.get("operations") or [args]
+    if not isinstance(ops, list):
+        return None
+    from .routing_audit import confirmed_preference
+    from tools import write_approval
+    _, messages, settings, verified = context
+    for op in ops:
+        content = op.get("content") if isinstance(op, dict) else None
+        if (not isinstance(content, str) or not content.strip() or op.get("action") != "add"
+                or not any(content in t for t in messages)):
+            return {"action": "block", "message": "个人偏好待审需要用户本人明确表达的长期原话，保留适用范围和例外。一次性要求留在会话。"}
+        if any(p.get("target") == "user" and any(o.get("action") == "add" and o.get("content") == content
+               for o in p.get("operations") or [p]) for p in
+               (r["payload"] for r in write_approval.list_pending("memory"))):
+            return {"action": "block", "message": "这条个人偏好已在待审队列中，请继续处理其他条目。"}
+        if content not in verified:
+            verified[content] = confirmed_preference(settings, content, messages)
+        if not verified[content]:
+            return {"action": "block", "message": "原话及其上下文未能确认完整的长期个人偏好。保留来源证据，继续处理其他条目。"}
+    return None
 
 
 def summary_text(value) -> str | None:
@@ -110,9 +177,22 @@ def install_summary_capture(runtime, settings=None) -> None:
 
         def fork(parent, history, prompt, task_cfg, review_run, st, review_memory=False, explicit=False):
             own_review = parent.session_id == handle
+            routed = False
+            if own_review and scoped_storage and not settings.data_policy:
+                from agent.shared_learning_scope import current
+                scope = current.get()
+                if scope and scope.project and intent.get("reason") in REVIEW_REASONS and not intent.get("request_id"):
+                    # Preserve the native retry/focus suffix. Replace only a genuine native
+                    # prompt; enterprise and workflow-only evidence have their own contract.
+                    key = background_review._PROMPT_NAME_BY_SCOPE[(intent["memory"], intent["skills"])]
+                    base = getattr(background_review, key)
+                    if prompt.startswith(base):
+                        prompt = ROUTING_PROMPT + prompt[len(base):]
+                        review_memory = bool(parent._memory_enabled or parent._user_profile_enabled)
+                        routed = True
             if own_review and automatic_skills:
                 prompt += GUIDANCE
-            if own_review and scoped_storage:
+            if own_review and scoped_storage and not routed:
                 from agent.shared_learning_scope import current
                 if (scope := current.get()) is not None and scope.project:
                     if review_memory and parent._memory_enabled:
@@ -122,7 +202,8 @@ def install_summary_capture(runtime, settings=None) -> None:
             if own_review and collect:
                 prompt += SUMMARY_PROMPT
             try:
-                with constrain_writes() if own_review and automatic_skills else nullcontext():
+                with (constrain_writes() if own_review and automatic_skills else nullcontext()), \
+                        (routed_requests(handle, history, settings) if routed else nullcontext()):
                     return native_fork(parent, history, prompt, task_cfg, review_run, st, review_memory, explicit)
             finally:
                 if own_review and collect:

@@ -64,6 +64,8 @@ class Settings:
     automatic_review_interval_seconds: float = 120
     codex_skill_hints: bool | None = None
     notification_digest_enabled: bool = True
+    weekly_library_review: bool = False
+    library_review_consumer: str | None = None
     notification_digest_timezone: str | None = None
 
     def __post_init__(self):
@@ -78,6 +80,11 @@ class Settings:
             raise ValueError("Learning and retention switches must be booleans")
         if self.codex_skill_hints is not None and not isinstance(self.codex_skill_hints, bool):
             raise ValueError("learning.codex_skill_hints must be a boolean")
+        if type(self.weekly_library_review) is not bool:
+            raise ValueError("learning.weekly_library_review must be a boolean")
+        if self.library_review_consumer is not None and (
+                not isinstance(self.library_review_consumer, str) or not Path(self.library_review_consumer).is_absolute()):
+            raise ValueError("learning.library_review_consumer must be an absolute workspace path")
         if not isinstance(self.notification_digest_enabled, bool):
             raise ValueError("notification_digest.enabled must be a boolean")
         if self.notification_digest_timezone is not None:
@@ -309,5 +316,7 @@ class Settings:
             claude_skills_dir=Path(projection["claude_skills_dir"]).expanduser() if projection.get("claude_skills_dir") else None,
             automatic_review_interval_seconds=data.get("learning", {}).get("automatic_review_interval_seconds", 120),
             notification_digest_enabled=notification_digest.get("enabled", True),
+            weekly_library_review=data.get("learning", {}).get("weekly_library_review", False),
+            library_review_consumer=data.get("learning", {}).get("library_review_consumer"),
             notification_digest_timezone=notification_digest.get("timezone"),
         )

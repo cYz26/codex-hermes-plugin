@@ -57,6 +57,26 @@ class SharedTransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             enqueue(self.store, str(self.project), {**request, "args": {"action": "remove"}})
 
+    def test_receipt_encoding_preserves_outcomes_and_drains_subsequent_writes(self):
+        from hermes_codex_learning.shared_learning import drain
+
+        bridge = Mock(settings=self.settings, store=self.store)
+        project = str(self.project)
+        for request_id in ("bad-detail", "native-error", "next-write"):
+            enqueue(self.store, project, {"operation": "memory", "request_id": request_id, "surface": "cli"})
+        results = [("applied", {"unencodable": object()}), ("failed", {"error": "stale entry"}),
+                   ("applied", {"details": {1: [{"password": "private"}], "source": "fixture"}})]
+        with patch("hermes_codex_learning.shared_storage.apply_write", side_effect=results) as apply:
+            drain(bridge)
+            drain(bridge)
+        self.assertEqual(apply.call_count, 3)
+        first = receipt(self.store, project, "bad-detail")
+        self.assertEqual((first["state"], first["result"]), ("applied", {"receipt_error": "native_result_unavailable"}))
+        failed = receipt(self.store, project, "native-error")
+        self.assertEqual((failed["state"], failed["result"]), ("failed", {"error": "stale entry"}))
+        self.assertEqual(receipt(self.store, project, "next-write")["result"]["details"],
+                         {"1": [{"password": "[REDACTED]"}], "source": "fixture"})
+
     def test_no_project_no_automatic_learning(self):
         value = capture_native(self.settings, self.store, None, {**self.identity, "kind": "prompt", "text": "Private text"})
         self.assertEqual(value["state"], "withheld")
@@ -249,6 +269,243 @@ class SharedNativeStoreTests(unittest.TestCase):
         remaining = read(self.bridge, self.bridge.store, "pending", self.b, {"subsystem": "memory"})["records"]
         self.assertEqual(len(remaining), 1)
         self.assertNotIn("short status", self.view(self.b)["memories"]["USER.md"])
+
+    def test_batch_approval_receipts_match_the_committed_project_memory(self):
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import approval_list, memory_path
+        from tools import skill_provenance
+        from tools.memory_tool_store import ENTRY_DELIMITER
+
+        before = ["Use the first profile.", "Use the second profile.", "Keep this fixture."]
+        revised = ["Use the blue profile.", "Use the green profile.", "Add a fixture."]
+        first = {"action": "patch", "old_text": before[0], "content": revised[0]}
+        cases = [
+            (self.a, [first, {"action": "patch", "old_text": before[1], "content": revised[1]},
+                      {"action": "add", "content": revised[2]}], [*revised[:2], before[2], revised[2]]),
+            (self.b, [first, {"action": "remove", "old_text": before[1]},
+                      {"action": "remove", "old_text": before[2]}], [revised[0]]),
+        ]
+        settings, store = self.bridge.settings, self.bridge.store
+        for project, ops, after in cases:
+            with self.subTest(operations=[op["action"] for op in ops]):
+                seed = [{"action": "add", "content": entry} for entry in before]
+                self.assertEqual(self.write(project, "memory", {"operations": seed}, digest([]))[0], "applied")
+                token = skill_provenance.set_current_write_origin(skill_provenance.BACKGROUND_REVIEW)
+                try:
+                    state, staged = self.write(project, "memory", {"operations": ops}, digest(before))
+                finally:
+                    skill_provenance.reset_current_write_origin(token)
+                self.assertEqual(state, "pending_review")
+                proposal, = approval_list(settings, store, project)["proposals"]
+                self.assertTrue(proposal["can_approve"])
+                self.assertEqual(proposal["id"], staged["pending_id"])
+                path = memory_path(settings, project, "memory")
+                self.assertEqual(path.read_text(), ENTRY_DELIMITER.join(before))
+
+                decision = {"id": proposal["id"], "revision": proposal["revision"],
+                            "decision": "approve", "subsystem": "memory"}
+                request = {"request_id": digest([project, decision]), "operation": "decide",
+                           "surface": "codex_approval", "args": decision}
+                enqueue(store, project, request)
+                drain(self.bridge)
+
+                self.assertEqual(path.read_text(), ENTRY_DELIMITER.join(after))
+                review = approval_list(settings, store, project)
+                self.assertEqual(review["proposals"], [])
+                history, = review["decisions"]
+                self.assertEqual((history["pending_id"], history["state"]), (proposal["id"], "approved"))
+                saved = receipt(store, project, request["request_id"])
+                self.assertEqual(saved["state"], "applied")
+                result = saved["result"]
+                self.assertTrue(result["success"] and result["pending_removed"])
+                for field, action, key in (("patched_entries", "patch", "old_text"),
+                                           ("patched_entries_after", "patch", "content"),
+                                           ("removed_entries", "remove", "old_text")):
+                    self.assertEqual(result.get(field, {}), {
+                        str(i): op[key] for i, op in enumerate(ops, 1) if op["action"] == action})
+                self.assertEqual(enqueue(store, project, request), saved)
+                drain(self.bridge)
+                self.assertEqual(receipt(store, project, request["request_id"]), saved)
+                self.assertEqual(path.read_text(), ENTRY_DELIMITER.join(after))
+
+    def weekly_receipt_fixture(self):
+        from dataclasses import replace
+        from hermes_codex_learning.store import atomic_json
+
+        self.bridge.settings = replace(self.bridge.settings, weekly_library_review=True)
+        atomic_json(self.bridge.settings.state / "context.json", {"skills": []})
+        self.addCleanup(self.bridge.library_review.close)
+
+    def stage_batch_approval(self, project, name, before, operations):
+        from hermes_codex_learning.library_review import EXECUTOR
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import approval_list
+
+        settings, store = self.bridge.settings, self.bridge.store
+        additions = [{"action": "add", "content": text} for text in before]
+        state, _ = self.write(project, "memory", {"operations": additions}, digest([]))
+        self.assertEqual(state, "applied")
+        stage_id = "stage:" + name
+        enqueue(store, project, {"request_id": stage_id, "operation": "memory", "surface": "weekly_review",
+                                "args": {"target": "memory", "operations": operations}, "base": digest(before)},
+                executor=EXECUTOR, settings=settings)
+        drain(self.bridge)
+        stage = receipt(store, project, stage_id)
+        self.assertEqual(stage["state"], "pending_review")
+        pending, = approval_list(settings, store, project)["proposals"]
+        self.assertEqual(pending["id"], stage["result"]["pending_id"])
+        decision = {"id": pending["id"], "revision": pending["revision"], "decision": "approve", "subsystem": "memory"}
+        request_id = digest([project, decision])
+        enqueue(store, project, {"request_id": request_id, "operation": "decide", "surface": "codex_approval",
+                                "args": decision}, executor="Codex App", settings=settings)
+        return request_id, decision
+
+    def interrupt_after_native_approval(self):
+        from hermes_codex_learning.shared_learning import drain
+
+        with patch("hermes_codex_learning.shared_learning._encode_receipt", side_effect=RuntimeError("lost receipt")):
+            with self.assertRaisesRegex(RuntimeError, "lost receipt"):
+                drain(self.bridge)
+
+    def test_weekly_review_reconciles_both_stuck_states_without_another_write(self):
+        from hermes_codex_learning import library_review as weekly
+        from hermes_codex_learning.shared_learning import recover
+        from hermes_codex_learning.shared_storage import memory_path
+        from tools.memory_tool_store import ENTRY_DELIMITER
+
+        self.weekly_receipt_fixture()
+        settings, store = self.bridge.settings, self.bridge.store
+        a_before = ["Use the violet profile.", "Keep this note.", "Remove old mode."]
+        a_ops = [{"action": "patch", "old_text": "violet", "content": "green"},
+                 {"action": "remove", "old_text": "old mode"},
+                 {"action": "add", "content": "Use the long preview."}]
+        a_id, a_args = self.stage_batch_approval(self.a, "patch-remove-add", a_before, a_ops)
+        self.interrupt_after_native_approval()
+        recover(self.bridge)
+        self.assertEqual(receipt(store, self.a, a_id)["state"], "uncertain")
+        a_after = ["Use the green profile.", a_before[1], a_ops[-1]["content"]]
+        self.assertEqual(self.write(self.a, "memory", {"action": "add", "content": "Separate later addition."},
+                                    digest(a_after))[0], "applied")
+        a_after.append("Separate later addition.")
+        b_before = ["Record the default variant.", "Keep the report."]
+        b_ops = [{"action": "patch", "old_text": "default", "content": "first"},
+                 {"action": "patch", "old_text": "first", "content": "final"}]
+        b_id, b_args = self.stage_batch_approval(self.b, "chained-patch", b_before, b_ops)
+        self.interrupt_after_native_approval()
+        self.assertEqual(receipt(store, self.b, b_id)["state"], "applying")
+        b_after = ["Record the final variant.", b_before[1]]
+        cases = [(self.a, a_id, a_args, a_after, "uncertain"), (self.b, b_id, b_args, b_after, "applying")]
+        paths = [memory_path(settings, p, "memory") for p, *_ in cases]
+        mtimes = [p.stat().st_mtime_ns for p in paths]
+        # A worker can stop after committing receipts and before storing the weekly report.
+        with patch.object(weekly, "atomic_text", side_effect=OSError("report unavailable")):
+            with self.assertRaisesRegex(OSError, "report unavailable"):
+                self.bridge.library_review.tick(self.bridge, 100)
+        # Bypass unrelated semantic classification in this receipt-focused test.
+        with patch.object(weekly.LibraryReview, "review_jobs"):
+            restarted = weekly.LibraryReview()
+            self.addCleanup(restarted.close)
+            restarted.tick(self.bridge, 101)
+            restarted.tick(self.bridge, 102)
+        saved = store.get(weekly.STATE)["approval_receipts"]
+        self.assertEqual(saved["needs_review"], [])
+        self.assertEqual(len(saved["reconciled"]), 2)
+        self.assertIn("补记 2 笔", Path(saved["report"]).read_text())
+        for (project, identifier, args, expected, prior), path, mtime in zip(cases, paths, mtimes):
+            with self.subTest(prior=prior):
+                item = receipt(store, project, identifier)
+                self.assertEqual(item["state"], "applied")
+                result = item["result"]
+                self.assertTrue(result["pending_removed"])
+                self.assertEqual(result["previous_state"], prior)
+                self.assertEqual(result["observed_version"], digest(expected))
+                self.assertEqual(path.read_text(), ENTRY_DELIMITER.join(expected))
+                self.assertEqual(path.stat().st_mtime_ns, mtime)
+                reply = self.bridge.rpc("shared_approval_decision", {"cwd": project, **args})
+                self.assertEqual((reply["request_id"], reply["state"]), (identifier, "approved"))
+                view = self.bridge.rpc("pending_reviews", {"cwd": project})
+                self.assertEqual(view["proposals"], [])
+                self.assertEqual([(d["id"], d["state"]) for d in view["decisions"]], [(identifier, "approved")])
+
+    def test_weekly_report_lists_partial_and_open_proposals_without_mutating_them(self):
+        from hermes_codex_learning import library_review as weekly
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path
+        from tools import write_approval
+        from tools.memory_tool_store import ENTRY_DELIMITER
+
+        self.weekly_receipt_fixture()
+        settings, store = self.bridge.settings, self.bridge.store
+        before = ["Use cobalt.", "Old preview note.", "Keep the fixture."]
+        operations = [{"action": "patch", "old_text": before[0], "content": "Use amber."},
+                      {"action": "remove", "old_text": before[1]}]
+        a_id, _ = self.stage_batch_approval(self.a, "partial", before, operations)
+        self.interrupt_after_native_approval()
+        a_path = memory_path(settings, self.a, "memory")
+        a_path.write_text(ENTRY_DELIMITER.join([operations[0]["content"], *before[1:]]))
+        b_id, b_args = self.stage_batch_approval(self.b, "pending", before, operations)
+        with patch.object(write_approval, "discard_pending", side_effect=RuntimeError("interrupted before consumption")):
+            drain(self.bridge)
+        b_path = memory_path(settings, self.b, "memory")
+        original = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (a_path, b_path)}
+        original_receipts = [receipt(store, self.a, a_id), receipt(store, self.b, b_id)]
+        with patch.object(weekly.LibraryReview, "review_jobs"):
+            self.bridge.library_review.tick(self.bridge, 100)
+            self.bridge.library_review.tick(self.bridge, 101)
+        review = store.get(weekly.STATE)["approval_receipts"]
+        self.assertEqual(review["reconciled"], [])
+        self.assertEqual({r["request_id"]: (r["reason"], r["operations"]) for r in review["needs_review"]},
+                         {a_id: ("memory_mismatch", [2]), b_id: ("proposal_still_pending", [])})
+        self.assertIn("需要人工核对", Path(review["report"]).read_text())
+        self.assertNotIn(operations[0]["content"], Path(review["report"]).read_text())
+        self.assertEqual([receipt(store, self.a, a_id), receipt(store, self.b, b_id)], original_receipts)
+        for path in (a_path, b_path):
+            self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), original[path])
+        view = self.bridge.rpc("pending_reviews", {"cwd": self.b})
+        self.assertEqual([p["id"] for p in view["proposals"]], [b_args["id"]])
+        events = [json.loads(r[0]) for r in store.db.execute("SELECT payload FROM notices")]
+        event, = [e for e in events if e["kind"] == "approval_receipts.attention"]
+        self.assertEqual(event["count"], 2)
+        self.assertIn(b_args["id"], event["receipt"])
+
+    def test_weekly_review_requires_bound_evidence_and_rolls_back_on_failed_approval_readback(self):
+        from hermes_codex_learning import approval_receipts, shared_storage
+
+        self.weekly_receipt_fixture()
+        store = self.bridge.store
+        before = ["Old launch mode.", "Keep the fixture."]
+        operations = [{"action": "patch", "old_text": before[0], "content": "Current launch mode."},
+                      {"action": "add", "content": "A separate note."}]
+        a_id, _ = self.stage_batch_approval(self.a, "legacy", before, operations)
+        self.interrupt_after_native_approval()
+        with store.db:
+            store.db.execute("DELETE FROM meta WHERE key=?", (approval_receipts.evidence_key(a_id),))
+        b_id, _ = self.stage_batch_approval(self.b, "readback", before, operations)
+        self.interrupt_after_native_approval()
+        # Personal memory follows a separate approval scope even if the decision
+        # originated from a project and had a batch payload.
+        settings = self.bridge.settings
+        state, personal = self.write(self.a, "memory", {"target": "user", "operations": [
+            {"action": "add", "content": "Prefer longer handoff notes."},
+            {"action": "add", "content": "Prefer named preview variants."}]}, digest([]))
+        self.assertEqual(state, "pending_review")
+        proposal, = shared_storage.approval_list(settings, store, self.a, personal["pending_id"])["proposals"]
+        enqueue(store, self.a, {"request_id": "personal-batch", "operation": "decide", "surface": "codex_approval",
+                               "args": {"id": proposal["id"], "revision": proposal["revision"],
+                                        "decision": "approve", "subsystem": "memory"}})
+        self.interrupt_after_native_approval()
+        with patch.object(shared_storage, "approval_list", return_value={"proposals": [], "decisions": []}):
+            report = approval_receipts.audit(self.bridge, 100, 101)
+        self.assertEqual(report["reconciled"], [])
+        self.assertEqual({r["request_id"]: r["reason"] for r in report["needs_review"]},
+                         {a_id: "commit_evidence_missing", b_id: "approval_readback_mismatch"})
+        self.assertEqual(receipt(store, self.a, a_id)["state"], "applying")
+        self.assertEqual(receipt(store, self.b, b_id)["state"], "applying")
+        self.assertEqual(receipt(store, self.a, "personal-batch")["state"], "applying")
+        self.assertIsNotNone(store.get(approval_receipts.evidence_key(b_id)))
+        fresh = approval_receipts.audit(self.bridge, 200, 201)
+        self.assertEqual([row["request_id"] for row in fresh["reconciled"]], [b_id])
+        self.assertEqual([row["request_id"] for row in fresh["needs_review"]], [a_id])
 
     def test_clear_is_versioned_and_replay_cannot_revive_removed_memory(self):
         entry = "Temporary decision to be removed."

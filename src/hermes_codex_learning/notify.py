@@ -6,6 +6,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .approval_receipts import ATTENTION as APPROVAL_RECEIPTS_ATTENTION
 from .approvals import ID_PATTERN, pending_proposal_id
 from .notice_presentation import notice_presentation
 from .review_input import BUDGET_EXHAUSTED
@@ -107,7 +108,7 @@ def update_notice_state(event: dict) -> str | None:
 
 def should_notify(event: dict) -> bool:
     kind = event.get("kind")
-    if kind == APPROVAL_REQUIRED:
+    if kind in {APPROVAL_REQUIRED, APPROVAL_RECEIPTS_ATTENTION}:
         return True
     if kind == "update.notice":
         return update_notice_state(event) in IMPORTANT_UPDATE_STATES
@@ -142,6 +143,8 @@ def message(event: dict) -> str:
 
 def _message(event: dict) -> str:
     kind = event.get("kind")
+    if kind == APPROVAL_RECEIPTS_ATTENTION:
+        return f"项目记忆批量审批有 {event['count']} 笔回执待核对"
     if kind == "publication.applied":
         return "Hermes 已发布 1 项通用技能：" + event["name"]
     if kind == APPROVAL_REQUIRED and event.get("approval_subject") == "publication":

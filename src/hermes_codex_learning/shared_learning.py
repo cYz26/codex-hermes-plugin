@@ -167,7 +167,7 @@ def capture_native(settings, store, project, params):
             "event_id": event_id, "cursor": row[0] if row else None}
 
 
-def enqueue(store, project, params, *, executor="Hermes", settings=None):
+def enqueue(store, project, params, *, executor="Hermes", settings=None, source_revision=None):
     request_id = _id(params.get("request_id"))
     operation, args = params.get("operation"), params.get("args", {})
     if operation not in WRITES or not isinstance(args, dict) or len(dumps(args).encode()) > 128 * 1024:
@@ -183,6 +183,8 @@ def enqueue(store, project, params, *, executor="Hermes", settings=None):
     body = {"operation": operation, "args": args, "base": params.get("base"),
             "source": {"executor": executor, "surface": params["surface"],
                        "chat": params.get("session"), "turn": params.get("turn")}}
+    if source_revision is not None:
+        body["source_revision"] = source_revision
     encoded = dumps(body)
     with store.db:
         store.db.execute("INSERT OR IGNORE INTO shared_writes VALUES (?,?,?,'queued',NULL,?)",
@@ -245,23 +247,37 @@ def recover(bridge):
                 (dumps({"error": "Owner stopped during a native operation; inspect the current knowledge before retrying"}),))
 
 
+def _encode_receipt(result):
+    try:
+        # Native batch results key their before/after entries by integer operation number.
+        # Convert to the JSON wire shape before redacting keys and sorting them.
+        document = json.loads(json.dumps(result, allow_nan=False))
+        return json.dumps(redact(document), sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError):
+        # The owner already returned an outcome. Losing detail must not replay its write.
+        return dumps({"receipt_error": "native_result_unavailable"})
+
+
 def drain(bridge):
     if not bridge.settings.uses_scoped_storage:
         return
+    from .approval_receipts import evidence_key
     from .shared_storage import apply_write
     rows = bridge.store.db.execute("SELECT * FROM shared_writes WHERE state='queued' ORDER BY rowid LIMIT 20").fetchall()
     for row in rows:
         with bridge.store.db:
             bridge.store.db.execute("UPDATE shared_writes SET state='applying' WHERE id=?", (row["id"],))
         try:
-            state, result = apply_write(bridge, row["project"], json.loads(row["payload"]))
+            state, result = apply_write(bridge, row["project"], json.loads(row["payload"]), request_id=row["id"])
         except (ValueError, PermissionError, TypeError, KeyError) as exc:
             state, result = "failed", {"error": str(exc)}
         except Exception as exc:
             state, result = "uncertain", {"error": type(exc).__name__}
         with bridge.store.db:
             bridge.store.db.execute("UPDATE shared_writes SET state=?,result=? WHERE id=?",
-                                    (state, dumps(redact(result)), row["id"]))
+                                    (state, _encode_receipt(result), row["id"]))
+            if state != "uncertain":
+                bridge.store.db.execute("DELETE FROM meta WHERE key=?", (evidence_key(row["id"]),))
         bridge.last_publish = 0.0
 
 

@@ -98,3 +98,13 @@ scripts/bridge update status --settings /absolute/learning/pilot/bridge.json
 ```
 
 插件应为已启用。若 hooks 检查退出码为 2，在 Codex 的插件界面审阅并信任对应 hooks；回读为 `trusted` 或 `managed` 后才算采集配置就绪。确认 worker `ready`、Learning API 为 1，并按部署选择 `official_shared` 或 `private`。这些回读不代替实际 Codex App 捕获与真实模型复盘验收。
+
+## 自动分流和每周全库整理
+
+个人学习库启用项目隔离和受检发布后，自动复盘会逐条提取可复用方法、来源项目规则和用户明确表达的长期偏好。个人偏好由独立审查根据用户原话和上下文核对适用范围与例外，再提交原生待审队列。技能触发的自动复盘也能使用项目记忆和个人待审入口。
+
+在 `bridge.json` 的 `learning` 对象中设置 `weekly_library_review` 为 `true`，重载 worker 后开始首轮。之后每七天从头盘点，停机错过的轮次在恢复后补跑。可用 `library_review_consumer` 指定真实消费项目的绝对路径。服务会为该项目自己贡献的技能另选非来源工作区。
+
+整理范围包括当前技能目录、独立的已发布包和来源工作版、项目记忆、个人记忆。每份正文和附件按清单校验，文本逐段审阅。项目规则优先进入来源项目记忆，容量不足时存入项目专用技能。原生待审、所有权冲突、无法读取的附件和独立发布审查均有各自的处理结果。共享验收从消费项目调用 `context` 和 `skill_load`，逐文件比对版本、摘要和启用的宿主投影。每轮报告位于学习 home 的 `bridge/library-reviews/`，`learning_status.weekly_library_review` 提供下次到期时间、各项数量和报告位置。
+
+每轮也核对回执停在 `applying` 或 `uncertain` 的项目记忆批量审批。桥接器在原生写入成功后保留原提案修订号和逐项内容摘要。周检逐项检查来源项目实际记忆，确认整批结果并读回原提案已移出待审后，仅补记原请求的回执，再从审批入口验证 `approved`。证据不足的请求保留原状态，按项目、提案编号和缺失证据单列，发送一条回执待核对通知。回执核对报告路径和计数见 `learning_status.weekly_library_review.approval_receipts`。

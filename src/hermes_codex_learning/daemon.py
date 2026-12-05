@@ -45,6 +45,8 @@ class Bridge:
         self.resume = threading.Event()
         self.publication_lock = threading.Lock()
         self.publication_guardian = PublicationGuardian()
+        from .library_review import LibraryReview
+        self.library_review = LibraryReview()
         self.startup_context = None
         self.startup_status = None
         from .identity import build_identity
@@ -1193,6 +1195,15 @@ class Bridge:
                     from .lifecycle import configure
                     configure(self)
                 self.publish()
+                if self.settings.weekly_library_review:
+                    from .library_review import STATE
+                    try:
+                        self.library_review.tick(self)
+                    except Exception as exc:
+                        self.store.set(STATE + ":error", f"{type(exc).__name__}: {exc}"[:240])
+                    else:
+                        if self.store.get(STATE + ":error"):
+                            self.store.set(STATE + ":error", None)
                 if self.store.get("state") != "idle":
                     self.store.set("state", "idle")
                 self.store.set("loop-progress",{**self.store.get("loop-progress",{}),"phase":"idle","updated_at":time.time()})
@@ -1406,7 +1417,9 @@ class Bridge:
                 from .native_projection import projection_status
                 from .publication_guardian import policy
                 from .publication_review import enabled
+                from .library_review import status as library_status
                 return {"snapshot": snapshot, "shared_learning": shared,
+                        "weekly_library_review": library_status(self.settings, store),
                         "native_projection": projection_status(self.settings, store),
                         **learning_health(self.settings, store, context, project, self.native_policy),
                         "progress":progress,
@@ -1583,6 +1596,7 @@ def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> i
         server.server_close()
         settings.socket.unlink(missing_ok=True)
         bridge.publication_guardian.close()
+        bridge.library_review.close()
         api.close()
         bridge.store.close()
         owner.close()

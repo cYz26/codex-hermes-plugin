@@ -123,6 +123,45 @@ class PublicationGuardianTests(unittest.TestCase):
             self.assertEqual(self.assess(other)["reason"], "snapshot_unavailable")
             run.assert_not_called()
 
+    def test_autonomous_reviews_document_edits_with_identical_human_approved_json_templates(self):
+        from hermes_codex_learning.publication_review import APPROVE, identity
+
+        path = "templates/total.json"
+        files = {"SKILL.md": self.body(), path: '{"total": 0}'}
+        anchor = self.artifact("anchor", files)
+        edited = self.artifact("edited", {**files, "SKILL.md": self.body() + "Compare the two totals."})
+        prior = {"artifact": anchor, "sources": self.origins, "check": {"review_hash": "fixture"}}
+        self.assertEqual(self.assess(edited, prior)["reason"], "files_changed")
+        self.store.set("publication-review:fixture", {**identity("portable", anchor, self.origins), "decision": APPROVE})
+        with patch.object(guardian, "run_guardian", return_value={"verdict": "APPROVE", "reason": "same_scope"}) as run:
+            self.assertIsNone(self.assess(edited, prior))
+            self.finish()
+            self.assertEqual(self.assess(edited, prior)["baseline_version"], "anchor")
+            request = run.call_args.args[1]
+            self.assertEqual(request["documents"][anchor["files"][path]], files[path])
+            self.assertEqual(set(request["diff"]), {"SKILL.md"})
+            template = Path(edited["resource_dir"], path)
+            template.chmod(0o755)
+            self.assertEqual(self.assess(edited, prior)["reason"], "files_changed")
+            template.chmod(0o644)
+            template.write_text('{"total": 7}')
+            self.assertEqual(self.assess(edited, prior)["reason"], "snapshot_unavailable")
+            run.assert_called_once()
+
+    def test_template_drift_and_non_template_resources_keep_their_file_gate(self):
+        files = {"SKILL.md": self.body(), "templates/data.json": "{}"}
+        base = self.artifact("base", files)
+        for index, changed in enumerate([{"templates/data.json": "[]"}, {}, {"templates/renamed.json": "{}"}]):
+            other = self.artifact("other" + str(index), {"SKILL.md": self.body(), **changed})
+            for candidate, baseline, previous in [(base, base, other), (base, other, base), (other, base, base)]:
+                self.assertEqual(guardian.prepare(self.settings, candidate, baseline, previous, "autonomous")[1],
+                                 "files_changed")
+        self.assertEqual(guardian.prepare(self.settings, base, base, base, "smart")[1], "files_changed")
+        for index, (path, content) in enumerate([("templates/config.py", "pass"), ("references/data.json", "{}"),
+                                                 ("templates/data.json", "invalid JSON")]):
+            item = self.artifact("unchanged" + str(index), {"SKILL.md": self.body(), path: content})
+            self.assertEqual(guardian.prepare(self.settings, item, item, item, "autonomous")[1], "files_changed")
+
     def test_first_publication_runs_frontmatter_and_native_scanner_on_each_candidate_file(self):
         scan = Mock(return_value=[])
         native_modules = {"hermes_yaml": SimpleNamespace(safe_load=json.loads, YAMLError=ValueError),

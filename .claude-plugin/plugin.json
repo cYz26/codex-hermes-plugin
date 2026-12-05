@@ -1,6 +1,6 @@
 {
   "name": "hermes-learning",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Share project memory and learned skills with Codex through the Hermes learning service.",
   "mcpServers": {
     "hermes_learning": {

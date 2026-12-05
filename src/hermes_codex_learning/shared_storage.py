@@ -241,7 +241,7 @@ def _skill_filters(bridge, project, *, store=None):
 
 
 @contextmanager
-def native_scope(settings, project, filters=None):
+def native_scope(settings, project, filters=None, *, observe_memory_write=None):
     from agent.shared_learning_scope import Scope, use
     directory, personal = directories(settings, project)
     user = memory_path(settings, project, "user")
@@ -253,10 +253,14 @@ def native_scope(settings, project, filters=None):
         with closing(Store(settings.state)) as store:
             return _visible_entries(settings, store, project, target, entries)
 
+    def commit_memory(target, before, after):
+        if observe_memory_write is not None:
+            observe_memory_write(target, before, after)
+        return _commit_memory(settings, project, target, before, after)
+
     with use(Scope(memory, user, directory / "pending", project,
                    lambda target, before, after: _guard_memory(settings, project, target, before, after),
-                   can_edit, visible, load_skill, filter_memory,
-                   lambda target, before, after: _commit_memory(settings, project, target, before, after))):
+                   can_edit, visible, load_skill, filter_memory, commit_memory)):
         yield
 
 
@@ -356,7 +360,7 @@ def _pending(settings, project, args):
             "records": [{**sanitize(record), "revision": digest(record)} for record in records]}
 
 
-def approval_list(settings, store, project, identifier=None, *, include_shared_status=True):
+def approval_list(settings, store, project, identifier=None, *, include_shared_status=True, decision_id=None):
     from collections import Counter
     from .approvals import STATES, change_fingerprint, inspect_record
     from .enterprise import MODE, boundary, scrub
@@ -395,8 +399,13 @@ def approval_list(settings, store, project, identifier=None, *, include_shared_s
                           "can_approve": variant == "pending" and safe_changes == item["changes"], "can_reject": True})
     counts = Counter(item["state"] for item in proposals)
     history = []
-    for row in store.db.execute("SELECT id,state,payload,created FROM shared_writes WHERE project IS ? "
-                                "AND json_extract(payload,'$.operation')='decide' ORDER BY rowid DESC LIMIT 20", (project,)):
+    query = ("SELECT id,state,payload,created FROM shared_writes WHERE project IS ? "
+             "AND json_extract(payload,'$.operation')='decide'")
+    params = (project,)
+    if decision_id is not None:
+        query += " AND id=?"
+        params += (decision_id,)
+    for row in store.db.execute(query + " ORDER BY rowid DESC LIMIT 20", params):
         args = json.loads(row["payload"])["args"]
         history.append({"id": row["id"], "pending_id": args.get("id"), "at": row["created"],
                         "state": "approved" if row["state"] == "applied" else row["state"]})
@@ -618,7 +627,7 @@ def _retire(bridge, name, version, origin):
             store.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (key, dumps(value)))
 
 
-def _apply_skill(bridge, project, operation, args, base):
+def _apply_skill(bridge, project, operation, args, base, *, read_before_write=False):
     from tools.skill_manager_tool import skill_manage
     from tools.skill_usage import archive_skill, restore_skill, set_locked
 
@@ -660,6 +669,13 @@ def _apply_skill(bridge, project, operation, args, base):
             ok = set_locked(name, action == "lock")
             result = {"success": ok, "locked": action == "lock"}
         else:
+            if read_before_write and action != "create":
+                from tools.skills_tool import skill_view
+                for path in dict.fromkeys([None, *(op["file_path"] for op in args.get("operations", [])
+                                                   if op.get("file_path"))]):
+                    viewed = json.loads(skill_view(name, file_path=path, preprocess=False))
+                    if not viewed.get("success") or viewed.get("read_only"):
+                        return "failed", {"error": "Cannot read the editable source at its expected version"}
             result = json.loads(skill_manage(**_skills_args(args)))
     if result.get("staged"):
         bind_skill_proposal(bridge, project, result["pending_id"], {name: current})
@@ -690,7 +706,8 @@ def bind_skill_proposal(bridge, project, identifier, versions):
         })
 
 
-def _decide(bridge, project, args):
+def _decide(bridge, project, args, *, request_id=None):
+    from . import approval_receipts
     from .approvals import ID_PATTERN
     from tools import write_approval as wa
     from tools.memory_tool import apply_memory_pending, load_on_disk_store
@@ -702,7 +719,13 @@ def _decide(bridge, project, args):
         raise ValueError("Invalid pending decision")
     settings, store = bridge.settings, bridge.store
     origins = store.get("knowledge-index-v1", {}).get("skills", {})
-    with native_scope(settings, project, _skill_filters(bridge, project)):
+    evidence = snapshot = None
+    def observe(target, before, after):
+        nonlocal snapshot
+        if evidence and evidence["batch"] and target == "memory":
+            snapshot = list(before), list(after)
+
+    with native_scope(settings, project, _skill_filters(bridge, project), observe_memory_write=observe):
         record = wa.get_pending(subsystem, identifier)
         if not record or digest(record) != args.get("revision"):
             return "conflict", {"error": "Pending proposal changed or is outside this scope"}
@@ -711,7 +734,11 @@ def _decide(bridge, project, args):
             return "rejected" if rejected else "failed", {"success": rejected, "pending_removed": rejected}
         payload = record["payload"]
         if subsystem == "memory":
+            if request_id and project:
+                evidence = approval_receipts.bind(store, request_id, project, record)
             result = apply_memory_pending(payload, load_on_disk_store())
+            if snapshot and result.get("success"):
+                approval_receipts.record_commit(store, request_id, evidence, payload["operations"], snapshot)
         else:
             pinned = store.get("shared-skill-pending:" + identifier, {})
             if (pinned.get("project") != project or pinned.get("revision") != digest(record)
@@ -773,16 +800,19 @@ def _refine(bridge, project, body):
     return ("failed" if result["state"] == "no_evidence" else "review_queued"), result
 
 
-def apply_write(bridge, project, body):
+def apply_write(bridge, project, body, *, request_id=None):
     from .shared_learning import _require_enterprise_boundary
     _require_enterprise_boundary(bridge.settings)
     operation, args, base = body["operation"], body["args"], body["base"]
+    if body.get("source", {}).get("executor") == "Weekly library review":
+        from .library_review import apply_native
+        return apply_native(bridge, project, operation, args, base, body.get("source_revision"))
     if operation in {"memory", "clear"}:
         return _apply_memory(bridge, project, operation, args, base)
     if operation in {"skills", "restore"}:
         return _apply_skill(bridge, project, operation, args, base)
     if operation == "decide":
-        return _decide(bridge, project, args)
+        return _decide(bridge, project, args, request_id=request_id)
     if operation in {"journey_edit", "journey_delete"}:
         return _journey_write(bridge, project, operation, args, base)
     if operation == "refine":
