@@ -804,6 +804,9 @@ def apply_write(bridge, project, body, *, request_id=None):
     from .shared_learning import _require_enterprise_boundary
     _require_enterprise_boundary(bridge.settings)
     operation, args, base = body["operation"], body["args"], body["base"]
+    from . import publication_followup
+    if body.get("source", {}).get("executor") == publication_followup.EXECUTOR:
+        return publication_followup.apply_revision(bridge, project, body)
     if body.get("source", {}).get("executor") == "Weekly library review":
         from .library_review import apply_native
         return apply_native(bridge, project, operation, args, base, body.get("source_revision"))

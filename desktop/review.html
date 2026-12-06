@@ -11,6 +11,9 @@ h1 { font-size: 26px; margin: 0 0 6px; } h2 { font-size: 19px; margin: 0; } h3 {
 p { margin: 6px 0 16px; } .muted { opacity: .72; } .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 button { font: inherit; cursor: pointer; border: 1px solid #8590a3; border-radius: 7px; padding: 7px 13px; background: transparent; color: inherit; }
 button.primary { color: white; background: #3565c6; border-color: #3565c6; } button:disabled { opacity: .4; cursor: default; }
+.opinion { display: block; margin: 12px 0; }
+.opinion textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px; font: inherit; color: inherit; background: transparent; border: 1px solid #8590a3; border-radius: 6px; resize: vertical; }
+.exchange { white-space: pre-wrap; overflow-wrap: anywhere; }
 button:not(:disabled):active { transform: translateY(1px); }
 button:focus-visible, summary:focus-visible { outline: 2px solid #5382dc; outline-offset: 3px; }
 .card { margin-top: 20px; padding: 20px; border-radius: 10px; background: light-dark(#fff, #23262d); border: 1px solid light-dark(#dce0e8, #3c424e); }
@@ -398,6 +401,17 @@ function resource(candidate, file) {
   panel.open = file.path === "SKILL.md" && file.change !== "unchanged";
   return panel;
 }
+function discussionRows(entries = []) {
+  return entries.map(entry => {
+    const row = node("div", undefined, "exchange");
+    const who = entry.action === "approve_generic" ? "你的批准意见" : entry.action === "keep_project" ? "你的保留意见" : "你";
+    row.append(node("strong", who + " · " + entry.version.slice(0, 10)), node("p", entry.comment));
+    if (entry.answer) row.append(node("strong", "Hermes"), node("p", entry.answer));
+    else if (entry.state === "queued") row.append(node("p", "Hermes 正在准备答复…", "muted"));
+    else if (entry.state === "failed") row.append(node("p", "暂时无法答复，意见已保存，可再次发送。", "muted"));
+    return row;
+  });
+}
 function renderPublicationCards(candidates) {
   const key = JSON.stringify(candidates);
   if (key === publicationListKey) return;
@@ -407,6 +421,7 @@ function renderPublicationCards(candidates) {
     const existing = publicationCards.get(candidate.revision);
     if (existing) {
       existing.reason.textContent = explanation;
+      existing.thread.replaceChildren(...discussionRows(candidate.discussion));
       cards.set(candidate.revision, existing);
       continue;
     }
@@ -419,16 +434,41 @@ function renderPublicationCards(candidates) {
     const files = node("div", undefined, "files");
     files.append(...candidate.resources.map(file => resource(candidate, file)));
     const controls = node("div", undefined, "row");
+    const thread = node("div");
+    thread.replaceChildren(...discussionRows(candidate.discussion));
+    const input = node("textarea");
+    input.rows = 2;
+    input.maxLength = 2000;
+    input.placeholder = "提问、补充条件，或请 Hermes 给出修订建议";
+    const label = node("label", "审批意见", "opinion");
+    label.append(input);
+    const send = node("button", "发送意见");
+    if (candidate.can_comment) {
+      send.onclick = () => {
+        if (!input.value.trim()) { input.focus(); return; }
+        const extra = opinion(input);
+        perform(send, "正在发送…", "/api/decision", {action:"comment", name:candidate.name, revision:candidate.revision, ...extra},
+          () => { if (input.value.trim() === extra.comment) input.value = ""; delete input.dataset.requestId;
+            return ["意见已保存，答复会显示在这张卡片中。", "success"]; });
+      };
+      controls.append(send);
+    }
     const approve = node("button", "批准跨项目共享", "primary");
     const keep = node("button", "保留在本项目");
-    approve.onclick = () => decidePublication(approve, candidate, "approve_generic");
-    keep.onclick = () => decidePublication(keep, candidate, "keep_project");
+    approve.onclick = () => decidePublication(approve, candidate, "approve_generic", input);
+    keep.onclick = () => decidePublication(keep, candidate, "keep_project", input);
     controls.append(approve, keep);
-    card.append(files, controls);
-    cards.set(candidate.revision, {card, reason});
+    card.append(files, thread);
+    if (candidate.can_comment) card.append(label);
+    card.append(controls);
+    cards.set(candidate.revision, {card, reason, thread});
   }
   const container = byId("publications");
+  const focused = document.activeElement?.tagName === "TEXTAREA" && container.contains(document.activeElement)
+    ? document.activeElement : null;
+  const selection = focused && [focused.selectionStart, focused.selectionEnd];
   container.replaceChildren(...(cards.size ? [...cards.values()].map(entry => entry.card) : [node("p", "当前项目没有待审的通用技能。", "muted")]));
+  if (focused?.isConnected) { focused.focus({preventScroll:true}); focused.setSelectionRange(...selection); }
   publicationCards = cards;
   publicationListKey = key;
 }
@@ -439,10 +479,11 @@ function renderPublications(value) {
   if (!value.decisions.length) return;
   history.append(node("h3", "最近的共享审批"));
   const outcomes = {published: "已共享", kept_in_project: "已保留在本项目", queued: "已提交，等待发布检查",
-    withheld: "未通过发布检查", superseded: "候选已更新，需要审查新版本", automatic_kept: "已自动保留在本项目"};
+    withheld: "未通过发布检查", superseded: "候选已更新，需要审查新版本", automatic_kept: "已自动保留在本项目", background_revision: "后台补证或退修"};
   for (const result of value.decisions) {
     history.append(node("p", result.name + " · " + result.version + " · " + (outcomes[result.state] || result.state)
       + (result.reason ? "（" + result.reason + "）" : ""), "version muted"));
+    history.append(...discussionRows(result.discussion));
     if (trackedPublication?.name === result.name && trackedPublication.version === result.version && result.state !== "queued") {
       message(result.name + " · " + outcomes[result.state], result.state === "published" ? "success" : "warning");
       trackedPublication = null;
@@ -556,13 +597,22 @@ function decide(button, proposal, decision) {
       ? ["提案已批准并写入记忆。", "success"] : result.state === "rejected" ? ["提案已丢弃，原记忆保留。", "success"]
       : result.applied ? ["修改已写入，提案还需要清理。", "warning"] : ["这条提案已被处理或发生变化，请核对当前状态。", "warning"]);
 }
-function decidePublication(button, candidate, action) {
+function opinion(input) {
+  const comment = input?.value?.trim();
+  if (!comment) return {};
+  if (!input.dataset.requestId || input.dataset.sentText !== comment) {
+    input.dataset.requestId = crypto.randomUUID();
+    input.dataset.sentText = comment;
+  }
+  return {comment, request_id:input.dataset.requestId};
+}
+function decidePublication(button, candidate, action, input) {
   const approve = action === "approve_generic";
   const prompt = (approve ? "批准这个版本供其他项目使用？" : "将这个版本保留在本项目？")
     + "\n" + candidate.name + "\n" + candidate.version;
   if (!confirm(prompt)) return message("已取消，未提交决定。");
   perform(button, approve ? "正在提交批准…" : "正在保留…", "/api/decision",
-    {action, name: candidate.name, revision: candidate.revision}, result => {
+    {action, name: candidate.name, revision: candidate.revision, ...opinion(input)}, result => {
       if (result.state === "queued") {
         trackedPublication = {name: candidate.name, version: candidate.version};
         return ["批准已记录，等待后台完成发布检查。"];

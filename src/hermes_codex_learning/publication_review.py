@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from .policy import published_resource, sharing_check
+from . import publication_discussion as discussion
 from .store import digest, dumps
 
 UNASSESSED = 'data_classification_unassessed'
@@ -78,6 +79,7 @@ def list_pending(settings, store, project):
     if not enabled(settings):
         return {'candidates': [], 'decisions': []}
     from .publication_guardian import REASONS
+    from .publication_followup import BACKGROUND
     decisions = store.get('publication-decisions', {})
     candidates = []
     for candidate, revision, _, previous in pending(settings, store, project):
@@ -93,6 +95,12 @@ def list_pending(settings, store, project):
         reason = decisions[candidate['name']].get('review_reason')
         if reason:
             item['reason'] = REASONS.get(reason, reason)
+        if question := decisions[candidate['name']].get('review_question'):
+            item['reason'] = question
+        item['can_comment'] = True
+        thread = discussion.history(store, project, candidate['name'], topic=discussion.topic_for(store, candidate))
+        if thread:
+            item['discussion'] = thread
         candidates.append(item)
     publications = store.get('publications-v1', {})
     reviews = store.get('publication-reviews-v1', {})
@@ -113,10 +121,26 @@ def list_pending(settings, store, project):
             state = 'queued' if checked.get('version') == version and reason == UNASSESSED else 'superseded'
         recent.append({'name': name, 'version': version, 'state': state, 'at': review['at'],
                        **({'reason': reason} if state == 'withheld' else {})})
+        if review.get('review_hash'):
+            thread = discussion.history(store, project, name, review_hash=review['review_hash'], limit=6)
+            if thread:
+                recent[-1]['discussion'] = thread
         if len(recent) == 10:
             break
     sources = store.get('knowledge-index-v1', {}).get('skills', {})
     for name, decision in decisions.items():
+        if decision.get('reason') == BACKGROUND and sources.get(name, {}).get('projects') == [project]:
+            revision_state = decision.get('revision_state')
+            reason = {
+                'retry_scheduled': '后台将再次核对证据。',
+                'awaiting_source_revision': '等待来源补充可核验的证据或提交修订。',
+                'conflict': '候选或审批状态已更新，旧修订已停止。',
+                'failed': '来源技能写回未完成，等待来源修订。',
+                'uncertain': '来源写回结果待核对。',
+                'pending_review': '来源技能已有原生写入提案。',
+            }.get(revision_state, REASONS.get(decision.get('review_reason'), '后台修订'))
+            recent.append({'name': name, 'version': decision['version'], 'state': 'background_revision',
+                           'reason': reason, 'revision_state': revision_state, 'at': decision.get('review_at', 0)})
         if decision.get('reason') == AUTOMATIC_KEEP and sources.get(name, {}).get('projects') == [project]:
             reason = decision.get('review_reason', '')
             recent.append({'name': name, 'version': decision['version'], 'state': 'automatic_kept',
@@ -260,16 +284,31 @@ def record(store, project, review, *, dry_run=False):
         store.db.executemany('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                              [('publication-review:' + review_hash, dumps(approvals[name])),
                               ('publication-reviews-v1', dumps(approvals))])
+        current = store.get('publication-decisions', {}).get(name, {})
+        if current.get('version') == version:
+            candidate = {key: review[key] for key in ('name', 'version', 'files', 'sources')}
+            store.db.execute('UPDATE publication_feedback SET decision=?,review_hash=? '
+                             'WHERE project=? AND name=? AND topic=? AND review_hash IS NULL',
+                             (review['decision'], review_hash, project, name, discussion.topic_for(store, candidate)))
     return {'state': state, 'name': name, 'version': version, 'review_hash': review_hash,
             'publication': 'not_inferred'}
 
 
-def decide(settings, store, project, name, revision, decision, read_current):
-    if decision not in (APPROVE, KEEP):
+def decide(settings, store, project, name, revision, decision, read_current, *, comment=None, request_id=None):
+    if decision not in (APPROVE, KEEP, discussion.COMMENT):
         raise ValueError('需要明确批准共享或保留在本项目。')
+    if not enabled(settings):
+        raise ValueError('当前部署未启用个人技能共享审批。')
+    text = discussion.clean_comment(comment, required=decision == discussion.COMMENT)
+    identifier = discussion.message_id(project, name, revision, decision, text, request_id)
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
-        candidate, _, _, _ = current_candidate(settings, store, project, name, revision)
+        existing = store.db.execute('SELECT * FROM publication_feedback WHERE id=?', (identifier,)).fetchone()
+        if existing:
+            if existing['comment'] != text:
+                raise ValueError('同一请求标识已用于其他审批意见。')
+            return discussion.receipt(existing)
+        candidate, _, _, previous = current_candidate(settings, store, project, name, revision)
         value = read_current(name)
         if identity(name, value, candidate['sources']) != candidate:
             raise ValueError(STALE)
@@ -277,9 +316,20 @@ def decide(settings, store, project, name, revision, decision, read_current):
         if (store.get('lifecycle-withheld', {}).get(name) or store.db.execute(
                 'SELECT 1 FROM withheld_versions WHERE name=? AND version=?', (name, candidate['version'])).fetchone()):
             raise ValueError(STALE)
-        return record(store, project, {**candidate, 'decision': decision,
-                                        'note': 'Operator decision in scoped publication review',
-                                        'evidence': 'desktop-publication-review:' + revision})
+        if text:
+            from .publication_guardian import manual_baseline
+            published = store.get('publications-v1', {}).get(name)
+            baseline = manual_baseline(store, name, published, [project]) if published else None
+            discussion.append(store, project, candidate, revision, identifier, decision, text, previous, baseline)
+        if decision == discussion.COMMENT:
+            return {'state': 'comment_saved', 'answer_state': 'queued', 'message_id': identifier,
+                    'name': name, 'version': candidate['version']}
+        result = record(store, project, {**candidate, 'decision': decision,
+                                          'note': text or 'Operator decision in scoped publication review',
+                                          'evidence': 'desktop-publication-review:' + revision})
+        if text:
+            result['message_id'] = identifier
+        return result
 
 
 def submit(settings, store, project, review, *, dry_run=True):

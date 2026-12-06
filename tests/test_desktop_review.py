@@ -80,7 +80,8 @@ class DesktopReviewTests(unittest.TestCase):
         remote = SimpleNamespace(scope="/project", list=Mock(return_value={"project": "/project", "proposals": []}),
                                  decide=Mock(return_value={"state": "approved", "applied": True}),
                                  publications=Mock(return_value={"candidates": [], "decisions": []}),
-                                 publication=Mock(side_effect=[{"before": None, "after": "scoped contents"}, {"state": "queued"}]),
+                                 publication=Mock(side_effect=[{"before": None, "after": "scoped contents"},
+                                                               {"state": "queued"}, {"state":"comment_saved"}]),
                                  prune=Mock(), self_test=Mock())
         server = review.ReviewServer(remote, session_token="fixture-session")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -141,6 +142,23 @@ class DesktopReviewTests(unittest.TestCase):
         status, body, _ = self.request(server, "POST", "/api/decision", decision, headers)
         self.assertEqual((status, json.loads(body)["state"]), (200, "queued"))
         remote.publication.assert_called_with("approve_generic", "portable", "b" * 64)
+        opinion = {**candidate, "action":"comment", "comment":"哪一步会写回？", "request_id":"q-1"}
+        self.assertEqual(self.request(server, "POST", "/api/decision", opinion)[0], 403)
+        self.assertEqual(self.request(server, "POST", "/api/decision", opinion, headers)[0], 200)
+        remote.publication.assert_called_with("comment", "portable", "b" * 64, comment=opinion["comment"], request_id="q-1")
+
+    def test_remote_opinion_travels_on_stdin(self):
+        review = self.module()
+        client = review.RemoteReviews({"host":"devbox", "remote_python":"/usr/bin/python3",
+                                       "bridge":"/old/bridge", "settings":"/home/bridge.json"}, "/project with spaces")
+        client.client = "/active/scripts/bridge"
+        client.publication_enabled = True
+        comment = "保留原始条件。\n建议的文字含有 ' 和 $ 符号。"
+        with patch.object(review.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout='{}')) as command:
+            client.publication("comment", "portable", "b"*64, comment=comment, request_id="q-1")
+        self.assertEqual(command.call_args.kwargs["input"], comment)
+        self.assertNotIn(comment, str(command.call_args.args[0]))
+        self.assertIn("--comment-stdin", command.call_args.args[0][-1])
 
     def test_polling_does_not_extend_the_approval_session(self):
         server, _ = self.server()

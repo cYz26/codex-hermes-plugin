@@ -17,6 +17,7 @@ from .config import Settings
 from .notices import entities
 from .notify import update_notice_state
 from .progress import summarize as summarize_progress
+from .publication_followup import BACKGROUND
 from .publication_guardian import REASONS as GUARDIAN_REASONS, policy as publication_policy_state
 from .publication_review import (
     AUTOMATIC_KEEP,
@@ -420,9 +421,11 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
 
 
 def _skill_publication_state(name: str, publications: dict, decisions: dict) -> str:
+    decision = decisions.get(name) or {}
+    if decision.get("reason") == BACKGROUND:
+        return "background_revision"
     if name in publications:
         return "published"
-    decision = decisions.get(name) or {}
     reason = decision.get("reason")
     if reason == UNASSESSED:
         return "pending_review"
@@ -662,7 +665,9 @@ def knowledge(settings: Settings, store: ReadStore, *, project: str | None = Non
         state = _skill_publication_state(name, publications, pub_decisions)
         reason_code = decision.get("review_reason") or decision.get("reason")
         reason = GUARDIAN_REASONS.get(reason_code, reason_code) if isinstance(reason_code, str) else None
-        if review.get("decision") == KEEP and state != "published":
+        if decision.get("review_candidate") and decision.get("review_question"):
+            reason = decision["review_question"]
+        if review.get("decision") == KEEP and review.get("version") == artifact.get("version") and state != "published":
             state = "kept_in_project"
         auto_review = (publications.get(name) or {}).get("check", {}).get("automatic_review")
         files = sorted((artifact.get("files") or published.get("files") or {}).keys())
@@ -680,7 +685,8 @@ def knowledge(settings: Settings, store: ReadStore, *, project: str | None = Non
             "applications": app_by_skill[name],
             "verified": verified_by_skill[name],
         })
-    order = {"pending_review": 0, "published": 1, "withheld": 2, "automatic_kept": 3, "kept_in_project": 4, "project_only": 5}
+    order = {"pending_review": 0, "published": 1, "background_revision": 2, "withheld": 3,
+             "automatic_kept": 4, "kept_in_project": 5, "project_only": 6}
     skills.sort(key=lambda item: (order.get(item["state"], 9), -item["applications"], item["name"]))
 
     memory_by_project = Counter()

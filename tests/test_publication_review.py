@@ -406,6 +406,139 @@ class PublicationReviewTests(unittest.TestCase):
                         self.review_action('approve_generic', name='portable', revision=previous_revision)
                 previous_revision = candidate['revision']
 
+    def test_returning_problem_has_one_notice_and_a_version_bound_card_across_restart(self):
+        self.enable_automatic_review('autonomous')
+        base = self.value['content']
+        first = {'verdict': 'ESCALATE', 'reason': 'scope_changed', 'issue': 'write-project-stores',
+                 'question': '是否允许写回项目存储？'}
+        second = {**first, 'issue': 'write-receipts', 'question': '是否允许补写回执？'}
+
+        def revision(version, outcome):
+            self.add_resources(version, **{'SKILL.md': base + 'Candidate revision ' + version})
+            with patch('hermes_codex_learning.publication_guardian.run_guardian', return_value=outcome) as review:
+                self.publish()
+                self.finish_review()
+            return self.review_action('list'), review.call_args.args[1]
+
+        listing, _ = revision('v2', first)
+        original, = listing['candidates']
+        listing, _ = revision('v3', {'verdict': 'HOLD', 'reason': 'evidence_unclear'})
+        self.assertEqual(listing['candidates'], [])
+        self.assertEqual(listing['decisions'][0]['state'], 'background_revision')
+        self.bridge.publication_guardian.close()
+        self.bridge.store.close()
+        self.bridge = Bridge(self.bridge.settings, object())
+        self.addCleanup(self.bridge.store.close)
+        self.addCleanup(self.bridge.publication_guardian.close)
+        listing, request = revision('v4', {**first, 'question': '是否仍允许向这些项目回存？'})
+        current, = listing['candidates']
+        self.assertEqual((request['open_issue']['issue'], current['version'], self.approval_notice_count()),
+                         (first['issue'], 'v4', 1))
+        with self.assertRaises(ValueError):
+            self.review_action('approve_generic', name='portable', revision=original['revision'])
+        revision('v5', second)
+        listing, request = revision('v6', first)
+        self.assertEqual(set(request['open_issue_ids']), {first['issue'], second['issue']})
+        self.assertEqual(self.approval_notice_count(), 2)
+        current, = listing['candidates']
+        with patch('hermes_codex_learning.native_reads.skill', return_value=self.value):
+            self.review_action('keep_project', name='portable', revision=current['revision'])
+        self.publish()
+        listing, request = revision('v7', first)
+        self.assertNotIn('open_issue', request)
+        self.assertEqual(len(listing['candidates']), 1)
+        self.assertEqual(self.approval_notice_count(), 3)
+
+    def test_discussion_follows_an_open_issue_and_learns_the_actual_final_version(self):
+        from hermes_codex_learning import publication_discussion as discussion
+        self.enable_automatic_review('autonomous')
+        self.addCleanup(self.bridge.publication_responder.close)
+        original = self.value['content']
+        issue = {'verdict': 'ESCALATE', 'reason': 'scope_changed', 'issue': 'write-receipts',
+                 'question': '是否允许补写回执？'}
+        requests = []
+        def next_version(version):
+            self.add_resources(version, **{'SKILL.md': original + 'Revise receipts ' + version})
+            with patch('hermes_codex_learning.publication_guardian.run_guardian', return_value=issue) as reviewer:
+                self.publish()
+                self.finish_review()
+            requests.append(reviewer.call_args.args[1])
+            return self.review_action('list')['candidates'][0]
+        def send(card, action, text, key):
+            with patch('hermes_codex_learning.native_reads.skill', return_value=self.value):
+                return self.review_action(action, name='portable', revision=card['revision'], comment=text, request_id=key)
+
+        card = next_version('v2')
+        questions = ['同意核查是指只读吗？', '哪句需要修改？']
+        with patch('hermes_codex_learning.publication_guardian.run_auxiliary',
+                   side_effect=[{'answer': '先核对权限。'}, {'answer': '建议删除补写步骤。'}]) as reply:
+            first = send(card, 'comment', questions[0], 'message-1')
+            self.bridge.publication_responder.future.result(timeout=5)
+            duplicate = send(card, 'comment', questions[0], 'message-1')
+            self.assertEqual(first['message_id'], duplicate['message_id'])
+            with self.assertRaises(ValueError):
+                send(card, 'comment', '改了原话', 'message-1')
+            updated = next_version('v3')
+            self.assertEqual(updated['discussion'][0]['answer'], '先核对权限。')
+            self.assertEqual(self.approval_notice_count(), 1)
+            with self.assertRaises(ValueError):
+                send(card, 'comment', '旧页提交', 'stale')
+            send(updated, 'comment', questions[1], 'message-2')
+            self.bridge.publication_responder.future.result(timeout=5)
+            self.assertEqual(reply.call_args.args[1]['conversation'], [
+                {'version': 'v2', 'operator': questions[0], 'answer': '先核对权限。'}])
+        self.assertFalse(self.bridge.store.get('publication-reviews-v1'))
+        self.assertFalse(self.bridge.store.get('publications-v1'))
+        final = send(updated, 'keep_project', '本技能只核查回执。', 'decision-3')
+        self.assertEqual(final['review_hash'], send(updated, 'keep_project', '本技能只核查回执。', 'decision-3')['review_hash'])
+        self.assertEqual(self.review_action('list')['candidates'], [])
+        self.assertEqual(len(self.review_action('list')['decisions'][0]['discussion']), 3)
+        self.assertEqual(self.review_action('history', cwd=self.root.parent, name='portable'), {'discussion': []})
+        self.bridge.publication_responder.close()
+        self.bridge.store.close()
+        self.bridge = Bridge(self.bridge.settings, object())
+        self.addCleanup(self.bridge.store.close)
+        self.addCleanup(self.bridge.publication_guardian.close)
+        next_version('v4')
+        learned = requests[-1]['approval_feedback']
+        self.assertEqual([row['comment'] for row in learned], [*questions, '本技能只核查回执。'])
+        self.assertEqual([row['version'] for row in learned], ['v2','v3','v3'])
+        self.assertTrue(all(row['decision_version'] == 'v3' and row['decision'] == 'keep_project' for row in learned))
+        self.assertNotIn('建议删除', json.dumps(learned, ensure_ascii=False))
+        scoped = lambda project, task: discussion.relevant_learning(self.bridge.store, project,
+                                                                     [{'role':'user', 'content':task}])
+        self.assertEqual(scoped(str(self.root), '复盘 portable'), {'portable': learned})
+        self.assertFalse(scoped(str(self.root.parent), '复盘 portable'))
+        self.assertFalse(scoped(str(self.root), '更新游戏的配乐'))
+
+    def test_discussion_retries_in_order_and_recovers_without_an_operator_decision(self):
+        self.publish()
+        self.addCleanup(self.bridge.publication_responder.close)
+        params = {'name':'portable', 'revision':self.review_action('list')['candidates'][0]['revision']}
+        responder = self.bridge.publication_responder
+        with patch('hermes_codex_learning.native_reads.skill', return_value=self.value), patch(
+                'hermes_codex_learning.publication_guardian.run_auxiliary', side_effect=TimeoutError) as provider:
+            self.review_action('comment', **params, comment='第一问')
+            responder.future.result(timeout=5)
+            self.review_action('comment', **params, comment='接着上一问')
+            self.assertEqual(provider.call_count, 1)
+            for text in (' ', 'x'*2001):
+                with self.assertRaises(ValueError):
+                    self.review_action('comment', **params, comment=text)
+        from hermes_codex_learning.publication_discussion import DiscussionResponder
+        responder.close()
+        restarted = DiscussionResponder()
+        self.addCleanup(restarted.close)
+        with self.bridge.store.db:
+            self.bridge.store.db.execute("UPDATE publication_feedback SET due=0")
+        with patch('hermes_codex_learning.publication_guardian.run_auxiliary', return_value={'answer':'已回复'}) as retry:
+            restarted.wake(self.settings, self.bridge.store)
+            restarted.future.result(timeout=5)
+            self.assertEqual([call.args[1]['operator_comment'] for call in retry.call_args_list], ['第一问', '接着上一问'])
+            self.assertEqual(retry.call_args.args[1]['conversation'][0]['answer'], '已回复')
+        self.assertEqual(len(self.review_action('list')['candidates']), 1)
+        self.assertIsNone(self.bridge.store.get('publication-reviews-v1'))
+
     def test_superseded_version_and_prior_policy_generation_cannot_publish(self):
         self.submit(dry_run=False)
         self.publish()

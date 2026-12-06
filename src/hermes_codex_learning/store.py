@@ -83,6 +83,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS latest_turns(chat TEXT PRIMARY KEY, turn_id TEXT, activity REAL);
             CREATE TABLE IF NOT EXISTS application_evidence(id TEXT PRIMARY KEY, payload TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS withheld_versions(name TEXT, version TEXT, evidence TEXT, PRIMARY KEY(name,version));
+            CREATE TABLE IF NOT EXISTS publication_feedback(
+              id TEXT PRIMARY KEY, project TEXT NOT NULL, name TEXT NOT NULL, topic TEXT NOT NULL,
+              revision TEXT NOT NULL, version TEXT NOT NULL, action TEXT NOT NULL, comment TEXT NOT NULL,
+              context TEXT NOT NULL, state TEXT NOT NULL, answer TEXT, model TEXT, decision TEXT, review_hash TEXT,
+              attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS publication_feedback_topic ON publication_feedback(project,name,topic,created);
+            CREATE INDEX IF NOT EXISTS publication_feedback_due ON publication_feedback(state,due);
             CREATE TABLE IF NOT EXISTS retired_events(source_key TEXT PRIMARY KEY, id TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS learning_requests(
               id TEXT PRIMARY KEY, project TEXT NOT NULL, chat TEXT NOT NULL,

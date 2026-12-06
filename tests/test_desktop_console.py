@@ -175,6 +175,11 @@ class DesktopConsoleTests(unittest.TestCase):
         rollback = {"action": "publication_rollback", "project": "/proj-a", "name": "demo", "revision": "b" * 64}
         self.assertEqual(self._request(server, "POST", "/api/action", rollback, write_headers)[0], 200)
         backend.publication_action.assert_called_once_with("/proj-a", "rollback", "demo", "b" * 64)
+        opinion = {**rollback, "action":"publication_comment", "comment":"只核查可以吗？", "request_id":"q-2"}
+        self.assertEqual(self._request(server, "POST", "/api/action", opinion, auth)[0], 403)
+        self.assertEqual(self._request(server, "POST", "/api/action", opinion, write_headers)[0], 200)
+        backend.publication_action.assert_called_with("/proj-a", "comment", "demo", "b" * 64,
+                                                      comment=opinion["comment"], request_id="q-2")
 
         policy = {"action": "publication_policy", "mode": "smart"}
         self.assertEqual(self._request(server, "POST", "/api/action", policy, write_headers)[0], 200)

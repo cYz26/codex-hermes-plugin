@@ -37,9 +37,9 @@ class BridgeReviews:
     def command(self, args):
         return [self.python, "-I", "-B", *args]
 
-    def _run(self, args, bridge):
+    def _run(self, args, bridge, *, stdin=None):
         command = self.command([bridge, *args, "--settings", self.settings])
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=60)
         try:
             value = json.loads(result.stdout)
         except ValueError:
@@ -70,7 +70,7 @@ class BridgeReviews:
             return {"candidates": [], "decisions": []}
         return self._run(["publication-review", "list", "--cwd", self.scope], bridge)
 
-    def publication(self, action, name, revision, file=None):
+    def publication(self, action, name, revision, file=None, *, comment=None, request_id=None):
         if (not isinstance(name, str) or not 0 < len(name) <= 4000 or "\x00" in name
                 or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
             raise ValueError("请刷新待审候选并核对显示的版本")
@@ -82,6 +82,12 @@ class BridgeReviews:
         bridge = self._client()
         if not self.publication_enabled:
             raise RuntimeError("当前学习服务未提供通用技能审批")
+        if comment is not None:
+            if not isinstance(comment, str) or not comment.strip() or len(comment) > 2000:
+                raise ValueError("审批意见应为 1 至 2000 字。")
+            if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id):
+                raise ValueError("审批意见请求标识无效。")
+            return self._run([*args, "--comment-stdin", "--request-id", request_id], bridge, stdin=comment)
         return self._run(args, bridge)
 
     def prune(self, revision):
@@ -264,6 +270,10 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 result = self.server.reviews.decide(value["id"], value["revision"], action)
             elif action in PUBLICATION_DECISIONS and set(value) == {"action", "name", "revision"}:
                 result = self.server.reviews.publication(action, value["name"], value["revision"])
+            elif action in (*PUBLICATION_DECISIONS, "comment") and set(value) == {
+                    "action", "name", "revision", "comment", "request_id"}:
+                result = self.server.reviews.publication(action, value["name"], value["revision"],
+                                                        comment=value["comment"], request_id=value["request_id"])
             elif action == "prune" and set(value) == {"action", "revision"}:
                 result = self.server.reviews.prune(value["revision"])
             elif action == "self-test" and set(value) == {"action"}:

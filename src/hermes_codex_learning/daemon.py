@@ -45,6 +45,8 @@ class Bridge:
         self.resume = threading.Event()
         self.publication_lock = threading.Lock()
         self.publication_guardian = PublicationGuardian()
+        from .publication_discussion import DiscussionResponder
+        self.publication_responder = DiscussionResponder()
         from .library_review import LibraryReview
         self.library_review = LibraryReview()
         self.startup_context = None
@@ -817,7 +819,7 @@ class Bridge:
     def publish_checked(self, context: dict) -> dict:
         from .policy import admit, sharing_check
         from .enterprise import boundary, is_trusted_local
-        from . import publication_guardian, publication_review
+        from . import publication_followup, publication_guardian, publication_review
         from .quality import duplicate_key, proof_valid, verifier_hash, verify
         trusted_local = is_trusted_local(self.settings.data_policy)
         enterprise=boundary(self.settings.data_policy)
@@ -847,7 +849,8 @@ class Bridge:
             publication_inputs.extend((active_policy, publication_guardian.POLICY_VERSION,
                                        publication_review.REVIEW_HISTORY_VERSION, rollbacks))
         publication_key = digest(publication_inputs)
-        waiting = any(d.get("reason") == publication_guardian.WAITING for d in old_decisions.values())
+        waiting = any(d.get("reason") == publication_guardian.WAITING or d.get("revision_state") in {"queued", "applying"}
+                      or (d.get("retry_at") and d["retry_at"] <= time.time()) for d in old_decisions.values())
         if self.store.get("publication-context-version") != publication_key or waiting:
             index = context.get("bridge_provenance", {})
             markers = []
@@ -977,8 +980,21 @@ class Bridge:
                             elif outcome["verdict"] == "DENY":
                                 decision.update(reason=publication_review.AUTOMATIC_KEEP, review_reason=outcome["reason"],
                                                 review_id=outcome["id"], review_at=outcome["at"])
+                            elif outcome["verdict"] in {"REVISE", "HOLD"}:
+                                state = "retry_scheduled" if outcome.get("retry_at") else "awaiting_source_revision"
+                                if outcome["verdict"] == "REVISE":
+                                    try:
+                                        state = publication_followup.queue_revision(self, origins[0], value, outcome)
+                                    except (OSError, ValueError):
+                                        state = "awaiting_source_revision"
+                                decision.update(reason=publication_followup.BACKGROUND, review_reason=outcome["reason"],
+                                                revision_state=state, review_id=outcome["id"], review_at=outcome["at"])
+                                if outcome.get("retry_at"):
+                                    decision["retry_at"] = outcome["retry_at"]
                             else:
                                 decision["review_reason"] = outcome["reason"]
+                                if outcome.get("issue"):
+                                    decision.update(review_issue=outcome["issue"], review_question=outcome["question"])
                         if decision.get("reason") == publication_review.UNASSESSED:
                             review_candidates[name] = (digest(candidate), key)
                     if decision["allowed"]:
@@ -1026,18 +1042,10 @@ class Bridge:
                     decisions[name]['review_candidate'] = identifier
             aliases = {name: target for name, target in aliases.items() if target in publications}
             for name, decision in decisions.items():
-                identifier = decision.get("review_candidate")
-                if not identifier and decision.get("reason") != publication_guardian.WAITING:
-                    continue
-                scope, = index["skills"][name]["projects"]
-                prior = old_decisions.get(name, {})
-                operator_review = publication_reviews.get(name, {}).get("review_hash")
-                if (prior.get("review_scope") == scope and prior.get("review_notice")
-                        and prior.get("last_operator_review") == operator_review):
-                    decision["review_notice"] = prior["review_notice"]
-                elif identifier:
-                    decision["review_notice"] = "publication-review:" + identifier
-                decision.update(review_scope=scope, last_operator_review=operator_review)
+                scopes = index.get("skills", {}).get(name, {}).get("projects", [])
+                if len(scopes) == 1:
+                    publication_followup.carry_issue(decision, old_decisions.get(name, {}), scopes[0],
+                                                     publication_reviews.get(name, {}).get("review_hash"))
             with self.store.db:
                 self.store.db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
                     ((key, dumps(val)) for key, val in {**history_updates, "publications-v1": publications,
@@ -1046,13 +1054,14 @@ class Bridge:
                 sources = index.get("skills", {}).get(name, {}).get("projects", [])
                 if (decision.get("allowed") or decision.get("reason") in {"project_experience",
                         publication_review.KEPT_REASON, publication_review.AUTOMATIC_KEEP, publication_review.ROLLED_BACK,
-                        publication_guardian.WAITING}
+                        publication_guardian.WAITING, publication_followup.BACKGROUND}
                         or (automatic and decision.get("reason") == "project_private_material")
                         or decision.get("reason", "").startswith("duplicate_of:") or len(sources) != 1):
                     continue
                 if identifier := decision.get("review_candidate"):
                     mark = "publication-reminder-issued:" + name
-                    if self.store.get(mark) == decision["review_notice"]:
+                    if (self.store.get(mark) == decision["review_notice"]
+                            or self.store.db.execute("SELECT 1 FROM notices WHERE id=?", (decision["review_notice"],)).fetchone()):
                         continue
                     self.emit({"id": decision["review_notice"], "kind": "approval.required",
                                "project": sources[0], "name": name, "approval_subject": "publication",
@@ -1151,6 +1160,7 @@ class Bridge:
                     migrate(self, dry_run=False)
                     migrate_shared = False
                 from .review_resolution import process as resolve_reviews
+                self.publication_responder.wake(self.settings, self.store)
                 resolve_reviews(self)
                 drain_client(self)
                 consumed = self.ingest()
@@ -1243,22 +1253,30 @@ class Bridge:
             return shared_rpc(self, method, params)
         from .learning_requests import METHODS, rpc as learning_rpc
         if method == "publication_review":
-            from . import publication_review
+            from . import publication_discussion, publication_review
             project = self.request_project({"cwd": params["cwd"]})
             action = params.get("action")
             target = (params.get("name"), params.get("revision"))
-            if action in ("list", "file"):
+            if action in ("list", "file", "history"):
                 with StoreConnection(self.settings, read_only=True) as store, store.db:
                     store.db.execute('BEGIN')
                     if action == "list":
                         return publication_review.list_pending(self.settings, store, project)
+                    if action == "history":
+                        if not publication_review.enabled(self.settings) or not isinstance(target[0], str):
+                            raise ValueError("请选择来源项目和技能。")
+                        return {"discussion": publication_discussion.history(store, project, target[0], limit=100)}
                     return publication_review.preview_file(self.settings, store, project, *target, params.get("file"))
-            if action in (publication_review.APPROVE, publication_review.KEEP):
+            if action in (publication_review.APPROVE, publication_review.KEEP, publication_discussion.COMMENT):
                 with self.publication_lock, StoreConnection(self.settings) as store:
                     if not self.resume.is_set() or self.drain.is_set():
                         raise RuntimeError("学习服务正在更新，请稍后刷新审批页。")
-                    return publication_review.decide(self.settings, store, project, *target, action,
-                                                     lambda name: native_reads.skill(self.api, name=name))
+                    result = publication_review.decide(self.settings, store, project, *target, action,
+                                                       lambda name: native_reads.skill(self.api, name=name),
+                                                       comment=params.get("comment"), request_id=params.get("request_id"))
+                    if action == publication_discussion.COMMENT:
+                        self.publication_responder.wake(self.settings, store)
+                    return result
             if action == "rollback":
                 from .policy import publication_catalog
                 with self.publication_lock, StoreConnection(self.settings) as store:
@@ -1281,12 +1299,12 @@ class Bridge:
                     return result
             raise ValueError("Unknown publication review action")
         if method == "publication_policy":
-            from .publication_guardian import MODES, change_mode, policy
+            from .publication_guardian import MODES, POLICY_VERSION, change_mode, policy
             from .publication_review import enabled
             mode = params.get("mode")
             if mode is None:
                 with StoreConnection(self.settings, read_only=True) as store:
-                    return {**policy(store), "supported": enabled(self.settings)}
+                    return {**policy(store), "supported": enabled(self.settings), "policy_version": POLICY_VERSION}
             if mode not in MODES or (mode != "manual" and not enabled(self.settings)):
                 raise ValueError("Automatic review requires checked personal-library publication")
             with self.publication_lock, StoreConnection(self.settings) as store:
@@ -1428,6 +1446,7 @@ class Bridge:
                         "plugin_root": str(Path(__file__).resolve().parents[2]),
                         "approval_capabilities": {"preview": True, "revision_checked_decisions": True,
                                                   "native_memory_only": True, "publication_reviews": True,
+                                                  "publication_discussion": True,
                                                   "publication_mode": policy(store)["mode"] if enabled(self.settings) else None,
                                                   "automatic_approval": False},
                         "console_capabilities": {"overview": True, "timeline": True, "turns": True,
@@ -1596,6 +1615,7 @@ def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> i
         server.server_close()
         settings.socket.unlink(missing_ok=True)
         bridge.publication_guardian.close()
+        bridge.publication_responder.close()
         bridge.library_review.close()
         api.close()
         bridge.store.close()

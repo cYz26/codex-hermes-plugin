@@ -33,7 +33,7 @@ HEX8 = re.compile(r"^[a-f0-9]{8}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ATTEMPT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 TIMELINE_KINDS = frozenset({"all", "review", "publication", "retry", "update", "recall"})
-PUBLICATION_ACTIONS = frozenset({"approve_generic", "keep_project", "rollback"})
+PUBLICATION_ACTIONS = frozenset({"approve_generic", "keep_project", "rollback", "comment"})
 POLICY_MODES = frozenset({"manual", "smart", "autonomous"})
 
 
@@ -102,9 +102,10 @@ class BridgeConsole:
             return f"{self.connection_error}（exit {returncode}）"
         return self.connection_error
 
-    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True) -> dict:
+    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True,
+             stdin: str | None = None) -> dict:
         command = self.command([bridge or self._client(), *args, "--settings", self.settings])
-        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=timeout)
         value = self._parse_json_stdout(result.stdout, result.returncode)
         if value is None:
             message = self._format_failure(result.returncode, result.stderr)
@@ -215,14 +216,21 @@ class BridgeConsole:
             "--name=" + name, "--revision", revision, "--file=" + file_path,
         ])
 
-    def publication_action(self, project: str, action: str, name: str, revision: str) -> dict:
+    def publication_action(self, project: str, action: str, name: str, revision: str, *, comment=None, request_id=None) -> dict:
         project = self.ensure_authorized_project(project)
         _validate_skill_name(name)
         if action not in PUBLICATION_ACTIONS or not HEX64.fullmatch(revision):
             raise ValueError("请刷新共享候选并核对精确版本")
         if not self.publication_enabled:
             raise RuntimeError("当前学习服务未启用通用技能审批")
-        return self._run(["publication-review", action, "--cwd", project, "--name=" + name, "--revision", revision], retryable=False)
+        args = ["publication-review", action, "--cwd", project, "--name=" + name, "--revision", revision]
+        if comment is not None:
+            if action == "rollback" or not isinstance(comment, str) or not comment.strip() or len(comment) > 2000:
+                raise ValueError("审批意见应为 1 至 2000 字。")
+            if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id):
+                raise ValueError("审批意见请求标识无效。")
+            return self._run([*args, "--comment-stdin", "--request-id", request_id], retryable=False, stdin=comment)
+        return self._run(args, retryable=False)
 
     def publication_policy(self, mode: str | None = None) -> dict:
         args = ["publication-policy"]
@@ -344,12 +352,13 @@ class RemoteConsole(BridgeConsole):
             self.host, shlex.join([self.python, *args]),
         ]
 
-    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True) -> dict:
+    def _run(self, args: list[str], bridge: str | None = None, *, timeout: float = 60, retryable: bool = True,
+             stdin: str | None = None) -> dict:
         command = self.command([bridge or self._client(), *args, "--settings", self.settings])
         attempts = 2 if retryable else 1
         last_result = None
         for attempt in range(attempts):
-            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+            result = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=timeout)
             value = self._parse_json_stdout(result.stdout, result.returncode)
             if value is not None:
                 if result.returncode or value.get("state") == "failed":
@@ -565,6 +574,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     "publication_rollback": "rollback",
                 }
                 result = backend.publication_action(payload["project"], mapping[action], payload["name"], payload["revision"])
+            elif action in {"publication_comment", "publication_approve", "publication_keep"} and set(payload) == {
+                    "action", "project", "name", "revision", "comment", "request_id"}:
+                mapping = {"publication_comment": "comment", "publication_approve": "approve_generic",
+                           "publication_keep": "keep_project"}
+                result = backend.publication_action(payload["project"], mapping[action], payload["name"], payload["revision"],
+                                                    comment=payload["comment"], request_id=payload["request_id"])
             elif action == "publication_policy" and set(payload) == {"action", "mode"}:
                 result = backend.publication_policy(payload["mode"])
             elif action == "retry_apply" and set(payload) == {"action", "attempt"}:

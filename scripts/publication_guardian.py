@@ -13,7 +13,10 @@ payload = sys.stdin.buffer.read(MAX_INPUT_BYTES + 4097)
 if len(payload) > MAX_INPUT_BYTES + 4096:
     raise ValueError("Sharing review input exceeds its byte limit")
 request = json.loads(payload)
-if request.get("mode") in {"scope_audit", "scope_audit_check", "preference_evidence"}:
+if request.get("mode") == "publication_discussion":
+    from hermes_codex_learning.publication_discussion import native_reply
+    print(json.dumps(native_reply(request)))
+elif request.get("mode") in {"scope_audit", "scope_audit_check", "preference_evidence"}:
     from hermes_codex_learning.routing_audit import native_plan
     print(json.dumps(native_plan(request)))
 else:

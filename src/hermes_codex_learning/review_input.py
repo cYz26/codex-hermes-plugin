@@ -292,6 +292,16 @@ def install_review_policy(api, settings=None) -> None:
             from .store import Store
             store = Store(settings.state)
             try:
+                if intent.get("skills") and not settings.data_policy and bounded:
+                    from .publication_discussion import FEEDBACK_INSTRUCTIONS, relevant_learning
+                    cases = relevant_learning(store, source.get("project"), organized)
+                    if cases:
+                        note = {"role": "user", "review_context": True,
+                                "content": FEEDBACK_INSTRUCTIONS + "\n" + dumps(cases)}
+                        if len(dumps([note, *bounded]).encode()) <= limit:
+                            bounded = [note, *bounded]
+                            evidence = {**evidence, "publication_feedback_ids":
+                                        [row["id"] for rows in cases.values() for row in rows]}
                 store.set("review-input:" + str(intent.get("id",handle)), {**evidence,"budget":coverage})
             finally:
                 store.close()

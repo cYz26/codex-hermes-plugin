@@ -87,6 +87,22 @@ class PublicationGuardianTests(unittest.TestCase):
             self.finish()
             self.assertNotEqual(first["id"], self.assess()["id"])
 
+    def test_background_retries_are_bounded_and_survive_worker_restart(self):
+        hold = {"verdict": "HOLD", "reason": "evidence_unclear"}
+        with patch.object(guardian, "run_guardian", return_value=hold) as run:
+            for now, retry in [(1000, 1300), (1301, 3101), (3102, None)]:
+                with patch.object(guardian.time, "time", return_value=now):
+                    self.assertIsNone(self.assess())
+                    self.finish()
+                    receipt = self.assess()
+                    self.assertEqual((receipt["verdict"], receipt.get("retry_at")), ("HOLD", retry))
+                self.reviewer.close()
+                self.reviewer = guardian.PublicationGuardian()
+                self.addCleanup(self.reviewer.close)
+            with patch.object(guardian.time, "time", return_value=9999):
+                self.assertEqual(self.assess()["attempt"], 3)
+            self.assertEqual(run.call_count, 3)
+
     def test_unanchored_prior_requires_same_source_and_complete_verified_snapshots(self):
         prior = {"artifact": self.sample, "sources": self.origins, "check": {}}
         update = self.artifact("v2", {"SKILL.md": self.body() + "Check again.\n"})

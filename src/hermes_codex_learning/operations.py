@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import urllib.parse
 from pathlib import Path
 
@@ -54,10 +55,14 @@ def add_parsers(commands):
     publication = commands.add_parser("publication-review", help="Review project-scoped skill sharing candidates")
     publication.add_argument("--settings")
     publication.add_argument("--cwd", required=True)
-    publication.add_argument("action", choices=("list", "file", "approve_generic", "keep_project", "rollback"))
+    publication.add_argument("action", choices=("list", "file", "comment", "history", "approve_generic", "keep_project", "rollback"))
     publication.add_argument("--name")
     publication.add_argument("--revision")
     publication.add_argument("--file")
+    notes = publication.add_mutually_exclusive_group()
+    notes.add_argument("--comment", help="Opinion or question about the current revision")
+    notes.add_argument("--comment-stdin", action="store_true", help="Read the approval opinion from standard input")
+    publication.add_argument("--request-id", help="Stable identifier when retrying an opinion")
     from .publication_guardian import MODES
     sharing = commands.add_parser("publication-policy", help="Read or change personal-library skill sharing review policy")
     sharing.add_argument("--settings")
@@ -122,6 +127,14 @@ def execute(args):
     if args.command == "publication-review":
         from .ipc import request
         params = {"cwd": args.cwd, "action": args.action, "name": args.name, "revision": args.revision, "file": args.file}
+        if args.comment_stdin or args.comment is not None:
+            from .publication_discussion import MAX_COMMENT, clean_comment
+            if args.action not in {"comment", "approve_generic", "keep_project"}:
+                raise ValueError("这个操作不接收审批意见。")
+            params["comment"] = clean_comment(sys.stdin.read(MAX_COMMENT + 1) if args.comment_stdin else args.comment,
+                                               required=args.action == "comment")
+        if args.request_id:
+            params["request_id"] = args.request_id
         # Two 2 MiB UTF-8 files can grow to almost 24 MiB after JSON escaping.
         options = {"max_response_bytes": 25 * 1024 * 1024} if args.action == "file" else {}
         return request(Settings.load(args.settings), "publication_review", params, **options)
