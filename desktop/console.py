@@ -156,13 +156,23 @@ class BridgeConsole:
             args.extend(["--before", str(before)])
         return self._run(args)
 
+    def _codex_skill_hints(self) -> bool | None:
+        try:
+            settings = json.loads(Path(self.settings).read_text(encoding="utf-8"))
+            enabled = settings.get("learning", {}).get("codex_skill_hints")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return enabled if isinstance(enabled, bool) else None
+
     def turns(self, project: str | None = None, limit: int = 25) -> dict:
         if not isinstance(limit, int) or not 1 <= limit <= 100:
             raise ValueError("limit 必须在 1 到 100 之间")
         args = ["console", "turns", "--limit", str(limit)]
         if project:
             args.extend(["--project", _validate_abs_path(project, "项目路径")])
-        return self._run(args)
+        data = self._run(args)
+        data["codex_skill_hints"] = self._codex_skill_hints()
+        return data
 
     def knowledge(self, project: str | None = None) -> dict:
         args = ["console", "knowledge"]
@@ -306,6 +316,7 @@ class RemoteConsole(BridgeConsole):
         self.mode_label = f"SSH ({host})"
         self._client_lock = threading.Lock()
         self._resolved_client: str | None = None
+        self._remote_codex_skill_hints: bool | None = None
         self.publication_enabled = False
         self._control_path = self._prepare_control_path(host)
 
@@ -374,6 +385,9 @@ class RemoteConsole(BridgeConsole):
         print(f"[console] ssh failed: {message}", file=sys.stderr, flush=True)
         raise RuntimeError(message)
 
+    def _codex_skill_hints(self) -> bool | None:
+        return self._remote_codex_skill_hints
+
     def _client(self) -> str:
         with self._client_lock:
             if self._resolved_client is None:
@@ -388,6 +402,8 @@ class RemoteConsole(BridgeConsole):
                 if console_caps.get("overview") is not True:
                     raise RuntimeError("远端学习服务尚未包含自进化控制台接口，请先更新并重启开发机学习服务")
                 self.publication_enabled = approvals.get("publication_reviews") is True
+                enabled = (status.get("effective_policy") or {}).get("codex_skill_hints")
+                self._remote_codex_skill_hints = enabled if isinstance(enabled, bool) else None
                 self._resolved_client = str(Path(root) / "scripts/bridge")
             return self._resolved_client
 
