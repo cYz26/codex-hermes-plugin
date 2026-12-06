@@ -321,6 +321,9 @@ class Supervisor:
         next_site_probe = 0.0
         with exclusive(self.updater.directory / "supervisor.lock"):
             self.recover()
+            from .capture_health import watch
+            threading.Thread(target=watch, args=(self.config, self.stop), daemon=True,
+                             name="codex-capture-monitor").start()
             try:
                 while not self.stop.is_set():
                     self.updater = Updater(Settings.load(self.config), root=self.root)

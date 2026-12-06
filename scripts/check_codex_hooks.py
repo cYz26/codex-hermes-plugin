@@ -4,73 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import selectors
 import shutil
-import subprocess
-import time
+import sys
 from pathlib import Path
 
 
-PLUGIN = "hermes-learning@hermes-learning-local"
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def inspect_hooks(executable: str, project: Path) -> dict:
-    # An independent stdio process; never attach to Desktop's internal App Server.
-    process = subprocess.Popen([executable, "app-server", "--stdio"], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
-    pending = bytearray()
-
-    def send(value: dict) -> None:
-        process.stdin.write((json.dumps(value) + "\n").encode())
-        process.stdin.flush()
-
-    def request(identifier: int, method: str, params: dict) -> dict:
-        send({"id": identifier, "method": method, "params": params})
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            while b"\n" in pending:
-                line, _, rest = pending.partition(b"\n")
-                pending[:] = rest
-                message = json.loads(line)
-                if message.get("id") == identifier:
-                    if "error" in message:
-                        raise RuntimeError(f"{method}: {message['error']}")
-                    return message["result"]
-            if not selector.select(min(0.5, max(0, deadline - time.monotonic()))):
-                continue
-            chunk = process.stdout.read(65536)
-            if not chunk:
-                raise RuntimeError("Codex diagnostic process closed before replying")
-            pending.extend(chunk)
-        raise TimeoutError(f"Codex did not reply to {method}")
-
-    try:
-        request(1, "initialize", {"clientInfo": {"name": "hermes_hook_diagnostic", "version": "1"},
-                                  "capabilities": {"experimentalApi": True}})
-        send({"method": "initialized"})
-        result = request(2, "hooks/list", {"cwds": [str(project)]})
-        entries = []
-        for entry in result["data"]:
-            hooks = [hook for hook in entry["hooks"] if hook.get("pluginId") == PLUGIN]
-            entries.append({"cwd": entry["cwd"], "hooks": hooks,
-                            "errors": entry["errors"], "warnings": entry["warnings"]})
-        active = [hook for entry in entries for hook in entry["hooks"]]
-        ready = (len(active) == 7 and not any(entry["errors"] for entry in entries)
-                 and all(hook["enabled"] and hook["trustStatus"] in {"trusted", "managed"} for hook in active))
-        return {"schema_version": 1, "plugin": PLUGIN, "project": str(project),
-                "ready": ready, "scope": "fresh CLI configuration; actual Desktop execution must be checked separately",
-                "trust_changed": False, "hooks_executed": False, "entries": entries}
-    finally:
-        selector.close()
-        process.terminate()
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+sys.path.insert(0, str(ROOT / "src"))
+from hermes_codex_learning.codex_hooks import inspect_hooks
 
 
 def main() -> int:

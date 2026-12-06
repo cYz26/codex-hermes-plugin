@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .approval_receipts import ATTENTION as APPROVAL_RECEIPTS_ATTENTION
 from .approvals import ID_PATTERN, pending_proposal_id
-from .notice_presentation import notice_presentation
+from .notice_presentation import CAPTURE_WARNING, notice_presentation
 from .review_input import BUDGET_EXHAUSTED
 from .review_receipt import receipt_text
 from .review_summary import summary_text
@@ -108,7 +108,7 @@ def update_notice_state(event: dict) -> str | None:
 
 def should_notify(event: dict) -> bool:
     kind = event.get("kind")
-    if kind in {APPROVAL_REQUIRED, APPROVAL_RECEIPTS_ATTENTION}:
+    if kind in {APPROVAL_REQUIRED, APPROVAL_RECEIPTS_ATTENTION, CAPTURE_WARNING}:
         return True
     if kind == "update.notice":
         return update_notice_state(event) in IMPORTANT_UPDATE_STATES

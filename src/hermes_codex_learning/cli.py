@@ -138,6 +138,8 @@ def main() -> int:
     add_parsers(commands)
     from .learning_cli import add_parser as add_learning_parser
     add_learning_parser(commands)
+    from .codex_release import add_parser as add_codex_host_parser
+    add_codex_host_parser(commands)
     hook = commands.add_parser("hook")
     hook.add_argument("--host", choices=["codex", "claude"], default="codex")
     commands.add_parser("mcp")
@@ -343,6 +345,15 @@ def main() -> int:
             return 2 if result.get("state") == "failed" else 0
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(json.dumps({"state": "failed", "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
+            return 2
+    if args.command == "codex-host":
+        from .codex_release import execute
+        try:
+            result, exit_code = execute(args)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return exit_code
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"state": "failed", "error": str(exc)}, ensure_ascii=False))
             return 2
     if args.command == "console":
         from .console import execute

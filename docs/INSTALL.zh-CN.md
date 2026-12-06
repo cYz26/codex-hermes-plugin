@@ -6,14 +6,28 @@
 
 ## Codex 插件
 
-在干净的发布版本检出根目录，使用目标桌面 App 对应的 Codex CLI：
+从要发布的 checkout 运行以下命令。以 `--apply` 发布时，脚本把 marketplace 指向按版本和摘要保存的不可变包，并核对 Codex 缓存中的实际构建。已有不可变包时，可通过 `--bundle /absolute/release/plugin-DIGEST` 发布该包。
 
 ```sh
-codex plugin marketplace add "$PWD" --json
-codex plugin add hermes-learning@hermes-learning-local --json
+scripts/bridge codex-host publish --codex /absolute/path/to/codex
+scripts/bridge codex-host publish --codex /absolute/path/to/codex --apply
 ```
 
-已有本地来源时，更新仓库后再次执行第二条。Codex 插件目录中的名称为 **Hermes Learning**，图标由[插件清单](../.codex-plugin/plugin.json)统一引用。双宿主版本把 Codex hooks 移到 `hooks/codex.json`；旧路径的批准不继承，需在 Codex 界面重新审阅并批准。新开聊天后用本页的回读命令确认。
+Codex 插件目录中的名称为 **Hermes Learning**。后台或工作台改版按各自流程部署。需要更新 Codex 宿主插件时，再显式发布对应构建。同一构建只变更 marketplace 来源时，可复用已安装缓存。旧开发目录缓存若被重新从发布包生成，Codex 可能要求审阅新的包指纹。发布会立即核对 7 个 hooks 的启用与信任状态。Codex 提示审阅时，在桌面「设置 → Hooks」批准当前版本，并等待一个真实桌面回合完成。工作台显示最近一次同时收到提问和结束事件的回合时间。
+
+在现有 `bridge.json` 的 `hook` 对象中，设置 `codex_monitor_cli` 为目标桌面 App 随附 CLI 的绝对路径。新监督进程读取此设置后，每 5 分钟独立检查一次。发现 Codex 可执行文件、插件缓存或用户配置变化时，会提前复查。检查用 Codex 原生状态读取授权，只读对账桌面回合的 ID、状态和时间，再与本机已经入库的 hook 事件匹配。授权需要处理或连续两个已完成的回合完全漏采时，工作台显示「采集中断」，桌面通知已启用时每次中断提醒一次。空闲期间等待新回合。主动核对可运行以下命令。
+
+```sh
+scripts/bridge codex-host check
+```
+
+### 从 Codex 历史补跑漏采回合
+
+收到补跑请求后，先用断流时间和原工作区定位本机历史。按聊天 ID 与回合 ID 同时核对 Hook 事件、桥接回合、原生观察和既有学习请求。已有采集或复盘记录的回合沿用原流程。分叉中的同一回合只采用一份有证据的记录。
+
+补跑按原聊天分批，使用历史中可核对的用户消息、最终答复和工具终态。中断回合可提供上下文，缺少结论的记录保留证据缺口。常规的 `learning request --through-turn` 接受已采集的回合。完全漏采的回合需要一次维护操作，从获准的宿主历史构造显式复盘快照，再交给现有 Hermes worker。回执注明历史来源，实时采集仍以真实 Hook 事件为依据。
+
+为每批保留稳定的请求 ID 和回合清单。用 `learning status` 和原生复盘回执验证完成、实际写入、审批与共享结果。重复核对时使用相同身份。包含聊天内容、标识和待审详情的验收记录保存在本机审计目录。
 
 ## Claude Code 插件
 

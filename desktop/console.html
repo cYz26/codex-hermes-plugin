@@ -49,6 +49,7 @@ button.tab.active { background: var(--accent-soft); color: var(--accent); border
 button.chip { padding: 4px 11px; font-size: 13px; border-radius: 16px; }
 button.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 9px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); white-space: nowrap; }
+#capture-badge[hidden] { display: none; }
 .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
 .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
 .pill.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
@@ -75,7 +76,7 @@ pre { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-sp
 details { margin-top: 10px; }
 summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
 .digest-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
 .date-btn { width: 100%; text-align: left; margin-bottom: 6px; display: block; padding: 9px 11px; }
 .date-btn.active { background: var(--accent-soft); border-color: var(--accent); }
@@ -116,7 +117,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 #panel-status { margin: 0 0 12px; }
 @media (max-width: 960px) {
   .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .grid-2, .grid-3, .digest-layout { grid-template-columns: 1fr; }
+  .grid-2, .digest-layout { grid-template-columns: 1fr; }
 }
 @media (max-width: 700px) {
   header, main { padding-left: 14px; padding-right: 14px; }
@@ -136,6 +137,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
       <h1>Hermes 自进化工作台</h1>
       <span id="mode-badge" class="pill accent"></span>
       <span id="worker-badge" class="pill">连接中…</span>
+      <span id="capture-badge" class="pill muted" role="status" hidden></span>
       <span id="model-badge" class="pill muted"></span>
     </div>
     <div class="controls">
@@ -234,7 +236,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
     </div>
     <div class="card">
       <h2>学习运行时与更新状态</h2>
-      <div id="runtime-health" class="grid-3"></div>
+      <div id="runtime-health" class="health-grid"></div>
     </div>
   </section>
 </main>
@@ -469,6 +471,35 @@ const proposalStateLabels = {
 };
 const memoryActionLabels = {add: "新增记忆", patch: "修订记忆", replace: "替换记忆", remove: "删除记忆"};
 
+function captureHealth(capture) {
+  if (!capture) return null;
+  const issue = {
+    authorization: ["采集中断 · Hooks 待授权", "在 Codex「设置 → Hooks」审阅并信任 Hermes Learning。"],
+    disabled_hooks: ["采集中断 · Hooks 未启用", "在 Codex「设置 → Hooks」核对 Hermes Learning 的启用状态。"],
+    missing_hooks: ["采集中断 · 缺少 Hooks", "检查 Hermes Learning 插件和 hooks 列表。"],
+    missing_events: ["采集中断 · 回合漏采", "连续两个已完成回合没有对应的 Hermes 采集事件。"],
+    verification_after_authorization: ["采集待验证", "请等下一个 Codex 桌面回合完成。"],
+    one_missing_turn: ["采集待验证", "最近一个已完成回合的采集事件尚未入库。"],
+    partial_events: ["采集待验证", "已经收到事件，等待完整的提问和结束事件。"],
+    hook_check_unavailable: ["授权状态未知", "Codex 授权检查暂不可用，后台会重试。"],
+    activity_unavailable: ["采集状态未知", "暂时无法核对 Codex 桌面回合，后台会重试。"],
+  }[capture.issue];
+  const [label, hint] = issue || ({
+    ready: ["采集正常", ""],
+    waiting_for_turn: ["等待真实回合", "下一个已完成的 Codex 桌面回合用于验证采集。"],
+    waiting_for_check: ["等待采集检查", ""],
+    unavailable: ["采集检查暂不可用", "等待后台下一次采集检查。"],
+  }[capture.state] || ["采集状态未知", ""]);
+  const detail = [hint];
+  if (capture.hook_state !== "unavailable" && capture.expected_hooks) {
+    detail.push("Hooks 已启用且受信任 " + capture.trusted_hooks + "/" + capture.expected_hooks);
+  }
+  if (capture.last_verified_at) detail.push("最近验证 " + formatTime(capture.last_verified_at));
+  if (capture.checked_at) detail.push("上次检查 " + formatTime(capture.checked_at));
+  return {label, detail: detail.filter(Boolean).join(" · "),
+    tone: capture.state === "ready" ? "ok" : capture.issue || capture.state === "unavailable" ? "warn" : "muted"};
+}
+
 function renderHeader(ov) {
   const worker = ov.runtime?.worker || {};
   const wb = byId("worker-badge");
@@ -478,6 +509,14 @@ function renderHeader(ov) {
   } else {
     wb.textContent = "后台离线（只读历史）";
     wb.className = "pill warn";
+  }
+  const capture = captureHealth(ov.runtime?.codex_capture);
+  const cb = byId("capture-badge");
+  cb.hidden = !capture;
+  if (capture) {
+    cb.textContent = capture.label;
+    cb.title = capture.detail;
+    cb.className = "pill " + capture.tone;
   }
   const model = ov.runtime?.model || {};
   const mb = byId("model-badge");
@@ -980,9 +1019,11 @@ function renderRetriesAndHealth(ov) {
     ["运行时更新", (rt.update?.state || "unknown") + (rt.update?.current ? " · " + rt.update.current : ""),
       "更新策略：" + (rt.update?.mode || "—") + (rt.update?.latest ? " · 最新稳定版 " + rt.update.latest : "")],
   ];
-  byId("runtime-health").replaceChildren(...cards.map(([title, val, sub]) => {
+  const capture = captureHealth(rt.codex_capture);
+  if (capture) cards.splice(1, 0, ["Codex 采集", capture.label, capture.detail, capture.tone]);
+  byId("runtime-health").replaceChildren(...cards.map(([title, val, sub, tone]) => {
     const box = el("div", undefined, "stage-box");
-    box.append(el("div", title, "stage-title"), el("div", val, "muted"), el("div", sub, "stage-sub"));
+    box.append(el("div", title, "stage-title"), el("div", val, tone ? "pill " + tone : "muted"), el("div", sub, "stage-sub"));
     return box;
   }));
 }

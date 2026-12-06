@@ -67,8 +67,11 @@ class Settings:
     weekly_library_review: bool = False
     library_review_consumer: str | None = None
     notification_digest_timezone: str | None = None
+    codex_monitor_cli: Path | None = None
 
     def __post_init__(self):
+        if self.codex_monitor_cli is not None and not self.codex_monitor_cli.is_absolute():
+            raise ValueError("hook.codex_monitor_cli must be an absolute executable path")
         if self.shared_profile is not None or self.shared_client_id is not None:
             if (self.shared_profile is None or not self.shared_profile.is_absolute()
                     or self.shared_profile.resolve() == self.home.resolve()
@@ -319,4 +322,6 @@ class Settings:
             weekly_library_review=data.get("learning", {}).get("weekly_library_review", False),
             library_review_consumer=data.get("learning", {}).get("library_review_consumer"),
             notification_digest_timezone=notification_digest.get("timezone"),
+            codex_monitor_cli=(Path(data["hook"]["codex_monitor_cli"]).expanduser()
+                               if data.get("hook", {}).get("codex_monitor_cli") else None),
         )

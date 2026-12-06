@@ -75,6 +75,8 @@ function pauseResponse(path) {
 }
 const overview = {
   runtime: {worker: {online: true, state: 'idle', pid: 100, learning_api: 1}, model: {active_model: 'ark:gpt-6-2-sol', effort: 'medium'},
+            codex_capture: {state: 'interrupted', issue: 'authorization', hook_state: 'authorization',
+                            trusted_hooks: 0, expected_hooks: 7, checked_at: 1796492400},
             publication_policy: 'autonomous', publication_policy_enabled: true, update: {mode: 'auto', state: 'current', current: 'v0.23.6'}},
   pipeline: {total_turns: 42, pending_events: 0, incomplete_turns: 1, queued_reviews: 0, applications: {verified: 2}},
   counts: {reviews_7d: 5, reviews_total: 20, applied_changes_7d: 4, applied_changes_total: 15, reviews_failed_7d: 0,
@@ -155,6 +157,10 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(fullText(tlBox).includes('<script>alert(1)</script>已学习新规则'));
   assert(!flatten(tlBox).some(n => n.tag === 'script'));
   assert.strictEqual(document.getElementById('tab-approvals-badge').textContent, '1');
+  assert.match(document.getElementById('worker-badge').textContent, /后台在线/);
+  const captureBadge = document.getElementById('capture-badge');
+  assert.strictEqual(captureBadge.textContent, '采集中断 · Hooks 待授权');
+  assert.match(captureBadge.title, /设置 → Hooks/);
 
   // A slow approvals response must not block the next tab or re-read the overview.
   const releaseApprovals = pauseResponse('/api/approvals');

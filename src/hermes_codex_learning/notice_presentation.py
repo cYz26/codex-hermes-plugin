@@ -11,6 +11,9 @@ from .review_input import BUDGET_EXHAUSTED
 from .review_summary import summary_text
 
 
+CAPTURE_WARNING = "capture.warning"
+
+
 RETRY_REASONS = {
     "rate_limit": "模型限流",
     "connection": "连接暂时中断",
@@ -127,6 +130,10 @@ def notice_presentation(event: dict) -> dict | None:
     kind = event["kind"]
     project = event.get("project")
     subtitle = brief(Path(project).name, 48) if project else ""
+    if kind == CAPTURE_WARNING:
+        detail = event["receipt"]
+        return {"title": event["title"], "subtitle": "Hermes Learning", "body": brief(detail),
+                "tone": "info" if event.get("resolved") else "warning", "sections": [section("Codex 采集", detail)]}
     if kind in {"review.finished", "review.retry_scheduled"}:
         return {**review_presentation(event), "subtitle": subtitle}
 

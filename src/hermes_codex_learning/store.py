@@ -169,7 +169,8 @@ class Store:
             return json.loads(self.db.execute("SELECT payload FROM notices WHERE id=?", (event["id"],)).fetchone()[0])
 
     def consume(self, consumer: str, limit: int = 3, *, project: str | None = None,
-                chat: str | None = None, legacy_project: str | None = None) -> list[dict]:
+                chat: str | None = None, legacy_project: str | None = None,
+                identifier: str | None = None) -> list[dict]:
         # Claim before returning: process crashes may lose a display, never replay it forever.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -179,6 +180,9 @@ class Store:
                              "(json_extract(n.payload,'$.project') IS NULL AND ?=?)) "
                              "AND (json_extract(n.payload,'$.chat') IS NULL OR json_extract(n.payload,'$.chat')=?)")
                 scope_args = [project, project, legacy_project, chat]
+            if identifier is not None:
+                scope_sql += " AND n.id=?"
+                scope_args.append(identifier)
             rows = self.db.execute("SELECT seq,payload FROM notices n WHERE NOT EXISTS "
                                    "(SELECT 1 FROM deliveries d WHERE d.consumer=? AND d.seq=n.seq)" + scope_sql + " ORDER BY seq LIMIT ?",
                                    [consumer, *scope_args, limit]).fetchall()

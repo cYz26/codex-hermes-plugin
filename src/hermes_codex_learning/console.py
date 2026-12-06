@@ -217,8 +217,11 @@ def _live_runtime_info(settings: Settings, store: ReadStore) -> dict:
 
     pub_enabled = publication_review_enabled(settings)
     pub_policy = publication_policy_state(store) if pub_enabled else None
+    from .capture_health import status as capture_health_status
+
     return {
         "worker": worker,
+        "codex_capture": capture_health_status(settings),
         "model": model_info,
         "capture_scope": settings.capture_scope,
         "publication_policy": pub_policy["mode"] if pub_policy else None,
