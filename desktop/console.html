@@ -646,7 +646,9 @@ const decisionLabels = {approve: "批准", reject: "丢弃", approve_generic: "�
 const decisionStateLabels = {
   applied: "已生效", approved: "已批准", rejected: "已丢弃", published: "已共享", kept_in_project: "已保留在项目",
   rolled_back: "已撤回", withheld: "已拦截", pending: "待处理", failed: "失败", stale: "已过期",
+  queued: "等待后台处理", applying: "正在处理", conflict: "提案已变化", uncertain: "结果待核对",
 };
+const memoryDecisionPending = new Set(["queued", "applying"]);
 const retryStateLabels = {
   waiting: "等待自动重试", ready: "可立即重试", running: "重试中", blocked: "已暂停", exhausted: "已达重试上限",
   completed: "已完成", closed_without_retry: "已人工关闭", superseded: "已被后续复盘覆盖", disabled: "已关闭自动重试",
@@ -1069,15 +1071,17 @@ function renderMemoryProposal(group, memory, p) {
     item.append(renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容", "memdiff:" + p.id + ":" + idx));
   });
   const btns = el("div", undefined, "row");
-  const approve = el("button", "批准此修改", "primary");
-  approve.disabled = !p.can_approve;
+  const pendingDecision = (memory.decisions || []).find(d =>
+    d.pending_id === p.id && d.revision === p.revision && memoryDecisionPending.has(d.state));
+  const approve = el("button", pendingDecision?.decision === "approve" ? "等待后台批准…" : "批准此修改", "primary");
+  approve.disabled = Boolean(pendingDecision) || !p.can_approve;
   if (!p.can_approve) approve.title = label(proposalStateLabels, p.state) + "，不能直接批准";
   approve.onclick = async () => {
     if (!confirm("确认批准提案 " + p.id + " 并写入项目记忆？")) return;
     await runAction({action: "memory_approve", project: group.project, id: p.id, revision: p.revision}, "已提交批准决定", null, approve);
   };
-  const reject = el("button", "丢弃提案", "danger");
-  reject.disabled = !p.can_reject;
+  const reject = el("button", pendingDecision?.decision === "reject" ? "等待后台丢弃…" : "丢弃提案", "danger");
+  reject.disabled = Boolean(pendingDecision) || !p.can_reject;
   reject.onclick = async () => {
     if (!confirm("确认丢弃提案 " + p.id + "？")) return;
     await runAction({action: "memory_reject", project: group.project, id: p.id, revision: p.revision}, "已丢弃该提案", null, reject);
@@ -1250,7 +1254,8 @@ function renderApprovals(data) {
     if (recentMem.length || recentPub.length) {
       const det = disclosure("decisions:" + group.project, "最近处理记录（记忆 " + recentMem.length + " · 共享 " + recentPub.length + "）");
       for (const d of recentMem) {
-        det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + label(decisionLabels, d.decision) + " → " + label(decisionStateLabels, d.state), "muted small-text"));
+        const action = d.automatic ? "自动丢弃过期提案" : label(decisionLabels, d.decision);
+        det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + action + " → " + label(decisionStateLabels, d.state), "muted small-text"));
       }
       for (const d of recentPub) {
         det.append(el("p", formatTime(d.at) + " · 共享 " + d.name + "（" + shortId(d.version) + "）→ " + label(decisionStateLabels, d.state) + (d.reason ? " · " + d.reason : ""), "muted small-text"));
@@ -1681,16 +1686,68 @@ async function refreshActive({notify = false, force = false} = {}) {
   }
 }
 
+async function waitForMemoryDecisions(project, requestIds) {
+  const params = new URLSearchParams({project});
+  for (const id of requestIds) params.append("request_id", id);
+  const url = "/api/memory-decisions?" + params;
+  let delay = 2000;
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      const value = await apiGet(url);
+      const decisions = value.decisions || [];
+      if (decisions.length === requestIds.length && decisions.every(d => !memoryDecisionPending.has(d.state))) return decisions;
+      delay = 2000;
+    } catch {
+      delay = Math.min(delay * 2, 15000);
+    }
+  }
+}
+
 async function runAction(payload, successMessage, saved, trigger) {
   if (trigger) trigger.disabled = true;
+  const memory = payload.action.startsWith("memory_");
   try {
-    const res = await apiPost(payload);
+    let res = await apiPost(payload);
+    if (memory && memoryDecisionPending.has(res.state)) {
+      showToast("决定已提交，等待后台处理。");
+      const ids = res.request_ids || (res.request_id ? [res.request_id] : []);
+      if (!ids.length) {
+        await refreshActive({force: true});
+        return true;
+      }
+      refreshActive({force: true});
+      const decisions = await waitForMemoryDecisions(payload.project, ids);
+      if (payload.action === "memory_prune") {
+        const removed = decisions.filter(d => d.state === "rejected");
+        const skipped = [...(res.skipped || []), ...decisions.filter(d => d.state !== "rejected")];
+        res = {removed, skipped};
+      } else {
+        res = decisions[0];
+      }
+    }
+    if (memory) {
+      await refreshActive({force: true});
+      if (payload.action === "memory_prune" && Array.isArray(res.removed)) {
+        const skipped = res.skipped?.length || 0;
+        showToast("已清理 " + res.removed.length + " 项提案。" + (skipped ? "另有 " + skipped + " 项未清理。" : ""), skipped ? "warn" : "ok");
+        return !skipped;
+      }
+      const expected = payload.action === "memory_reject" ? "rejected" : "approved";
+      if (res.state !== expected && !(expected === "approved" && res.applied)) {
+        showToast(res.reason || res.error || label(decisionStateLabels, res.state), "err");
+        return false;
+      }
+      showToast(successMessage, "ok");
+      return true;
+    }
     if (saved) saved();
     showToast(successMessage + (res.state && res.state !== "comment_saved" ? "（状态：" + res.state + "）" : ""), "ok");
     await refreshActive({force: true});
     return true;
   } catch (err) {
     showToast(err.message || "提交失败", "err");
+    if (memory) await refreshActive({force: true});
     return false;
   } finally {
     if (trigger) trigger.disabled = false;

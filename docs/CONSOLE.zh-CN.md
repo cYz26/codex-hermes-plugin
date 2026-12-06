@@ -50,5 +50,5 @@ python3 desktop/console.py --settings /ABS/pilot/bridge.json --port 18765 --prin
 
 - HTTP 服务严格绑定 `127.0.0.1`，校验 `Host`、`X-Hermes-Console-Token`、CSP nonce 与写请求 `Origin`。
 - 主令牌不出现在 URL 或页面中：启动器通过请求头（经 stdin 传给 `curl`，不进入进程参数）向 `POST /api/launch-ticket` 换取 60 秒内有效、只能使用一次的票据，浏览器打开 `/?ticket=…` 后被 303 跳转到 `/`，并获得 `HttpOnly; SameSite=Strict` 的会话 cookie；页面只注入由主令牌 HMAC 签名、30 天有效的会话凭证。轮换 `console-token` 并重启服务后，所有旧会话立即失效。旧版 `/?token=` 链接仍可兑换会话，但不再由启动器生成。
-- 所有写操作（记忆批准/丢弃/清理、共享批准/保留/撤回、策略切换、复盘重试/关闭）均要求明确确认，并校验授权项目范围与精确 `revision`。
+- 从页面提交的操作需要明确确认，并校验授权项目范围及相关版本。记忆处理进入后台队列时，页面会等到对应回执，再更新待审列表和计数。后台自动丢弃经复核已失效的项目记忆提案，结果记入处理历史。
 - 开发机离线回归与只读冒烟不替代 Mac 浏览器真实界面与 SSH 连通性验收。

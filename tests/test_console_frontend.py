@@ -68,6 +68,8 @@ function fullText(node) { return (node.textContent || '') + node.children.map(fu
 let confirmOk = false;
 const calls = [];
 const blocked = new Map();
+const timers = new Map();
+let nextTimer = 0;
 function pauseResponse(path) {
   let release;
   blocked.set(path, new Promise(resolve => { release = resolve; }));
@@ -123,17 +125,28 @@ const knowledge = {
   recent_applications: [],
 };
 const digest = {date: '2026-12-03', available: [{date: '2026-12-03', preview: '复盘 10 轮'}], content: '# 日报\n\n- 复盘 10 轮。'};
+const rejectRequest = 'c'.repeat(64);
+let rejectState = 'queued';
 
 const context = {
   document, TextEncoder, URLSearchParams,
   confirm: () => confirmOk,
   prompt: () => 'closed',
-  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1,
+  setTimeout: (callback, delay) => { timers.set(++nextTimer, {callback, delay}); return nextTimer; },
+  clearTimeout: id => timers.delete(id), setInterval: () => 1,
   fetch: async (path, options) => {
     calls.push({path, method: options.method || 'GET', headers: options.headers, body: options.body});
     assert.strictEqual(options.headers['X-Hermes-Console-Token'], 'synthetic-console-token');
     if (blocked.has(path)) await blocked.get(path);
-    if (options.method === 'POST') return {ok: true, json: async () => ({state: 'ok'})};
+    if (options.method === 'POST') {
+      const {action} = JSON.parse(options.body);
+      return {ok: true, json: async () => action === 'memory_reject'
+        ? {state: 'queued', request_id: rejectRequest} : {state: 'ok'}};
+    }
+    if (path.startsWith('/api/memory-decisions?')) {
+      assert.strictEqual(new URL(path, 'http://127.0.0.1:18765').searchParams.get('request_id'), rejectRequest);
+      return {ok: true, json: async () => ({decisions: [{id: rejectRequest, decision: 'reject', state: rejectState}]})};
+    }
     if (path.startsWith('/api/overview')) return {ok: true, json: async () => overview};
     if (path.startsWith('/api/timeline')) return {ok: true, json: async () => timeline};
     if (path.startsWith('/api/approvals')) return {ok: true, json: async () => approvals};
@@ -193,6 +206,26 @@ const tick = () => new Promise(r => setImmediate(r));
     {action: 'memory_approve', project: '/proj-a', id: '11111111', revision: 'a'.repeat(64)},
     {action: 'publication_rollback', project: '/proj-a', name: 'demo-skill', revision: 'b'.repeat(64)},
   ]);
+
+  // A queued discard may take longer than the first refresh. Keep the card and count
+  // until the owner removes it, then update both without a manual refresh.
+  const reject = flatten(appBox).find(n => n.tag === 'button' && n.textContent === '丢弃提案');
+  const discarding = reject.onclick();
+  await tick(); await tick();
+  assert.match(document.getElementById('toast').textContent, /后台处理/);
+  assert(fullText(appBox).includes('更新记忆'));
+  assert.strictEqual(document.getElementById('tab-approvals-badge').textContent, '1');
+  rejectState = 'rejected';
+  approvals.groups[0].memory.proposals = [];
+  overview.counts.pending_memory = overview.counts.pending_total = 0;
+  const poll = [...timers.values()].find(item => item.delay === 2000);
+  assert(poll, 'No follow-up scheduled for the queued discard');
+  poll.callback();
+  await discarding;
+  assert.match(document.getElementById('toast').textContent, /已丢弃该提案/);
+  assert(!fullText(appBox).includes('更新记忆'));
+  assert(document.getElementById('tab-approvals-badge').hidden);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && JSON.parse(c.body).action === 'memory_reject').length, 1);
 
   // Switch to knowledge & reports tabs
   tabs[2].onclick(); await tick(); await tick();

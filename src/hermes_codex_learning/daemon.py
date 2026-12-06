@@ -1146,6 +1146,7 @@ class Bridge:
         last_completion_scan = float("-inf")
         last_context_recovery = float("-inf")
         last_maintenance = float("-inf")
+        last_stale_memory_check = float("-inf")
         last_digest_check = float("-inf")
         while not self.stop.is_set():
             if self.drain.is_set():
@@ -1166,6 +1167,10 @@ class Bridge:
                 consumed = self.ingest()
                 drain_shared_writes(self)
                 now = time.monotonic()
+                if self.settings.uses_scoped_storage and now - last_stale_memory_check >= 30:
+                    from .shared_storage import prune_stale_memory
+                    last_stale_memory_check = now
+                    prune_stale_memory(self)
                 if now - last_completion_scan >= 5:
                     last_completion_scan = now
                     from .host_evidence import recover_completions

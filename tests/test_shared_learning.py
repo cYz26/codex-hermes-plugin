@@ -270,6 +270,80 @@ class SharedNativeStoreTests(unittest.TestCase):
         self.assertEqual(len(remaining), 1)
         self.assertNotIn("short status", self.view(self.b)["memories"]["USER.md"])
 
+    def test_owner_automatically_discards_stale_project_proposals_only(self):
+        from dataclasses import replace
+        from tools import write_approval as native
+        from hermes_codex_learning.shared_storage import approval_list, memory_path, native_scope
+
+        bridge, store = self.bridge, self.bridge.store
+        bridge.settings = settings = replace(bridge.settings, scoped_storage=True, shared_profile=None, shared_client_id=None)
+        before = "Project fixture uses the old rule."
+        live = "Project fixture uses the current rule."
+        middle = "Project fixture uses the intermediate rule."
+        new = "Project fixture uses the proposed rule."
+        self.assertEqual(self.write(self.a, "memory", {"action": "add", "content": live}, digest([]))[0], "applied")
+
+        def stage(target, *pairs):
+            with native_scope(settings, self.a):
+                return native.stage_write("memory", {"target": target, "action": "batch", "operations": [
+                    {"action": "replace", "old_text": old, "matched_entry": old, "content": replacement}
+                    for old, replacement in pairs]}, summary="fixture", origin="background_review")["id"]
+
+        stale = stage("memory", (before, new))
+        already_applied = stage("memory", (before, live))
+        current = stage("memory", (live, middle), (middle, new))
+        personal = stage("user", (before, new))
+        recovering = stage("memory", (before, new))
+        revision = approval_list(settings, store, self.a, recovering)["proposals"][0]["revision"]
+        enqueue(store, self.a, {"request_id": "recovering-approval", "operation": "decide", "surface": "codex_approval",
+                                "args": {"id": recovering, "revision": revision, "decision": "approve",
+                                         "subsystem": "memory"}})
+        with store.db:
+            store.db.execute("UPDATE shared_writes SET state='uncertain' WHERE id='recovering-approval'")
+        memory = memory_path(settings, self.a, "memory")
+        original_bytes = memory.read_bytes()
+
+        with (patch.object(bridge, "reviews"), patch.object(bridge, "publish"),
+              patch.object(bridge, "notifications"), patch.object(bridge, "has_active_turns", return_value=True),
+              patch.object(bridge.stop, "wait") as waiting):
+            def stop_after_two_passes(_):
+                if waiting.call_count == 2:
+                    bridge.stop.set()
+            waiting.side_effect = stop_after_two_passes
+            bridge.loop()
+
+        self.assertIsNone(store.get("last_error"))
+        result = approval_list(settings, store, self.a)
+        self.assertEqual({p["id"]: p["state"] for p in result["proposals"]},
+                         {current: "pending", personal: "stale", recovering: "stale"})
+        self.assertEqual({d["pending_id"] for d in result["decisions"] if d["state"] == "rejected" and d["automatic"]},
+                         {stale, already_applied})
+        self.assertEqual(memory.read_bytes(), original_bytes)
+
+    def test_automatic_discard_rechecks_the_proposal_and_original_entry(self):
+        from tools import write_approval as native
+        from hermes_codex_learning.shared_storage import approval_list, directories, native_scope, prune_stale_memory
+        from hermes_codex_learning.shared_learning import drain
+
+        bridge, store = self.bridge, self.bridge.store
+        original = "Fixture rule that is initially absent."
+        payload = {"target": "memory", "action": "replace", "old_text": original,
+                   "matched_entry": original, "content": "Proposed update."}
+        with native_scope(bridge.settings, self.a):
+            restored = native.stage_write("memory", payload, summary="restore fixture", origin="background_review")
+            edited = native.stage_write("memory", {**payload, "matched_entry": "Another absent rule."},
+                                        summary="edit fixture", origin="background_review")
+        prune_stale_memory(bridge)
+        self.assertEqual(self.write(self.a, "memory", {"action": "add", "content": original}, digest([]))[0], "applied")
+        directory, _ = directories(bridge.settings, self.a)
+        (directory / "pending" / "memory" / (edited["id"] + ".json")).write_text(json.dumps({**edited, "summary": "updated"}))
+        drain(bridge)
+
+        view = approval_list(bridge.settings, store, self.a)
+        self.assertEqual({p["id"] for p in view["proposals"]}, {restored["id"], edited["id"]})
+        self.assertEqual({d["pending_id"]: d["state"] for d in view["decisions"]},
+                         {restored["id"]: "conflict", edited["id"]: "conflict"})
+
     def test_batch_approval_receipts_match_the_committed_project_memory(self):
         from hermes_codex_learning.shared_learning import drain
         from hermes_codex_learning.shared_storage import approval_list, memory_path

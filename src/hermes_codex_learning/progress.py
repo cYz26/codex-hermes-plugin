@@ -37,48 +37,59 @@ def _mcp_recommendations(store, project, chat, turn):
     return recommendations
 
 
+def _captured_page(store, *, project, chat, turn, limit, after_cursor, turn_keys):
+    """Use indexed chat/turn bounds before aggregating their individual origins."""
+    selected_keys = set(turn_keys) if turn_keys is not None else None
+    if selected_keys is not None and not selected_keys:
+        return []
+    filters = ["rowid > ?", "json_extract(payload,'$.session_id') IS NOT NULL",
+               "json_extract(payload,'$.turn_id') IS NOT NULL"]
+    params = [after_cursor]
+    for field, value in (("session_id", chat), ("turn_id", turn)):
+        if value is not None:
+            filters.append(f"json_extract(payload,'$.{field}') = ?")
+            params.append(value)
+    pairs = store.db.execute("""
+        SELECT json_extract(payload,'$.session_id') chat, json_extract(payload,'$.turn_id') turn,
+          MIN(rowid) earliest_after_cursor
+        FROM events WHERE """ + " AND ".join(filters) + """
+        GROUP BY chat,turn ORDER BY earliest_after_cursor
+    """, params)
+    project_filter = " AND json_extract(payload,'$.bridge_project') = ?" if project is not None else ""
+    project_params = [project] if project is not None else []
+    aggregate = """
+        SELECT json_extract(payload,'$.bridge_project') project,json_extract(payload,'$.bridge_host') host,
+          COALESCE(MAX(json_extract(payload,'$.bridge_executor')), 'Codex App') executor,
+          MIN(rowid) cursor,MAX(rowid) last_captured_position,MAX(CASE WHEN delivered IS NOT NULL THEN rowid END) last_consumed_position,
+          COUNT(*) captured_events,SUM(delivered IS NULL) pending_events,MIN(created) captured_at,
+          SUM(CASE WHEN json_extract(payload,'$.bridge_admission.body_retained')=0 OR json_extract(payload,'$.bridge_evidence_mode')='workflow-v1' THEN 1 ELSE 0 END) unretained_events,
+          MAX(delivered) consumed_at,MIN(CASE WHEN delivered IS NULL THEN created END) pending_at
+        FROM events WHERE json_extract(payload,'$.session_id') = ?
+          AND json_extract(payload,'$.turn_id') = ?""" + project_filter + """
+        GROUP BY project,host HAVING MIN(rowid) > ?
+    """
+    page = []
+    for pair in pairs:
+        if len(page) == limit and pair["earliest_after_cursor"] > page[-1]["cursor"]:
+            break
+        key = (pair["chat"], pair["turn"])
+        if selected_keys is not None and key not in selected_keys:
+            continue
+        for row in store.db.execute(aggregate, (*key, *project_params, after_cursor)):
+            page.append({"chat": pair["chat"], "turn": pair["turn"], **row})
+        page.sort(key=lambda row: row["cursor"])
+        del page[limit:]
+    return page
+
+
 def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_cursor=0, now=None, turn_keys=None):
     now = time.time() if now is None else now
     if type(limit) is not int or not 1 <= limit <= 100 or type(after_cursor) is not int or after_cursor < 0:
         raise ValueError("Progress requires limit 1–100 and a nonnegative cursor")
     if any(value is not None and (not isinstance(value,str) or not value or len(value)>256) for value in (chat,turn)):
         raise ValueError("Progress chat/turn identifiers must be nonempty strings")
-    where, args = ["json_extract(e.payload,'$.session_id') IS NOT NULL", "json_extract(e.payload,'$.turn_id') IS NOT NULL"], []
-    for field,value in (("bridge_project",project),("session_id",chat),("turn_id",turn)):
-        if value is not None:
-            where.append(f"json_extract(e.payload,'$.{field}')=?")
-            args.append(value)
-    if turn_keys is not None:
-        # Restricting by group keys keeps every selected group whole; callers
-        # pass the groups that make up the requested page.
-        chats, turns = sorted({key[0] for key in turn_keys}), sorted({key[1] for key in turn_keys})
-        if not chats:
-            chats = turns = [""]
-        where.append(f"json_extract(e.payload,'$.session_id') IN ({','.join('?' * len(chats))})")
-        where.append(f"json_extract(e.payload,'$.turn_id') IN ({','.join('?' * len(turns))})")
-        args.extend([*chats, *turns])
-    earlier = ""
-    if after_cursor:
-        # Only scan events after the cursor, then drop groups that started at
-        # or before it; the result matches grouping over the whole history.
-        where.append("e.rowid>?")
-        args.append(after_cursor)
-        earlier = """ AND NOT EXISTS (SELECT 1 FROM events p
-          WHERE json_extract(p.payload,'$.session_id')=c.chat AND json_extract(p.payload,'$.turn_id')=c.turn
-            AND p.rowid<=? AND json_extract(p.payload,'$.bridge_project') IS c.project
-            AND json_extract(p.payload,'$.bridge_host') IS c.host)"""
-    query = """WITH captured AS (
-        SELECT json_extract(e.payload,'$.session_id') chat,json_extract(e.payload,'$.turn_id') turn,
-          json_extract(e.payload,'$.bridge_project') project,json_extract(e.payload,'$.bridge_host') host,
-          COALESCE(MAX(json_extract(e.payload,'$.bridge_executor')), 'Codex App') executor,
-          MIN(e.rowid) cursor,MAX(e.rowid) last_captured_position,MAX(CASE WHEN delivered IS NOT NULL THEN e.rowid END) last_consumed_position,
-          COUNT(*) captured_events,SUM(delivered IS NULL) pending_events,MIN(created) captured_at,
-          SUM(CASE WHEN json_extract(e.payload,'$.bridge_admission.body_retained')=0 OR json_extract(e.payload,'$.bridge_evidence_mode')='workflow-v1' THEN 1 ELSE 0 END) unretained_events,
-          MAX(delivered) consumed_at,MIN(CASE WHEN delivered IS NULL THEN created END) pending_at
-        FROM events e WHERE """ + " AND ".join(where) + """ GROUP BY chat,turn,project,host)
-        SELECT c.* FROM captured c
-        WHERE c.cursor>?""" + earlier + """ ORDER BY c.cursor LIMIT ?"""
-    rows = store.db.execute(query,[*args,after_cursor,*([after_cursor] if earlier else []),limit+1]).fetchall()
+    rows = _captured_page(store, project=project, chat=chat, turn=turn, limit=limit+1,
+                          after_cursor=after_cursor, turn_keys=turn_keys)
     publications, decisions = store.get("publications-v1",{}), store.get("publication-decisions",{})
     queue = store.get("review-queue",{})
     items = []

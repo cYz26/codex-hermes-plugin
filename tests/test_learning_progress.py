@@ -13,6 +13,66 @@ from hermes_codex_learning.store import digest,dumps
 
 
 class LearningProgressTests(unittest.TestCase):
+    def test_unscoped_progress_bounds_event_aggregation_to_the_page(self):
+        from hermes_codex_learning.progress import summarize
+
+        project = str(self.root)
+        with self.bridge.store.db:
+            self.bridge.store.db.executemany(
+                "INSERT INTO events(id,payload,created,delivered) VALUES (?,?,?,?)",
+                ((f"{turn_number}-{event_number}", dumps({
+                    "session_id": "chat", "turn_id": f"turn-{turn_number}",
+                    "bridge_project": project, "bridge_host": "fixture",
+                }), event_number, event_number)
+                 for turn_number in range(1600) for event_number in range(5)),
+            )
+        instructions = 0
+
+        def bounded():
+            nonlocal instructions
+            instructions += 1000
+            return instructions > 350000
+
+        self.bridge.store.db.set_progress_handler(bounded, 1000)
+        try:
+            result = summarize(self.bridge.store)
+        finally:
+            self.bridge.store.db.set_progress_handler(None, 0)
+        self.assertEqual([row["source"]["turn"] for row in result["turns"]],
+                         [f"turn-{index}" for index in range(20)])
+        self.assertTrue(all(row["capture"]["events"] == 5 for row in result["turns"]))
+        self.assertTrue(result["has_more"])
+        self.assertEqual(result["next_cursor"], 96)
+
+    def test_progress_cursor_preserves_groups_with_shared_turn_ids_and_late_events(self):
+        from hermes_codex_learning.progress import summarize
+
+        project = str(self.root)
+        other = str(self.root / "other")
+        groups = [
+            ("same", project, None),
+            ("different", project, "local"),
+            ("same", project, "remote"),
+            ("same", other, None),
+            ("same", project, None),
+            ("same", project, "remote"),
+        ]
+        with self.bridge.store.db:
+            self.bridge.store.db.executemany(
+                "INSERT INTO events(id,payload,created,delivered) VALUES (?,?,?,?)",
+                ((f"event-{index}", dumps({"session_id": "chat", "turn_id": turn_id,
+                   "bridge_project": origin, "bridge_host": host}), index, None)
+                 for index, (turn_id, origin, host) in enumerate(groups, start=1)),
+            )
+        first = summarize(self.bridge.store, limit=2)
+        self.assertEqual([(item["cursor"], item["capture"]["events"]) for item in first["turns"]], [(1, 2), (2, 1)])
+        self.assertTrue(first["has_more"])
+        second = summarize(self.bridge.store, limit=2, after_cursor=first["next_cursor"])
+        self.assertEqual([(item["cursor"], item["capture"]["events"]) for item in second["turns"]], [(3, 2), (4, 1)])
+        self.assertFalse(second["has_more"])
+        scoped = summarize(self.bridge.store, project=project, chat="chat", turn="same", after_cursor=1)
+        self.assertEqual([(item["source"]["host"], item["cursor"]) for item in scoped["turns"]], [("remote", 3)])
+
     def test_status_lookup_is_bounded_before_joining_many_retained_turns(self):
         for i in range(200):
             self.event('UserPromptSubmit', turn=f'many-{i}', prompt='Synthetic retained goal')

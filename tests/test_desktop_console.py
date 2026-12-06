@@ -112,6 +112,7 @@ class DesktopConsoleTests(unittest.TestCase):
             knowledge=Mock(return_value={"skills": [], "memory_counts": []}),
             digest=Mock(return_value={"date": "2026-12-03", "available": [], "content": "# 日报"}),
             approvals_inbox=Mock(return_value={"groups": [], "publication_policy": "autonomous", "publication_policy_enabled": True}),
+            approval_history=Mock(return_value={"decisions": [{"state": "rejected"}]}),
             publication_file=Mock(return_value={"before": "old", "after": "new"}),
             retry_preview=Mock(return_value={"state": "ready"}),
             approvals_decide=Mock(return_value={"state": "approved", "applied": True}),
@@ -186,6 +187,13 @@ class DesktopConsoleTests(unittest.TestCase):
         self.assertEqual(self._request(server, "GET", "/api/knowledge", headers=auth)[0], 200)
         self.assertEqual(self._request(server, "GET", "/api/digest?date=2026-12-03", headers=auth)[0], 200)
         self.assertEqual(self._request(server, "GET", "/api/approvals", headers=auth)[0], 200)
+        request_id = "c" * 64
+        history_url = "/api/memory-decisions?" + urlencode({"project": "/proj-a", "request_id": request_id})
+        self.assertEqual(self._request(server, "GET", history_url)[0], 403)
+        status, body, _ = self._request(server, "GET", history_url, headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["decisions"][0]["state"], "rejected")
+        backend.approval_history.assert_called_once_with("/proj-a", [request_id])
         self.assertEqual(self._request(server, "GET", "/api/retry-preview?attempt=att-1", headers=auth)[0], 200)
 
         # Missing Origin on write must fail 403

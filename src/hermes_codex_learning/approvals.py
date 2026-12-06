@@ -14,6 +14,7 @@ from pathlib import Path
 from .store import digest, redact
 
 STATES = ("pending", "duplicate", "stale", "already_applied", "unsupported")
+STALE_STATES = {"stale", "already_applied"}
 ID_PATTERN = re.compile(r"[a-f0-9]{8}")
 
 
@@ -34,6 +35,7 @@ def inspect_record(record, entries, patcher=None, *, allow_user=False):
     payload = record.get("payload", {})
     operations = payload.get("operations") if payload.get("action") == "batch" else [payload]
     state, reason, changes = "pending", "等待人工确认修改前后的内容", []
+    working = list(entries)
     if (payload.get("target") not in ({"memory", "user"} if allow_user else {"memory"}) or not isinstance(operations, list)
             or not operations or len(operations) > 100):
         state, reason, operations = "unsupported", "此入口只审核项目记忆修改", []
@@ -60,8 +62,15 @@ def inspect_record(record, entries, patcher=None, *, allow_user=False):
                 state, reason = "unsupported", "原生修订校验未通过：" + error
             else:
                 after = patched
-        if action != "add" and before and before not in entries and state != "unsupported":
-            state, reason = "stale", "原条目已经变化，此提案不能直接应用"
+        if state != "unsupported":
+            if action == "add":
+                if after.strip() and after.strip() not in working:
+                    working.append(after.strip())
+            elif before not in working:
+                state, reason = "stale", "原条目已经变化，此提案不能直接应用"
+            else:
+                index = working.index(before)
+                working[index:index + 1] = [after if action == "patch" else after.strip()] if after else []
         changes.append({"action": action, "before": before, "after": after,
                         "diff": "".join(difflib.unified_diff(
                             (before + ("\n" if before and not before.endswith("\n") else "")).splitlines(keepends=True),
@@ -251,6 +260,8 @@ def add_parsers(commands):
             sub.add_argument("--id", required=True)
         if action in {"approve", "reject"}:
             sub.add_argument("--revision", required=True, help="Exact revision from the reviewed proposal")
+        if action == "history":
+            sub.add_argument("--request-id", action="append", help="Read the receipt for an exact approval request")
         if action == "prune":
             sub.add_argument("--revision", help="Exact review_revision from the cleanup preview")
             sub.add_argument("--apply", action="store_true")
@@ -281,7 +292,7 @@ def self_test(settings):
 
 def execute(args):
     from .config import Settings
-    from .store import Store
+    from .store import ReadStore, Store
     settings = Settings.load(args.settings)
     if args.approval_action == "self-test":
         return self_test(settings)
@@ -289,6 +300,17 @@ def execute(args):
         from .ipc import request
         action = args.approval_action
         params = {"cwd": args.cwd, "id": getattr(args, "id", None)}
+        if action == "history" and args.request_id:
+            from contextlib import closing
+            from .shared_learning import _id, _require_enterprise_boundary
+            from .shared_storage import approval_history
+            project = settings.project_for(args.cwd)
+            if project is None or len(args.request_id) > 20:
+                raise ValueError("An authorized project and up to 20 approval requests are required")
+            _require_enterprise_boundary(settings)
+            with closing(ReadStore(settings.state)) as store:
+                decisions = approval_history(store, project, tuple(map(_id, args.request_id)))
+            return {"project": project, "decisions": decisions}
         if action in {"approve", "reject"}:
             return request(settings, "shared_approval_decision", {
                 **params, "decision": action, "revision": args.revision}, timeout=15)
@@ -304,10 +326,18 @@ def execute(args):
                         "review_revision": data["review_revision"], "applied": False}
             if args.revision != data["review_revision"]:
                 raise ValueError("Pending review queue changed after preview")
-            for p in candidates[:20]:
-                request(settings, "shared_approval_decision", {
-                    "cwd": args.cwd, "id": p["id"], "revision": p["revision"], "decision": "reject"})
-            return {"state": "queued", "requested": len(candidates[:20]), "removed": [], "skipped": []}
+            request_ids, skipped = [], []
+            for proposal in candidates[:20]:
+                try:
+                    decision = request(settings, "shared_approval_decision", {
+                        "cwd": args.cwd, "id": proposal["id"], "revision": proposal["revision"],
+                        "decision": "reject", "wait": False})
+                except RuntimeError:
+                    skipped.append(proposal["id"])
+                else:
+                    request_ids.append(decision["request_id"])
+            return {"state": "queued" if request_ids else "complete", "request_ids": request_ids,
+                    "requested": len(request_ids), "removed": [], "skipped": skipped}
         return data
     store = Store(settings.state)
     try:
@@ -317,7 +347,8 @@ def execute(args):
         if args.approval_action == "history":
             project = reviews.project(args.cwd)
             return {"project": project, "decisions": [item for item in store.get("approval-history-v1", [])
-                                                       if item["project"] == project]}
+                                                       if item["project"] == project
+                                                       and (not args.request_id or item["id"] in args.request_id)]}
         if args.approval_action == "prune":
             return reviews.prune(args.cwd, args.revision, apply=args.apply)
         return reviews.list(args.cwd, getattr(args, "id", None))

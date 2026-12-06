@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .store import Store, digest, dumps, redact
 
 
 TARGETS = {"memory": "MEMORY.md", "user": "USER.md"}
+STALE_CLEANUP = "stale_memory_cleanup"
 
 
 def scope_id(project):
@@ -360,6 +362,27 @@ def _pending(settings, project, args):
             "records": [{**sanitize(record), "revision": digest(record)} for record in records]}
 
 
+def approval_history(store, project, request_ids=()):
+    query = ("SELECT id,state,payload,result,created FROM shared_writes WHERE project IS ? "
+             "AND json_extract(payload,'$.operation')='decide'")
+    params = (project,)
+    if request_ids:
+        query += " AND id IN (" + ",".join("?" for _ in request_ids) + ")"
+        params += tuple(request_ids)
+    history = []
+    for row in store.db.execute(query + " ORDER BY rowid DESC LIMIT 20", params):
+        body = json.loads(row["payload"])
+        args = body["args"]
+        result = json.loads(row["result"] or "{}")
+        history.append({"id": row["id"], "pending_id": args.get("id"), "at": row["created"],
+                        "decision": args.get("decision"), "revision": args.get("revision"),
+                        "state": "approved" if row["state"] == "applied" else row["state"],
+                        "pending_removed": result.get("pending_removed", False),
+                        "automatic": body.get("source", {}).get("surface") == STALE_CLEANUP,
+                        "reason": result.get("reason") or result.get("error")})
+    return list(reversed(history))
+
+
 def approval_list(settings, store, project, identifier=None, *, include_shared_status=True, decision_id=None):
     from collections import Counter
     from .approvals import STATES, change_fingerprint, inspect_record
@@ -398,20 +421,10 @@ def approval_list(settings, store, project, identifier=None, *, include_shared_s
                           "operations": safe_changes, "duplicate_of": duplicate,
                           "can_approve": variant == "pending" and safe_changes == item["changes"], "can_reject": True})
     counts = Counter(item["state"] for item in proposals)
-    history = []
-    query = ("SELECT id,state,payload,created FROM shared_writes WHERE project IS ? "
-             "AND json_extract(payload,'$.operation')='decide'")
-    params = (project,)
-    if decision_id is not None:
-        query += " AND id=?"
-        params += (decision_id,)
-    for row in store.db.execute(query + " ORDER BY rowid DESC LIMIT 20", params):
-        args = json.loads(row["payload"])["args"]
-        history.append({"id": row["id"], "pending_id": args.get("id"), "at": row["created"],
-                        "state": "approved" if row["state"] == "applied" else row["state"]})
     return {"project": project, "proposals": [p for p in proposals if identifier is None or p["id"] == identifier],
             "review_revision": digest([(p["id"], p["revision"], p["state"]) for p in proposals]),
-            "counts": {state: counts[state] for state in STATES}, "decisions": list(reversed(history)),
+            "counts": {state: counts[state] for state in STATES},
+            "decisions": approval_history(store, project, (decision_id,) if decision_id is not None else ()),
             "automatic_approval": False,
             "shared_learning": status(store, project, settings=settings) if include_shared_status else None}
 
@@ -428,14 +441,14 @@ def approval_decision(bridge, project, params):
     with closing(Store(settings.state)) as store:
         value = receipt(store, project, request_id)
         if value["state"] == "unknown":
-            proposals = approval_list(settings, store, project, params["id"])["proposals"]
+            proposals = approval_list(settings, store, project, params["id"], include_shared_status=False)["proposals"]
             if len(proposals) != 1 or proposals[0]["revision"] != params["revision"]:
                 raise ValueError("Pending proposal changed; refresh the approval page")
             if decision == "approve" and not proposals[0]["can_approve"]:
                 raise ValueError("The proposal is not currently eligible for approval")
-            enqueue(store, project, {"operation": "decide", "request_id": request_id, "args": args,
-                                     "surface": "codex_approval"}, executor="Codex App", settings=settings)
-        deadline = time.monotonic() + 4
+            value = enqueue(store, project, {"operation": "decide", "request_id": request_id, "args": args,
+                                            "surface": "codex_approval"}, executor="Codex App", settings=settings)
+        deadline = time.monotonic() + (0 if params.get("wait") is False else 4)
         while time.monotonic() < deadline:
             value = receipt(store, project, request_id)
             if value["state"] not in {"queued", "applying"}:
@@ -444,6 +457,58 @@ def approval_decision(bridge, project, params):
     result = value.get("result") or {}
     return {**result, "request_id": request_id, "pending_id": args["id"], "applied": value["state"] == "applied",
             "state": "approved" if value["state"] == "applied" else value["state"]}
+
+
+def _unresolved_memory_decisions(store, project, *, except_request=None):
+    from .approval_receipts import DECISIONS
+    return {row[0] for row in store.db.execute(
+        "SELECT json_extract(payload,'$.args.id') FROM shared_writes WHERE project=? AND id IS NOT ? AND "
+        + DECISIONS + " AND state IN ('queued','applying','uncertain')", (project, except_request))}
+
+
+def _stale_memory_reason(settings, record, entries):
+    from .approvals import STALE_STATES, inspect_record
+    from .enterprise import MODE, scrub
+    from tools.memory_tool_store import _patch_entry
+
+    if not record or not isinstance(record.get("payload"), dict) or record["payload"].get("target") != "memory":
+        return None
+    sanitize = scrub if settings.data_policy.get("mode") == MODE else redact
+    if sanitize(record) != record:
+        return None
+    item = inspect_record(record, entries, _patch_entry)
+    return item["reason"] if item["state"] in STALE_STATES else None
+
+
+def prune_stale_memory(bridge):
+    """Queue native rejection of project-memory proposals whose original entries changed."""
+    from tools import write_approval as wa
+    from .console import _authorized_projects, _pending_memory_ids_by_project
+    from .enterprise import MODE, boundary
+    from .shared_learning import enqueue
+
+    settings, store = bridge.settings, bridge.store
+    if settings.data_policy.get("mode") == MODE and not boundary(settings.data_policy):
+        return
+    projects = _authorized_projects(settings, store)
+    for project, identifiers in _pending_memory_ids_by_project(settings, store, projects).items():
+        if store.get(_intent_key(project, "memory")):
+            continue
+        try:
+            entries = _raw_entries(memory_path(settings, project, "memory"))
+        except OSError:
+            continue
+        unresolved = _unresolved_memory_decisions(store, project)
+        with native_scope(settings, project):
+            for identifier in identifiers:
+                if identifier in unresolved:
+                    continue
+                record = wa.get_pending(wa.MEMORY, identifier)
+                if not record or record.get("id") != identifier or not _stale_memory_reason(settings, record, entries):
+                    continue
+                args = {"subsystem": wa.MEMORY, "id": identifier, "revision": digest(record), "decision": "reject"}
+                enqueue(store, project, {"operation": "decide", "request_id": uuid.uuid4().hex, "args": args,
+                                         "surface": STALE_CLEANUP}, settings=settings)
 
 
 def _journey(bridge, store, project, args):
@@ -706,7 +771,29 @@ def bind_skill_proposal(bridge, project, identifier, versions):
         })
 
 
-def _decide(bridge, project, args, *, request_id=None):
+def _reject_stale_memory(settings, store, project, identifier, revision, request_id):
+    from tools import write_approval as wa
+    from tools.memory_tool import MemoryStore
+
+    directory, _ = directories(settings, project)
+    pending = directory / "pending" / wa.MEMORY
+    if pending.is_symlink() or (pending / (identifier + ".json")).is_symlink():
+        raise PermissionError("Shared memory proposals must not be symlinked")
+    path = memory_path(settings, project, "memory")
+    with native_scope(settings, project), MemoryStore._file_lock(path):
+        record = wa.get_pending(wa.MEMORY, identifier)
+        if (not record or record.get("id") != identifier or digest(record) != revision
+                or store.get(_intent_key(project, "memory"))
+                or identifier in _unresolved_memory_decisions(store, project, except_request=request_id)):
+            return "conflict", {"error": "Pending proposal or its approval state changed"}
+        reason = _stale_memory_reason(settings, record, _raw_entries(path))
+        if not reason:
+            return "conflict", {"error": "Pending proposal is no longer stale"}
+        removed = wa.discard_pending(wa.MEMORY, identifier)
+        return ("rejected" if removed else "failed"), {"success": removed, "pending_removed": removed, "reason": reason}
+
+
+def _decide(bridge, project, args, *, request_id=None, automatic=False):
     from . import approval_receipts
     from .approvals import ID_PATTERN
     from tools import write_approval as wa
@@ -718,6 +805,10 @@ def _decide(bridge, project, args, *, request_id=None):
             or not ID_PATTERN.fullmatch(identifier) or decision not in {"approve", "reject"}):
         raise ValueError("Invalid pending decision")
     settings, store = bridge.settings, bridge.store
+    if automatic:
+        if not project or settings.project_for(project) != project or subsystem != "memory" or decision != "reject":
+            raise ValueError("Automatic discard requires a project memory proposal")
+        return _reject_stale_memory(settings, store, project, identifier, args.get("revision"), request_id)
     origins = store.get("knowledge-index-v1", {}).get("skills", {})
     evidence = snapshot = None
     def observe(target, before, after):
@@ -725,7 +816,8 @@ def _decide(bridge, project, args, *, request_id=None):
         if evidence and evidence["batch"] and target == "memory":
             snapshot = list(before), list(after)
 
-    with native_scope(settings, project, _skill_filters(bridge, project), observe_memory_write=observe):
+    filters = _skill_filters(bridge, project) if decision == "approve" else None
+    with native_scope(settings, project, filters, observe_memory_write=observe):
         record = wa.get_pending(subsystem, identifier)
         if not record or digest(record) != args.get("revision"):
             return "conflict", {"error": "Pending proposal changed or is outside this scope"}
@@ -815,7 +907,8 @@ def apply_write(bridge, project, body, *, request_id=None):
     if operation in {"skills", "restore"}:
         return _apply_skill(bridge, project, operation, args, base)
     if operation == "decide":
-        return _decide(bridge, project, args, request_id=request_id)
+        return _decide(bridge, project, args, request_id=request_id,
+                       automatic=body.get("source", {}).get("surface") == STALE_CLEANUP)
     if operation in {"journey_edit", "journey_delete"}:
         return _journey_write(bridge, project, operation, args, base)
     if operation == "refine":

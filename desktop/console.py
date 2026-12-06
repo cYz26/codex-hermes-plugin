@@ -204,6 +204,15 @@ class BridgeConsole:
             raise ValueError("请先查看提案差异，再提交带精确版本的决定")
         return self._run(["approvals", decision, "--cwd", project, "--id", identifier, "--revision", revision], retryable=False)
 
+    def approval_history(self, project: str, request_ids: list[str]) -> dict:
+        project = self.ensure_authorized_project(project)
+        if not 1 <= len(request_ids) <= 20 or any(not HEX64.fullmatch(identifier) for identifier in request_ids):
+            raise ValueError("审批请求编号无效")
+        args = ["approvals", "history", "--cwd", project]
+        for identifier in request_ids:
+            args.extend(["--request-id", identifier])
+        return self._run(args)
+
     def approvals_prune(self, project: str, revision: str) -> dict:
         project = self.ensure_authorized_project(project)
         if not HEX64.fullmatch(revision):
@@ -618,6 +627,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self.reply(200, backend.digest(day=self._param(query, "date")))
             if parsed.path == "/api/approvals":
                 return self.reply(200, backend.approvals_inbox(project=project))
+            if parsed.path == "/api/memory-decisions":
+                if not project:
+                    raise ValueError("请提供审批请求所属的项目")
+                return self.reply(200, backend.approval_history(project, query.get("request_id", [])))
             if parsed.path == "/api/publication-file":
                 name = self._param(query, "name") or ""
                 revision = self._param(query, "revision") or ""
