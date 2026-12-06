@@ -37,7 +37,7 @@ def _mcp_recommendations(store, project, chat, turn):
     return recommendations
 
 
-def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_cursor=0, now=None):
+def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_cursor=0, now=None, turn_keys=None):
     now = time.time() if now is None else now
     if type(limit) is not int or not 1 <= limit <= 100 or type(after_cursor) is not int or after_cursor < 0:
         raise ValueError("Progress requires limit 1–100 and a nonnegative cursor")
@@ -48,6 +48,25 @@ def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_curs
         if value is not None:
             where.append(f"json_extract(e.payload,'$.{field}')=?")
             args.append(value)
+    if turn_keys is not None:
+        # Restricting by group keys keeps every selected group whole; callers
+        # pass the groups that make up the requested page.
+        chats, turns = sorted({key[0] for key in turn_keys}), sorted({key[1] for key in turn_keys})
+        if not chats:
+            chats = turns = [""]
+        where.append(f"json_extract(e.payload,'$.session_id') IN ({','.join('?' * len(chats))})")
+        where.append(f"json_extract(e.payload,'$.turn_id') IN ({','.join('?' * len(turns))})")
+        args.extend([*chats, *turns])
+    earlier = ""
+    if after_cursor:
+        # Only scan events after the cursor, then drop groups that started at
+        # or before it; the result matches grouping over the whole history.
+        where.append("e.rowid>?")
+        args.append(after_cursor)
+        earlier = """ AND NOT EXISTS (SELECT 1 FROM events p
+          WHERE json_extract(p.payload,'$.session_id')=c.chat AND json_extract(p.payload,'$.turn_id')=c.turn
+            AND p.rowid<=? AND json_extract(p.payload,'$.bridge_project') IS c.project
+            AND json_extract(p.payload,'$.bridge_host') IS c.host)"""
     query = """WITH captured AS (
         SELECT json_extract(e.payload,'$.session_id') chat,json_extract(e.payload,'$.turn_id') turn,
           json_extract(e.payload,'$.bridge_project') project,json_extract(e.payload,'$.bridge_host') host,
@@ -58,8 +77,8 @@ def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_curs
           MAX(delivered) consumed_at,MIN(CASE WHEN delivered IS NULL THEN created END) pending_at
         FROM events e WHERE """ + " AND ".join(where) + """ GROUP BY chat,turn,project,host)
         SELECT c.* FROM captured c
-        WHERE c.cursor>? ORDER BY c.cursor LIMIT ?"""
-    rows = store.db.execute(query,[*args,after_cursor,limit+1]).fetchall()
+        WHERE c.cursor>?""" + earlier + """ ORDER BY c.cursor LIMIT ?"""
+    rows = store.db.execute(query,[*args,after_cursor,*([after_cursor] if earlier else []),limit+1]).fetchall()
     publications, decisions = store.get("publications-v1",{}), store.get("publication-decisions",{})
     queue = store.get("review-queue",{})
     items = []

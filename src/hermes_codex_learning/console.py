@@ -325,7 +325,9 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         if state in {"waiting", "blocked", "exhausted", "ready", "running"} and proj:
             retry_by_project[proj] += 1
         open_retries.append({
-            "attempt_id": row["id"],
+            "id": row["id"],
+            "attempt_id": payload.get("last_attempt") or row["id"],
+            "child_intent": payload.get("child_intent"),
             "root_intent": payload.get("root_intent"),
             "project": proj,
             "project_name": Path(proj).name if proj else "全局",
@@ -370,9 +372,13 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     project_rows.sort(key=lambda item: (item["pending_total"], item["last_review_at"] or 0.0, item["review_count"]), reverse=True)
 
     pending_events = store.db.execute("SELECT COUNT(*) FROM events WHERE delivered IS NULL").fetchone()[0]
-    incomplete_turns = store.db.execute(
-        "SELECT COUNT(*) FROM turns WHERE json_extract(payload,'$.status')='incomplete'"
-    ).fetchone()[0]
+    # "incomplete" turns have ended with unresolved tool results; only recent
+    # "running" turns are actually in progress.
+    incomplete_turns, running_turns = store.db.execute(
+        "SELECT COALESCE(SUM(status='incomplete'),0), COALESCE(SUM(status='running' AND activity>?),0) "
+        "FROM (SELECT json_extract(payload,'$.status') AS status, activity FROM turns)",
+        (now - 86400,),
+    ).fetchone()
     total_captured_turns = store.db.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
     application_counts = {
         row[0] or "unknown": row[1]
@@ -389,6 +395,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         "pipeline": {
             "pending_events": pending_events,
             "incomplete_turns": incomplete_turns,
+            "running_turns": running_turns,
             "total_turns": total_captured_turns,
             "queued_reviews": queued_reviews,
             "reviews_7d": totals_7d["reviews"],
@@ -596,20 +603,31 @@ def turns(settings: Settings, store: ReadStore, *, project: str | None = None, l
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Turns limit must be an integer between 1 and 100")
     selected_project = _project_filter(settings, project)
-    where = ["json_extract(payload,'$.session_id') IS NOT NULL", "json_extract(payload,'$.turn_id') IS NOT NULL"]
-    args: list = []
-    if selected_project is not None:
-        where.append("json_extract(payload,'$.bridge_project') = ?")
-        args.append(selected_project)
-    cursor_rows = store.db.execute(
-        "SELECT MIN(rowid) AS cursor FROM events WHERE " + " AND ".join(where)
-        + " GROUP BY json_extract(payload,'$.session_id'), json_extract(payload,'$.turn_id'), "
-          "json_extract(payload,'$.bridge_project'), json_extract(payload,'$.bridge_host') "
-          "ORDER BY cursor DESC LIMIT ?",
-        [*args, limit],
+    # The chat/turn expression index lists every turn's event range without
+    # parsing bodies. A project/host group starts no later than its turn's last
+    # event, so walking turns by last event finds the exact newest groups.
+    starts = store.db.execute(
+        "SELECT json_extract(payload,'$.session_id') AS chat, json_extract(payload,'$.turn_id') AS turn, "
+        "MAX(rowid) AS last FROM events WHERE json_extract(payload,'$.session_id') IS NOT NULL "
+        "AND json_extract(payload,'$.turn_id') IS NOT NULL GROUP BY chat, turn ORDER BY last DESC"
     ).fetchall()
-    after_cursor = max(0, cursor_rows[-1]["cursor"] - 1) if cursor_rows else 0
-    summary = summarize_progress(store, project=selected_project, limit=limit, after_cursor=after_cursor)
+    project_clause = " AND json_extract(payload,'$.bridge_project') = ?" if selected_project is not None else ""
+    found: list[tuple[int, str, str]] = []
+    for row in starts:
+        if len(found) >= limit and found[limit - 1][0] > row["last"]:
+            break
+        args = [row["chat"], row["turn"], *([selected_project] if selected_project is not None else [])]
+        found.extend((group["cursor"], row["chat"], row["turn"]) for group in store.db.execute(
+            "SELECT MIN(rowid) AS cursor FROM events WHERE json_extract(payload,'$.session_id') = ? "
+            "AND json_extract(payload,'$.turn_id') = ?" + project_clause
+            + " GROUP BY json_extract(payload,'$.bridge_project'), json_extract(payload,'$.bridge_host')",
+            args,
+        ))
+        found.sort(reverse=True)
+    found = found[:limit]
+    after_cursor = max(0, found[-1][0] - 1) if found else 0
+    summary = summarize_progress(store, project=selected_project, limit=limit, after_cursor=after_cursor,
+                                 turn_keys=[(chat, turn) for _, chat, turn in found])
     recent = list(reversed(summary["turns"]))
     return {"turns": recent, "total_returned": len(recent), "project": selected_project}
 

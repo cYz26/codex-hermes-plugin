@@ -6,92 +6,176 @@
 <style>
 :root {
   color-scheme: light dark;
-  --bg: light-dark(#f4f6fa, #14171d);
-  --surface: light-dark(#ffffff, #1d212a);
-  --surface-alt: light-dark(#f8f9fc, #242934);
-  --border: light-dark(#dce1eb, #333a48);
-  --text: light-dark(#1d2330, #edf0f5);
-  --muted: light-dark(#5b6578, #9ca6b8);
-  --accent: light-dark(#2c5cc5, #5e8ef7);
-  --accent-soft: light-dark(#e9f0fe, #22304d);
-  --ok: light-dark(#166534, #86efac);
-  --ok-bg: light-dark(#e8f8ee, #1d3528);
-  --warn: light-dark(#92400e, #fcd34d);
-  --warn-bg: light-dark(#fef3c7, #3d3119);
-  --err: light-dark(#991b1b, #fca5a5);
-  --err-bg: light-dark(#fee2e2, #3e2226);
-  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  --bg: light-dark(#f4f6f9, #0f1218);
+  --surface: light-dark(#ffffff, #161a22);
+  --surface-alt: light-dark(#f0f3f7, #1c212b);
+  --border: light-dark(#dde2ea, #272d39);
+  --text: light-dark(#18202c, #e7ebf1);
+  --muted: light-dark(#5d6878, #8e99aa);
+  --accent: light-dark(#0a7584, #5cc8d6);
+  --accent-2: light-dark(#38a9b8, #a8eef5);
+  --accent-soft: light-dark(#e2f3f5, #142d35);
+  --ok: light-dark(#17703d, #7ddc9f);
+  --ok-bg: light-dark(#e6f6ec, #17301f);
+  --warn: light-dark(#94520a, #f2c85b);
+  --warn-bg: light-dark(#fdf1d8, #362c14);
+  --err: light-dark(#a3261f, #f59b94);
+  --err-bg: light-dark(#fde5e2, #3b1f21);
+  --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); }
-header {
-  position: sticky; top: 0; z-index: 10;
-  background: var(--surface); border-bottom: 1px solid var(--border);
-  padding: 12px 24px;
-}
-.topbar { max-width: 1280px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
+h1, h2, h3 { margin: 0; }
+
+/* App bar */
+header.appbar { position: sticky; top: 0; z-index: 10; background: var(--surface); border-bottom: 1px solid var(--border); }
+.topbar, .tabs, main { max-width: 1280px; margin: 0 auto; padding-inline: 24px; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; padding-block: 12px 8px; }
 .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.brand h1 { font-size: 18px; margin: 0; letter-spacing: -.01em; }
-.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.tabs-wrap { max-width: 1280px; margin: 10px auto 0; display: flex; gap: 6px; flex-wrap: wrap; }
-main { max-width: 1280px; margin: 0 auto; padding: 20px 24px 72px; }
-select, button, input[type="text"] {
-  font: inherit; color: inherit; background: var(--surface);
-  border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
-}
-button { cursor: pointer; transition: background .12s, border-color .12s; }
+.logo { width: 30px; height: 30px; color: var(--accent); flex: none; }
+.logo .spark { fill: var(--accent-2); }
+.brand h1 { font-size: 17px; font-weight: 650; letter-spacing: -.01em; margin-right: 4px; }
+.controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 4px; overflow-x: auto; }
+button.tab { font: 500 14px/1 inherit; font-family: inherit; color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 10px 12px 11px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+button.tab:hover:not(.active) { color: var(--text); border-color: var(--border); }
+button.tab.active { color: var(--text); font-weight: 650; border-bottom-color: var(--accent); }
+
+/* Controls */
+select, button, input[type="search"], textarea { font: inherit; color: inherit; }
+select, button, input[type="search"] { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; font-size: 13px; }
+button { cursor: pointer; transition: background .12s, border-color .12s, color .12s; }
 button:hover:not(:disabled) { border-color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.danger { color: var(--err); border-color: var(--err); }
+button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: light-dark(#fff, #062026); font-weight: 600; }
+button.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 55%, transparent); }
+button.small { padding: 4px 10px; font-size: 12.5px; }
 button:disabled { opacity: .45; cursor: default; }
-button.tab { border-radius: 8px; padding: 7px 14px; background: transparent; border-color: transparent; font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
-button.tab.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; font-weight: 600; }
-button.chip { padding: 4px 11px; font-size: 13px; border-radius: 16px; }
-button.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; padding: 2px; background: var(--surface); }
+.segmented button { border: 0; border-radius: 7px; padding: 5px 12px; background: none; color: var(--muted); }
+.segmented button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+button.chip { padding: 4px 11px; font-size: 12.5px; border-radius: 999px; }
+button.chip.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.chip-count { margin-left: 4px; font-variant-numeric: tabular-nums; opacity: .75; }
+input[type="search"] { min-width: 220px; }
+
+/* Status pills */
 .pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 9px; border-radius: 999px; background: var(--surface-alt); border: 1px solid var(--border); white-space: nowrap; }
-#capture-badge[hidden] { display: none; }
 .pill.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
 .pill.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
 .pill.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
 .pill.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
-.count-dot { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn); }
+.status-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.count-dot { font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 999px; background: var(--warn-bg); color: var(--warn); font-variant-numeric: tabular-nums; }
+
+/* Layout primitives */
+main { padding-top: 18px; padding-bottom: 72px; }
 .muted { color: var(--muted); }
-.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.small-text { font-size: 12.5px; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.nowrap { white-space: nowrap; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .between { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; margin-bottom: 14px; }
-.card h2 { font-size: 16px; margin: 0 0 10px; }
-.card h3 { font-size: 15px; margin: 0 0 6px; }
-.pipeline { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
-.stage-box { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 13px 14px; position: relative; }
-.stage-num { font-size: 11px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: .04em; }
-.stage-title { font-weight: 600; margin: 2px 0 6px; font-size: 14px; }
-.stage-val { font-size: 22px; font-weight: 700; line-height: 1.2; }
-.stage-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 12px 0 16px; }
-.summary-box { background: var(--surface-alt); border-left: 3px solid var(--accent); border-radius: 6px; padding: 10px 12px; margin: 10px 0; white-space: pre-wrap; }
-.mini-stages { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
-.mini-stage { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--surface-alt); border: 1px solid var(--border); }
-.entity-list { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
-pre { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 12px; border-radius: 8px; background: var(--surface-alt); border: 1px solid var(--border); }
-details { margin-top: 10px; }
-summary { cursor: pointer; font-weight: 500; color: var(--accent); }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.card-head h2 { font-size: 15px; font-weight: 650; }
+.subcard { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-top: 10px; }
+.section-title { font-size: 13px; font-weight: 650; color: var(--muted); margin: 16px 0 4px; }
+.toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
+.empty { text-align: center; padding: 32px 16px; color: var(--muted); }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+pre { font: 12.5px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 12px; border-radius: 8px; background: var(--surface-alt); border: 1px solid var(--border); max-height: 420px; overflow: auto; }
+details { margin-top: 8px; }
+summary { cursor: pointer; font-weight: 500; color: var(--accent); font-size: 13px; width: fit-content; }
+
+/* Attention bar: what needs a decision now */
+.attention { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+.attn { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 10px; background: var(--surface); text-align: left; }
+.attn::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.attn.err::before { background: var(--err); } .attn.warn::before { background: var(--warn); }
+.attn.ok::before { background: var(--ok); } .attn.info::before { background: var(--accent); }
+.attn .go { color: var(--muted); font-size: 12px; }
+.attn.ok { cursor: default; } .attn.ok:hover { border-color: var(--border); }
+
+/* Pipeline: each stage navigates to the view that explains it */
+.pipeline { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.stage { position: relative; text-align: left; border: 0; border-radius: 0; background: none; padding: 13px 16px 14px 18px; }
+.stage + .stage { border-left: 1px solid var(--border); }
+.stage:hover:not(:disabled) { background: var(--surface-alt); }
+.stage-num { font-size: 11px; font-weight: 700; color: var(--accent); letter-spacing: .04em; }
+.stage-title { font-size: 13px; color: var(--muted); margin: 1px 0 4px; }
+.stage-val { font-size: 22px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.stage-val small { font-size: 13px; font-weight: 500; color: var(--muted); margin-left: 4px; }
+.stage-sub { font-size: 12px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+.stage-sub .bad { color: var(--err); font-weight: 600; }
+
+/* Timeline */
+.timeline { position: relative; padding-left: 26px; }
+.timeline::before { content: ""; position: absolute; left: 8px; top: 8px; bottom: 8px; width: 1px; background: var(--border); }
+.entry { position: relative; margin-bottom: 10px; }
+.entry::before { content: ""; position: absolute; left: -22px; top: 19px; width: 9px; height: 9px; border-radius: 50%; background: var(--node, var(--muted)); box-shadow: 0 0 0 3px var(--bg); }
+.entry.ok { --node: var(--ok); } .entry.warn { --node: var(--warn); } .entry.err { --node: var(--err); } .entry.info { --node: var(--accent); }
+.entry.card { margin-bottom: 10px; padding: 14px 16px; }
+.entry-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.time { font-size: 12.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.summary { margin: 10px 0 8px; white-space: pre-wrap; line-height: 1.65; }
+.flow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 8px 0; }
+.step { font-size: 12px; padding: 3px 9px; border-radius: 7px; background: var(--surface-alt); border: 1px solid var(--border); }
+.step b { font-weight: 600; margin-right: 4px; }
+.arrow { color: var(--muted); font-size: 12px; }
+.compact { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px 14px; }
+.compact .entry::before, .compact.entry::before { top: 15px; }
+.compact-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.compact-head .grow { flex: 1; min-width: 160px; }
+.compact details { margin-top: 4px; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+.table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+.table th, .table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.table th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+.turn-hook-status { margin-top: 4px; font-weight: 400; }
+.turn-recall-names { overflow-wrap: anywhere; }
+.turn-recall-names + .pill { margin-top: 4px; }
+.table tr:last-child td { border-bottom: 0; }
+.table td.actions-cell { text-align: right; }
+.actions { display: inline-flex; gap: 6px; flex-wrap: nowrap; }
+.table.wide { min-width: 820px; }
+
+/* Approvals */
+.rollback-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--border); }
+.opinion { display: block; margin-top: 12px; font-size: 13px; }
+.opinion textarea { display: block; width: 100%; margin-top: 4px; padding: 8px; resize: vertical; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.exchange { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 10px; }
+
+/* Reports */
 .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
-.digest-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
-.date-btn { width: 100%; text-align: left; margin-bottom: 6px; display: block; padding: 9px 11px; }
-.date-btn.active { background: var(--accent-soft); border-color: var(--accent); }
-.table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.table th, .table td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-.table th { color: var(--muted); font-weight: 600; font-size: 12px; }
-.empty { text-align: center; padding: 36px 16px; color: var(--muted); }
-/* Side-by-side Diff (aligned with desktop/review.html) */
+.tile { background: var(--surface-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.tile-title { font-weight: 650; margin-bottom: 6px; }
+.tile-val { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.tile-val::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--tone, var(--muted)); }
+.tile-val.ok { --tone: var(--ok); color: var(--ok); } .tile-val.warn { --tone: var(--warn); color: var(--warn); } .tile-val.err { --tone: var(--err); color: var(--err); }
+.tile-sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.digest-layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 18px; }
+.date-btn { width: 100%; text-align: left; display: block; padding: 8px 11px; margin-bottom: 4px; border-color: transparent; background: none; border-left: 3px solid transparent; border-radius: 6px; }
+.date-btn.active { background: var(--accent-soft); border-left-color: var(--accent); }
+.report h2 { font-size: 16px; margin-bottom: 4px; }
+.report h3 { font-size: 14px; margin: 14px 0 4px; }
+.report h4 { font-size: 13px; margin: 10px 0 2px; }
+.report ul { margin: 6px 0; padding-left: 20px; }
+.report li { margin: 3px 0; }
+.report ul ul { margin: 2px 0; }
+.report p { margin: 6px 0; color: var(--muted); }
+
+/* Side-by-side diff (aligned with desktop/review.html) */
 .diff { margin: 10px 0 14px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 .diff-header, .diff-row, .originals { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .diff-header { font-weight: 600; font-size: 12px; background: var(--surface-alt); }
 .diff-header > span, .diff-mobile-label { padding: 6px 10px; }
 .diff-after { border-inline-start: 1px solid var(--border); }
-.diff-line { display: grid; grid-template-columns: 3ch 1ch minmax(0, 1fr); gap: 8px; padding: 3px 9px;
-  font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface); }
+.diff-line { display: grid; grid-template-columns: 3ch 1ch minmax(0, 1fr); gap: 8px; padding: 3px 9px; font: 12.5px/1.55 var(--mono); background: var(--surface); }
 .diff-line.diff-empty { background: var(--surface-alt); }
 .diff-number { text-align: end; color: var(--muted); user-select: none; }
 .diff-sign { font-weight: 700; user-select: none; }
@@ -101,26 +185,27 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 .diff mark { color: inherit; border-radius: 2px; }
 .diff-removed mark { background: light-dark(#fcbfba, #793b43); }
 .diff-added mark { background: light-dark(#abe2b9, #335f48); }
-.diff-context > summary { padding: 5px 10px; font-size: 12px; background: var(--accent-soft); }
+.diff-context { margin: 0; }
+.diff-context > summary { padding: 5px 10px; font-size: 12px; background: var(--accent-soft); width: auto; }
 .diff-mobile-label { display: none; }
 .originals { gap: 12px; padding: 10px; }
-#toast:not(:empty) {
-  position: fixed; z-index: 20; inset: auto 24px 24px auto;
-  max-width: min(460px, calc(100vw - 48px));
-  padding: 11px 16px; border-radius: 10px;
-  background: var(--surface); border: 1px solid var(--border);
-  box-shadow: 0 8px 28px #0004; overflow-wrap: anywhere;
-}
+
+#toast:not(:empty) { position: fixed; z-index: 20; inset: auto 24px 24px auto; max-width: min(460px, calc(100vw - 48px)); padding: 11px 16px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 8px 28px #0004; overflow-wrap: anywhere; }
 #toast.ok { border-color: var(--ok); color: var(--ok); }
 #toast.warn { border-color: var(--warn); color: var(--warn); }
 #toast.err { border-color: var(--err); color: var(--err); }
 #panel-status { margin: 0 0 12px; }
-@media (max-width: 960px) {
+
+@media (max-width: 1000px) {
   .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stage + .stage { border-left: 0; }
+  .stage { border-top: 1px solid var(--border); }
+  .stage:nth-child(-n+2) { border-top: 0; }
+  .stage:nth-child(even) { border-left: 1px solid var(--border); }
   .grid-2, .digest-layout { grid-template-columns: 1fr; }
 }
 @media (max-width: 700px) {
-  header, main { padding-left: 14px; padding-right: 14px; }
+  .topbar, .tabs, main { padding-inline: 14px; }
   .diff-header, .diff-line.diff-empty { display: none; }
   .diff-hunk { display: flex; flex-direction: column; }
   .diff-row { display: contents; }
@@ -130,10 +215,23 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
   .diff-line.diff-after { order: 2; }
   .diff-after { border-inline-start: 0; }
 }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
-<header>
+<header class="appbar">
   <div class="topbar">
     <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" role="img" aria-label="Hermes 自进化标志">
+        <g fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M26.4 11A12 12 0 1 1 19.1 5.4"/>
+          <path d="M18.1 2.5L20.6 5.8L16.8 7.5"/>
+        </g>
+        <g fill="currentColor">
+          <path d="M8.6 25.4C10.8 17.6 15.9 12.6 23.6 10.4C21 14.6 16.6 17.9 11 21.4Z"/>
+          <path d="M11.4 23.8C14.6 20 18.2 18 22.4 17.3C20.1 20.2 16.6 22.1 12.6 23.1Z"/>
+          <path d="M12.6 25.6C15.4 24 18 23.3 20.6 23.3C18.7 25 16 25.9 13.2 25.9Z"/>
+        </g>
+        <path class="spark" d="M26.2 2.2L27 4.4L29.2 5.2L27 6L26.2 8.2L25.4 6L23.2 5.2L25.4 4.4Z"/>
+      </svg>
       <h1>Hermes 自进化工作台</h1>
       <span id="mode-badge" class="pill accent"></span>
       <span id="worker-badge" class="pill">连接中…</span>
@@ -144,99 +242,110 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
       <select id="project-select" aria-label="选择项目">
         <option value="">全部项目</option>
       </select>
-      <button id="refresh-btn">刷新</button>
-      <span id="updated-at" class="muted" style="font-size:12px;"></span>
+      <button id="refresh-btn" type="button">刷新</button>
+      <span id="updated-at" class="muted small-text"></span>
     </div>
   </div>
-  <nav class="tabs-wrap" role="tablist">
-    <button class="tab active" data-tab="process" role="tab">自进化过程</button>
-    <button class="tab" data-tab="approvals" role="tab">审批与撤回 <span id="tab-approvals-badge" class="count-dot" hidden>0</span></button>
-    <button class="tab" data-tab="knowledge" role="tab">知识资产</button>
-    <button class="tab" data-tab="reports" role="tab">日报与健康 <span id="tab-retries-badge" class="count-dot" hidden>0</span></button>
+  <nav id="tablist" class="tabs" role="tablist" aria-label="工作台视图">
+    <button class="tab active" data-tab="process" role="tab" id="tab-process" aria-controls="view-process" aria-selected="true">自进化过程</button>
+    <button class="tab" data-tab="approvals" role="tab" id="tab-approvals" aria-controls="view-approvals" aria-selected="false" tabindex="-1">审批与撤回 <span id="tab-approvals-badge" class="count-dot" hidden>0</span></button>
+    <button class="tab" data-tab="knowledge" role="tab" id="tab-knowledge" aria-controls="view-knowledge" aria-selected="false" tabindex="-1">知识资产</button>
+    <button class="tab" data-tab="reports" role="tab" id="tab-reports" aria-controls="view-reports" aria-selected="false" tabindex="-1">日报与健康 <span id="tab-retries-badge" class="count-dot" hidden>0</span></button>
   </nav>
 </header>
 <main>
+  <div id="attention-bar" class="attention" role="region" aria-label="需要处理的事项"></div>
   <div id="toast" role="status" aria-live="polite"></div>
   <p id="panel-status" class="muted" role="status" hidden></p>
-  <section id="view-process">
-    <div id="pipeline-strip" class="pipeline"></div>
+
+  <section id="view-process" role="tabpanel" aria-labelledby="tab-process">
+    <div id="pipeline-strip" class="pipeline" aria-label="自进化链路"></div>
     <div class="toolbar">
-      <div class="row">
-        <button class="chip active" data-subview="timeline">复盘与变更时间线</button>
-        <button class="chip" data-subview="turns">实时回合追踪</button>
+      <div class="segmented" role="group" aria-label="过程视图">
+        <button class="active" data-subview="timeline" type="button">复盘与变更时间线</button>
+        <button data-subview="turns" type="button">实时回合追踪</button>
       </div>
-      <div id="kind-filters" class="row">
-        <button class="chip active" data-kind="all">全部</button>
-        <button class="chip" data-kind="review">复盘</button>
-        <button class="chip" data-kind="publication">技能共享</button>
-        <button class="chip" data-kind="retry">重试</button>
-        <button class="chip" data-kind="update">更新</button>
+      <div id="kind-filters" class="row" role="group" aria-label="时间线筛选">
+        <button class="chip active" data-kind="all" type="button">全部</button>
+        <button class="chip" data-kind="review" type="button">复盘</button>
+        <button class="chip" data-kind="publication" type="button">技能共享</button>
+        <button class="chip" data-kind="recall" type="button">召回</button>
+        <button class="chip" data-kind="retry" type="button">重试</button>
+        <button class="chip" data-kind="update" type="button">更新</button>
       </div>
     </div>
-    <div id="timeline-list"></div>
+    <div id="timeline-list" class="timeline"></div>
     <div id="turns-list" hidden></div>
     <div class="row" style="justify-content:center; margin-top:12px;">
-      <button id="load-more-btn" hidden>加载更早记录</button>
+      <button id="load-more-btn" type="button" hidden>加载更早记录</button>
     </div>
   </section>
 
-  <section id="view-approvals" hidden>
+  <section id="view-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden>
     <div class="card between">
       <div>
-        <strong>统一审批与撤回中心</strong>
-        <div class="muted" style="font-size:13px;">所有决定均校验当前显示版本（revision），需明确确认后提交。</div>
+        <strong>审批与撤回</strong>
+        <div id="approvals-summary" class="muted small-text">所有决定均校验当前显示版本（revision），需明确确认后提交。</div>
       </div>
       <div class="row">
-        <label class="muted" for="policy-select" style="font-size:13px;">技能共享策略</label>
+        <label class="muted small-text" for="policy-select">技能共享策略</label>
         <select id="policy-select" disabled>
+          <option value="" hidden selected>读取中…</option>
           <option value="manual">manual（人工确认）</option>
           <option value="smart">smart（基线智能）</option>
           <option value="autonomous">autonomous（自主审查）</option>
         </select>
-        <button id="selftest-btn">运行隔离自检</button>
+        <button id="selftest-btn" type="button">运行隔离自检</button>
       </div>
     </div>
     <div id="approvals-container"></div>
   </section>
 
-  <section id="view-knowledge" hidden>
+  <section id="view-knowledge" role="tabpanel" aria-labelledby="tab-knowledge" hidden>
     <div class="toolbar">
-      <div class="row" id="skill-state-filters">
-        <button class="chip active" data-skill-state="all">全部技能</button>
-        <button class="chip" data-skill-state="published">已跨项目共享</button>
-        <button class="chip" data-skill-state="pending_review">待审批</button>
-        <button class="chip" data-skill-state="project_only">仅本项目</button>
-        <button class="chip" data-skill-state="withheld">已拦截</button>
+      <div class="row" id="skill-state-filters" role="group" aria-label="技能状态筛选">
+        <button class="chip active" data-skill-state="all" type="button">全部<span id="skill-count-all" class="chip-count"></span></button>
+        <button class="chip" data-skill-state="published" type="button">已跨项目共享<span id="skill-count-published" class="chip-count"></span></button>
+        <button class="chip" data-skill-state="pending_review" type="button">待审批<span id="skill-count-pending_review" class="chip-count"></span></button>
+        <button class="chip" data-skill-state="project_only" type="button">仅本项目<span id="skill-count-project_only" class="chip-count"></span></button>
+        <button class="chip" data-skill-state="withheld" type="button">已拦截<span id="skill-count-withheld" class="chip-count"></span></button>
       </div>
+      <input id="skill-search" type="search" placeholder="搜索技能名、来源项目或拦截原因" aria-label="搜索技能">
     </div>
     <div id="knowledge-skills"></div>
     <div class="grid-2">
       <div class="card">
-        <h2>项目记忆概览</h2>
+        <div class="card-head"><h2>项目记忆</h2></div>
         <div id="knowledge-memories"></div>
       </div>
       <div class="card">
-        <h2>最近技能应用与验证记录</h2>
+        <div class="card-head"><h2>最近技能应用与验证</h2></div>
         <div id="knowledge-applications"></div>
       </div>
     </div>
   </section>
 
-  <section id="view-reports" hidden>
-    <div class="card">
-      <h2>每日自进化日报</h2>
-      <div class="digest-layout">
-        <div id="digest-dates"></div>
-        <div id="digest-content"></div>
+  <section id="view-reports" role="tabpanel" aria-labelledby="tab-reports" hidden>
+    <div class="card" id="retries-card">
+      <div class="card-head">
+        <h2>异常与重试队列</h2>
+        <div class="segmented" role="group" aria-label="重试筛选">
+          <button class="active" data-retry-filter="open" type="button">待处理 <span id="retry-count-open" class="chip-count"></span></button>
+          <button data-retry-filter="all" type="button">全部 <span id="retry-count-all" class="chip-count"></span></button>
+        </div>
       </div>
-    </div>
-    <div class="card">
-      <h2>异常与重试队列</h2>
       <div id="retries-container"></div>
     </div>
     <div class="card">
-      <h2>学习运行时与更新状态</h2>
+      <div class="card-head"><h2>学习运行时与更新状态</h2></div>
       <div id="runtime-health" class="health-grid"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>每日自进化日报</h2></div>
+      <div class="digest-layout">
+        <div id="digest-dates"></div>
+        <div id="digest-content" class="report"></div>
+      </div>
     </div>
   </section>
 </main>
@@ -244,16 +353,26 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); }
 const consoleToken = __TOKEN_JSON__;
 const bootstrap = __BOOTSTRAP_JSON__;
 
+const TABS = ["process", "approvals", "knowledge", "reports"];
+const TIMELINE_KINDS = ["all", "review", "publication", "recall", "retry", "update"];
+const OPEN_RETRY_STATES = new Set(["waiting", "blocked", "exhausted", "ready", "running"]);
+const CLOSABLE_RETRY_REASONS = new Set(["unconfirmed_outcome", "review_deadline"]);
+const canRetryNow = r => r.state === "waiting";
+const SCRATCH_PROJECT = /(^\/$)|\/\.hermes-codex-learning\/acceptance\/|^\/(private\/)?tmp\/|^\/(private\/)?var\/folders\/|\/\.runs\//;
+const isScratchProject = path => typeof path === "string" && SCRATCH_PROJECT.test(path);
+const canCloseRetry = r => r.state === "blocked" && CLOSABLE_RETRY_REASONS.has(r.reason) && !r.child_intent;
+
 const state = {
   tab: "process",
   subview: "timeline",
   project: "",
   kind: "all",
   skillState: "all",
+  skillQuery: "",
+  retryFilter: "open",
   overview: null,
   timeline: [],
   nextBefore: null,
-  turns: [],
   approvals: null,
   knowledge: null,
   selectedDigestDate: "",
@@ -278,6 +397,36 @@ function formatTime(ts) {
   }
 }
 
+function ago(ts) {
+  if (!ts) return "";
+  const seconds = Date.now() / 1000 - ts;
+  if (seconds < 60) return "刚刚";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分钟前";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + " 小时前";
+  return Math.floor(seconds / 86400) + " 天前";
+}
+
+function timeLabel(ts) {
+  const node = el("span", formatTime(ts), "time");
+  if (ts) node.title = ago(ts);
+  return node;
+}
+
+function shortId(value, head = 8, tail = 6) {
+  const text = String(value || "");
+  return text.length > head + tail + 1 ? text.slice(0, head) + "…" + text.slice(-tail) : text || "—";
+}
+
+function idLabel(value, className = "mono") {
+  const node = el("span", shortId(value), className);
+  if (value) node.title = String(value);
+  return node;
+}
+
+function label(map, key) {
+  return map[key] || key || "—";
+}
+
 let toastTimer;
 function showToast(text, tone = "") {
   const box = byId("toast");
@@ -285,6 +434,27 @@ function showToast(text, tone = "") {
   box.className = tone;
   clearTimeout(toastTimer);
   if (text) toastTimer = setTimeout(() => { box.textContent = ""; box.className = ""; }, 5000);
+}
+
+// Disclosure state survives re-rendering, so background refreshes never collapse what is being read.
+const openDetails = new Set();
+function disclosure(key, summaryText, className, onOpen) {
+  const details = el("details", undefined, className);
+  details.append(el("summary", summaryText));
+  if (key) {
+    details.dataset.key = key;
+    if (openDetails.has(key)) details.open = true;
+  }
+  details.ontoggle = () => {
+    if (details.open) {
+      if (key) openDetails.add(key);
+      if (onOpen) onOpen();
+    } else if (key) {
+      openDetails.delete(key);
+    }
+  };
+  if (details.open && onOpen) onOpen();
+  return details;
 }
 
 async function apiGet(path) {
@@ -388,14 +558,13 @@ function inlineParts(left, right, budget) {
   });
 }
 
-function renderDiff(before, after, labels, absentLabel = "无", emptyLabel = "空") {
+function renderDiff(before, after, labels, absentLabel = "无", emptyLabel = "空", key = "") {
   const texts = [before ?? "", after ?? ""];
   const inBudget = texts[0].length + texts[1].length <= diffLimits.bytes && new TextEncoder().encode(texts.join("")).length <= diffLimits.bytes;
   const lines = inBudget ? texts.map(t => t.match(/[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+$/g) || []) : null;
   const rows = lines && lines[0].length + lines[1].length <= diffLimits.lines ? alignLines(...lines) : null;
   if (!rows) {
-    const details = el("details", undefined, "diff");
-    details.append(el("summary", "差异较长，展开完整原文对照"));
+    const details = disclosure(key && key + ":originals", "差异较长，展开完整原文对照", "diff");
     const cols = el("div", undefined, "originals");
     [before, after].forEach((t, idx) => {
       const col = el("div");
@@ -438,8 +607,8 @@ function renderDiff(before, after, labels, absentLabel = "无", emptyLabel = "�
     }
     if (visible[start]) panel.append(hunk);
     else {
-      const folded = el("details", undefined, "diff-context");
-      folded.append(el("summary", "展开 " + (end - start) + " 行未变内容"), hunk);
+      const folded = disclosure(key && key + ":ctx:" + start, "展开 " + (end - start) + " 行未变内容", "diff-context");
+      folded.append(hunk);
       panel.append(folded);
     }
     start = end;
@@ -447,11 +616,12 @@ function renderDiff(before, after, labels, absentLabel = "无", emptyLabel = "�
   return panel;
 }
 
-// --- Header & Overview ---
+// --- Labels ---
 const reasonLabels = {
   native_threshold: "达到复盘阈值",
   idle_flush: "空闲自动复盘",
   explicit_request: "主动请求复盘",
+  user_request: "用户请求复盘",
   user_correction: "用户纠偏触发",
   standing_preference: "长期偏好触发",
   retry: "自动重试复盘",
@@ -462,14 +632,42 @@ const skillStateLabels = {
   pending_review: "待共享审批",
   withheld: "共享检查拦截",
   automatic_kept: "自动保留在项目内",
+  background_revision: "后台补证或退修",
   kept_in_project: "人工保留在项目内",
   project_only: "仅本项目可用",
 };
+const projectOnlyStates = new Set(["project_only", "automatic_kept", "kept_in_project", "background_revision"]);
 const proposalStateLabels = {
   pending: "待审批", duplicate: "重复提案", stale: "原条目已变化",
   already_applied: "新内容已存在", unsupported: "需原生终端审核",
 };
 const memoryActionLabels = {add: "新增记忆", patch: "修订记忆", replace: "替换记忆", remove: "删除记忆"};
+const decisionLabels = {approve: "批准", reject: "丢弃", approve_generic: "批准共享", keep_project: "保留在项目", rollback: "撤回"};
+const decisionStateLabels = {
+  applied: "已生效", approved: "已批准", rejected: "已丢弃", published: "已共享", kept_in_project: "已保留在项目",
+  rolled_back: "已撤回", withheld: "已拦截", pending: "待处理", failed: "失败", stale: "已过期",
+};
+const retryStateLabels = {
+  waiting: "等待自动重试", ready: "可立即重试", running: "重试中", blocked: "已暂停", exhausted: "已达重试上限",
+  completed: "已完成", closed_without_retry: "已人工关闭", superseded: "已被后续复盘覆盖", disabled: "已关闭自动重试",
+};
+const retryReasonLabels = {
+  interrupted: "复盘中断", connection: "连接中断", rate_limit: "模型限流", provider_unavailable: "模型服务暂不可用",
+  model_unavailable: "模型不可用", unconfirmed_outcome: "执行结果待核对", native_rejected: "原生审核拒绝",
+  review_deadline: "达到复盘总时限", timeout: "超时",
+};
+const turnReviewLabels = {
+  completed: "已复盘", awaiting_review: "等待复盘", not_observed: "未进入复盘", not_requested: "未请求复盘",
+  queued: "排队中", running: "复盘中", failed: "复盘失败", blocked: "已阻塞",
+};
+const updateStateLabels = {current: "已是最新", available: "有可用更新", applied: "已更新", failed: "更新失败", paused: "已暂停"};
+
+function retryTone(value) {
+  if (value === "completed" || value === "closed_without_retry") return "ok";
+  if (value === "blocked" || value === "exhausted") return "err";
+  if (value === "superseded" || value === "disabled") return "";
+  return "warn";
+}
 
 function captureHealth(capture) {
   if (!capture) return null;
@@ -484,7 +682,7 @@ function captureHealth(capture) {
     hook_check_unavailable: ["授权状态未知", "Codex 授权检查暂不可用，后台会重试。"],
     activity_unavailable: ["采集状态未知", "暂时无法核对 Codex 桌面回合，后台会重试。"],
   }[capture.issue];
-  const [label, hint] = issue || ({
+  const [text, hint] = issue || ({
     ready: ["采集正常", ""],
     waiting_for_turn: ["等待真实回合", "下一个已完成的 Codex 桌面回合用于验证采集。"],
     waiting_for_check: ["等待采集检查", ""],
@@ -496,19 +694,68 @@ function captureHealth(capture) {
   }
   if (capture.last_verified_at) detail.push("最近验证 " + formatTime(capture.last_verified_at));
   if (capture.checked_at) detail.push("上次检查 " + formatTime(capture.checked_at));
-  return {label, detail: detail.filter(Boolean).join(" · "),
+  return {label: text, detail: detail.filter(Boolean).join(" · "), issue: Boolean(capture.issue),
     tone: capture.state === "ready" ? "ok" : capture.issue || capture.state === "unavailable" ? "warn" : "muted"};
 }
 
+// --- Navigation & URL state ---
+function readLocation() {
+  const params = new URLSearchParams((globalThis.location?.hash || "").replace(/^#/, ""));
+  if (TABS.includes(params.get("tab"))) state.tab = params.get("tab");
+  if (params.get("view") === "turns") state.subview = "turns";
+  if (TIMELINE_KINDS.includes(params.get("kind"))) state.kind = params.get("kind");
+  if (params.get("project")) state.project = params.get("project");
+}
+
+function writeLocation() {
+  if (!globalThis.history?.replaceState || !globalThis.location) return;
+  const params = new URLSearchParams();
+  if (state.tab !== "process") params.set("tab", state.tab);
+  if (state.subview !== "timeline") params.set("view", state.subview);
+  if (state.kind !== "all") params.set("kind", state.kind);
+  if (state.project) params.set("project", state.project);
+  const text = params.toString();
+  history.replaceState(null, "", text ? "#" + text : location.pathname + location.search);
+}
+
+function applyNavigation() {
+  document.querySelectorAll("button.tab").forEach(button => {
+    const active = button.dataset.tab === state.tab;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+    button.tabIndex = active ? 0 : -1;
+  });
+  for (const name of TABS) byId("view-" + name).hidden = name !== state.tab;
+  document.querySelectorAll("[data-subview]").forEach(b => b.classList.toggle("active", b.dataset.subview === state.subview));
+  byId("timeline-list").hidden = state.subview !== "timeline";
+  byId("turns-list").hidden = state.subview !== "turns";
+  byId("kind-filters").hidden = state.subview !== "timeline";
+  byId("load-more-btn").hidden = state.subview !== "timeline" || !state.nextBefore;
+  document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("active", b.dataset.kind === state.kind));
+  document.querySelectorAll("[data-retry-filter]").forEach(b => b.classList.toggle("active", b.dataset.retryFilter === state.retryFilter));
+  writeLocation();
+}
+
+function navigate(target) {
+  if (target.tab) state.tab = target.tab;
+  if (target.subview) state.subview = target.subview;
+  if (target.kind) state.kind = target.kind;
+  if (target.retryFilter) state.retryFilter = target.retryFilter;
+  applyNavigation();
+  if (target.retryFilter && state.overview) renderRetriesAndHealth(state.overview);
+  loadPanel();
+}
+
+// --- Header, attention bar & pipeline ---
 function renderHeader(ov) {
   const worker = ov.runtime?.worker || {};
   const wb = byId("worker-badge");
   if (worker.online) {
     wb.textContent = "后台在线 · " + (worker.state || "idle");
-    wb.className = "pill ok";
+    wb.className = "pill ok status-chip";
   } else {
     wb.textContent = "后台离线（只读历史）";
-    wb.className = "pill warn";
+    wb.className = "pill warn status-chip";
   }
   const capture = captureHealth(ov.runtime?.codex_capture);
   const cb = byId("capture-badge");
@@ -516,35 +763,65 @@ function renderHeader(ov) {
   if (capture) {
     cb.textContent = capture.label;
     cb.title = capture.detail;
-    cb.className = "pill " + capture.tone;
+    cb.className = "pill status-chip " + capture.tone;
   }
   const model = ov.runtime?.model || {};
-  const mb = byId("model-badge");
-  mb.textContent = model.active_model ? ("复盘模型：" + model.active_model + (model.effort ? " (" + model.effort + ")" : "")) : "复盘模型：默认";
+  byId("model-badge").textContent = model.active_model ? ("复盘模型 " + model.active_model + (model.effort ? " · " + model.effort : "")) : "复盘模型：默认";
+  byId("model-badge").className = "pill";
 
   const select = byId("project-select");
-  const previous = state.project;
-  select.replaceChildren(el("option", "全部项目（" + (ov.projects?.length || 0) + "）"));
+  const projects = ov.projects || [];
+  const scratch = projects.filter(proj => isScratchProject(proj.path));
+  select.replaceChildren(el("option", "全部项目（" + (projects.length - scratch.length) + " 个" + (scratch.length ? " · 另有 " + scratch.length + " 个临时目录" : "") + "）"));
   select.firstChild.value = "";
-  for (const proj of ov.projects || []) {
-    const label = proj.name + (proj.pending_total ? " · 待审 " + proj.pending_total : "") + " (" + proj.review_count + " 轮)";
-    const opt = el("option", label);
+  const scratchGroup = el("optgroup");
+  scratchGroup.label = "临时与验收目录";
+  for (const proj of projects) {
+    const text = proj.name + (proj.pending_total ? " · 待审 " + proj.pending_total : "") + (proj.open_retry_count ? " · 重试 " + proj.open_retry_count : "") + "（" + proj.review_count + " 轮）";
+    const opt = el("option", text);
     opt.value = proj.path;
-    select.append(opt);
+    opt.title = proj.path;
+    (isScratchProject(proj.path) ? scratchGroup : select).append(opt);
   }
-  select.value = previous;
+  if (scratch.length) select.append(scratchGroup);
+  select.value = state.project;
 
-  const appBadge = byId("tab-approvals-badge");
   const pendingTotal = ov.counts?.pending_total || 0;
+  const appBadge = byId("tab-approvals-badge");
   appBadge.textContent = String(pendingTotal);
   appBadge.hidden = pendingTotal === 0;
-
-  const retryBadge = byId("tab-retries-badge");
   const openRetries = ov.counts?.open_retries || 0;
+  const retryBadge = byId("tab-retries-badge");
   retryBadge.textContent = String(openRetries);
   retryBadge.hidden = openRetries === 0;
 
+  renderAttention(ov, capture);
   byId("updated-at").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", {hour12: false});
+}
+
+function renderAttention(ov, capture) {
+  const c = ov.counts || {};
+  const items = [];
+  if (ov.runtime?.worker && !ov.runtime.worker.online) items.push(["err", "学习后台离线，新回合不会被复盘", "查看运行状态", {tab: "reports"}]);
+  if (capture?.issue) items.push(["warn", capture.label, capture.detail ? "查看说明" : "查看运行状态", {tab: "reports"}]);
+  if (c.pending_total) items.push(["warn", c.pending_total + " 项待审批（记忆 " + (c.pending_memory || 0) + " · 共享 " + (c.pending_publication || 0) + "）", "去审批", {tab: "approvals"}]);
+  if (c.open_retries) items.push(["warn", c.open_retries + " 条复盘重试待处理", "去处理", {tab: "reports", retryFilter: "open"}]);
+  if (c.reviews_failed_7d) items.push(["err", "近 7 天 " + c.reviews_failed_7d + " 轮复盘失败", "查看复盘", {tab: "process", subview: "timeline", kind: "review"}]);
+  if (c.rollbacks) items.push(["info", c.rollbacks + " 个自动共享版本仍可撤回", "去核对", {tab: "approvals"}]);
+  const bar = byId("attention-bar");
+  if (!items.length) {
+    const calm = el("div", "无待审批、无待处理重试，自进化链路运行正常", "attn ok pill");
+    bar.replaceChildren(calm);
+    return;
+  }
+  bar.replaceChildren(...items.map(([tone, text, action, target]) => {
+    const button = el("button", undefined, "attn " + tone);
+    button.type = "button";
+    button.append(el("span", text), el("span", action + " →", "go"));
+    if (tone === "warn" && capture?.issue && text === capture.label) button.title = capture.detail;
+    button.onclick = () => navigate(target);
+    return button;
+  }));
 }
 
 function renderPipeline(ov) {
@@ -552,86 +829,119 @@ function renderPipeline(ov) {
   const c = ov.counts || {};
   const appsTotal = Object.values(p.applications || {}).reduce((a, b) => a + b, 0);
   const stages = [
-    ["01 采集", "Hook 事件采集", String(p.total_turns ?? 0) + " 回合", "待消费事件 " + (p.pending_events ?? 0) + " · 进行中 " + (p.incomplete_turns ?? 0)],
-    ["02 复盘", "Hermes 后台复盘", String(c.reviews_7d ?? 0) + " 轮 / 7天", "累计 " + (c.reviews_total ?? 0) + " 轮 · 排队 " + (p.queued_reviews ?? 0)],
-    ["03 写入", "知识变更生效", String(c.applied_changes_7d ?? 0) + " 项 / 7天", "累计 " + (c.applied_changes_total ?? 0) + " 项 · 失败 " + (c.reviews_failed_7d ?? 0)],
-    ["04 审批", "人工审核与共享", String(c.pending_total ?? 0) + " 项待审", "记忆 " + (c.pending_memory ?? 0) + " · 共享 " + (c.pending_publication ?? 0) + " · 可撤回 " + (c.rollbacks ?? 0)],
-    ["05 召回", "跨项目共享与复用", String(c.published_skills ?? 0) + " 项共享技能", "已记录应用证据 " + appsTotal + " 次"],
+    ["01 采集", "Hook 事件采集", p.total_turns ?? 0, "回合", ["待消费 " + (p.pending_events ?? 0), ...(p.running_turns == null ? [] : ["运行中 " + p.running_turns]), "结果未判定 " + (p.incomplete_turns ?? 0)], {tab: "process", subview: "turns"}, "查看实时回合追踪"],
+    ["02 复盘", "Hermes 后台复盘", c.reviews_7d ?? 0, "轮 / 7天", ["累计 " + (c.reviews_total ?? 0), "排队 " + (p.queued_reviews ?? 0)], {tab: "process", subview: "timeline", kind: "review"}, "只看复盘记录"],
+    ["03 写入", "知识变更生效", c.applied_changes_7d ?? 0, "项 / 7天", ["累计 " + (c.applied_changes_total ?? 0), ["失败 " + (c.reviews_failed_7d ?? 0), c.reviews_failed_7d > 0]], {tab: "process", subview: "timeline", kind: "review"}, "只看复盘记录"],
+    ["04 审批", "人工审核与共享", c.pending_total ?? 0, "项待审", ["记忆 " + (c.pending_memory ?? 0), "共享 " + (c.pending_publication ?? 0), "可撤回 " + (c.rollbacks ?? 0)], {tab: "approvals"}, "前往审批与撤回"],
+    ["05 召回", "跨项目共享与复用", c.published_skills ?? 0, "项共享技能", ["应用证据 " + appsTotal], {tab: "knowledge"}, "前往知识资产"],
   ];
-  const strip = byId("pipeline-strip");
-  strip.replaceChildren(...stages.map(([num, title, val, sub]) => {
-    const box = el("div", undefined, "stage-box");
-    box.append(el("div", num, "stage-num"), el("div", title, "stage-title"), el("div", val, "stage-val"), el("div", sub, "stage-sub"));
+  byId("pipeline-strip").replaceChildren(...stages.map(([num, title, value, unit, subs, target, hint]) => {
+    const box = el("button", undefined, "stage");
+    box.type = "button";
+    box.title = hint;
+    const val = el("div", String(value), "stage-val");
+    val.append(el("small", unit));
+    const sub = el("div", undefined, "stage-sub");
+    subs.forEach((part, idx) => {
+      if (idx) sub.append(el("span", " · "));
+      sub.append(Array.isArray(part) ? el("span", part[0], part[1] ? "bad" : "") : el("span", part));
+    });
+    box.append(el("div", num, "stage-num"), el("div", title, "stage-title"), val, sub);
+    box.onclick = () => navigate(target);
     return box;
   }));
 }
 
-// --- Process Tab ---
-function renderTimelineItem(item) {
-  const card = el("article", undefined, "card");
-  const head = el("div", undefined, "between");
+// --- Process: timeline ---
+const compactKinds = {
+  "publication.applied": ["技能已跨项目共享", "info"],
+  "publication.pending": ["共享候选待检查", "warn"],
+  "skill.loaded": ["技能被召回加载", "info"],
+  "review.retry_scheduled": ["已安排复盘重试", "warn"],
+  "update.notice": ["运行时更新", ""],
+};
+
+function itemKey(item) {
+  return String(item.id ?? item.seq);
+}
+
+function renderReviewEntry(item) {
+  const tone = item.run_status === "completed" ? "ok" : item.run_status === "failed" ? "err" : "warn";
+  const card = el("article", undefined, "entry card " + tone);
+  const head = el("div", undefined, "entry-head");
   const left = el("div", undefined, "row");
   left.append(el("span", item.project_name || "全局", "pill accent"));
-  if (item.kind === "review.finished") {
-    const tone = item.run_status === "completed" ? "ok" : item.run_status === "failed" ? "err" : "warn";
-    left.append(el("span", "复盘 · " + (statusLabels[item.run_status] || item.run_status), "pill " + tone));
-    if (item.reason) left.append(el("span", reasonLabels[item.reason] || item.reason, "pill"));
-    if (item.executor) left.append(el("span", item.executor, "pill"));
-  } else if (item.kind === "publication.applied") {
-    left.append(el("span", "技能已跨项目共享", "pill ok"));
-  } else if (item.kind === "publication.pending") {
-    left.append(el("span", "共享候选待检查", "pill warn"));
-  } else if (item.kind === "review.retry_scheduled") {
-    left.append(el("span", "已安排重试", "pill warn"));
-  } else if (item.kind === "update.notice") {
-    left.append(el("span", "运行时更新 · " + (item.update_state || ""), "pill"));
-  } else {
-    left.append(el("span", item.kind, "pill"));
-  }
-  head.append(left, el("span", formatTime(item.finished_at || item.created), "muted"));
+  left.append(el("span", "复盘 · " + label(statusLabels, item.run_status), "pill " + tone));
+  if (item.reason) left.append(el("span", label(reasonLabels, item.reason), "pill"));
+  if (item.uncertain) left.append(el("span", "结果待核对", "pill warn"));
+  if (item.no_change) left.append(el("span", "无知识变更", "pill"));
+  if (item.executor) left.append(el("span", item.executor, "muted small-text"));
+  head.append(left, timeLabel(item.finished_at || item.created));
   card.append(head);
 
-  if (item.kind === "review.finished") {
-    if (item.summary) {
-      card.append(el("div", item.summary, "summary-box"));
-    } else if (item.message) {
-      card.append(el("p", item.message));
-    }
-    const st = item.stages || {};
-    const strip = el("div", undefined, "mini-stages");
-    strip.append(
-      el("span", "① 触发：" + (reasonLabels[st.trigger?.reason] || st.trigger?.reason || "后台") + (st.trigger?.turns ? " (" + st.trigger.turns + " 回合)" : ""), "mini-stage"),
-      el("span", "② 复盘：" + (st.review?.model || "默认模型") + (st.review?.duration_seconds != null ? " · " + st.review.duration_seconds + "s" : "") + (st.review?.api_calls ? " · " + st.review.api_calls + " 次调用" : ""), "mini-stage"),
-      el("span", "③ 写入：生效 " + (st.write?.applied || 0) + " / 待审 " + (st.write?.staged || 0) + (st.write?.refused ? " / 拒绝 " + st.write.refused : ""), "mini-stage"),
-    );
-    if (st.publication?.length) {
-      strip.append(el("span", "④ 共享：" + st.publication.map(p => p.name + " (" + (skillStateLabels[p.state] || p.state) + ")").join("、"), "mini-stage"));
-      strip.append(el("span", "⑤ 召回应用：" + (st.recall?.applications || 0) + " 次", "mini-stage"));
-    }
-    card.append(strip);
+  if (item.summary) card.append(el("div", item.summary, "summary"));
+  else if (item.message) card.append(el("p", item.message, "summary"));
 
-    const entities = el("div", undefined, "entity-list");
-    for (const name of item.applied_entities || []) entities.append(el("span", "生效 " + name, "pill ok"));
-    for (const name of item.staged_entities || []) entities.append(el("span", "待审 " + name, "pill warn"));
-    if (item.refused_count) entities.append(el("span", "拒绝 " + item.refused_count + " 次操作", "pill err"));
-    if (item.usage?.input_tokens || item.usage?.output_tokens) {
-      entities.append(el("span", "Token " + (item.usage.input_tokens || 0) + " / " + (item.usage.output_tokens || 0)
-        + (item.usage.cache_read_tokens ? " · 缓存 " + item.usage.cache_read_tokens : ""), "pill"));
-    }
-    if (entities.children.length) card.append(entities);
-    for (const err of item.refused_reasons || []) card.append(el("p", "被拒绝原因：" + err, "muted"));
-    if (item.error) card.append(el("p", "错误：" + item.error, "pill err"));
-  } else {
-    card.append(el("p", item.message || item.skill || item.kind));
-    if (item.reason) card.append(el("p", "说明：" + item.reason, "muted"));
+  const st = item.stages || {};
+  const steps = [
+    ["① 触发", label(reasonLabels, st.trigger?.reason || "后台") + (st.trigger?.turns ? " · " + st.trigger.turns + " 回合" : "")],
+    ["② 复盘", (st.review?.model || "默认模型") + (st.review?.duration_seconds != null ? " · " + st.review.duration_seconds + "s" : "") + (st.review?.api_calls ? " · " + st.review.api_calls + " 次调用" : "")],
+    ["③ 写入", "生效 " + (st.write?.applied || 0) + " / 待审 " + (st.write?.staged || 0) + (st.write?.refused ? " / 拒绝 " + st.write.refused : "")],
+  ];
+  if (st.publication?.length) {
+    steps.push(["④ 共享", st.publication.map(p => p.name + "（" + label(skillStateLabels, p.state) + "）").join("、")]);
+    steps.push(["⑤ 召回", (st.recall?.applications || 0) + " 次应用"]);
   }
+  const flow = el("div", undefined, "flow");
+  steps.forEach(([name, text], idx) => {
+    if (idx) flow.append(el("span", "→", "arrow"));
+    const step = el("span", undefined, "step");
+    step.append(el("b", name), el("span", text));
+    flow.append(step);
+  });
+  card.append(flow);
 
+  const entities = el("div", undefined, "row");
+  for (const name of item.applied_entities || []) entities.append(el("span", "生效 " + name, "pill ok"));
+  for (const name of item.staged_entities || []) entities.append(el("span", "待审 " + name, "pill warn"));
+  if (item.refused_count) entities.append(el("span", "拒绝 " + item.refused_count + " 次操作", "pill err"));
+  if (item.usage?.input_tokens || item.usage?.output_tokens) {
+    entities.append(el("span", "Token " + (item.usage.input_tokens || 0).toLocaleString() + " / " + (item.usage.output_tokens || 0).toLocaleString()
+      + (item.usage.cache_read_tokens ? " · 缓存 " + item.usage.cache_read_tokens.toLocaleString() : ""), "muted small-text"));
+  }
+  if (entities.children.length) card.append(entities);
+  for (const reason of item.refused_reasons || []) card.append(el("p", "被拒绝原因：" + reason, "muted small-text"));
+  if (item.error) card.append(el("p", "错误：" + item.error, "pill err"));
   if (item.receipt) {
-    const details = el("details");
-    details.append(el("summary", "查看完整执行回执"), el("pre", item.receipt));
+    const details = disclosure("receipt:" + itemKey(item), "查看完整执行回执");
+    details.append(el("pre", item.receipt));
     card.append(details);
   }
   return card;
+}
+
+function renderCompactEntry(item) {
+  const [title, tone] = compactKinds[item.kind] || [item.kind, ""];
+  const entry = el("article", undefined, "entry compact " + tone);
+  const head = el("div", undefined, "compact-head");
+  const main = el("div", undefined, "grow");
+  const heading = item.kind === "update.notice" ? title + (item.update_state ? " · " + label(updateStateLabels, item.update_state) : "") : title;
+  main.append(el("strong", heading));
+  const subject = item.skill || item.message;
+  if (subject) main.append(el("span", " · " + subject));
+  head.append(main);
+  if (item.project_name && item.project_name !== "全局") head.append(el("span", item.project_name, "pill accent"));
+  head.append(timeLabel(item.created));
+  entry.append(head);
+  if (item.skill && item.message && !item.message.includes(item.skill)) entry.append(el("div", item.message, "muted small-text"));
+  if (item.reason) entry.append(el("div", "说明：" + item.reason, "muted small-text"));
+  if (item.error) entry.append(el("div", "错误：" + item.error, "muted small-text"));
+  if (item.receipt) {
+    const details = disclosure("receipt:" + itemKey(item), "回执");
+    details.append(el("pre", item.receipt));
+    entry.append(details);
+  }
+  return entry;
 }
 
 function renderTimeline() {
@@ -639,230 +949,355 @@ function renderTimeline() {
   if (!state.timeline.length) {
     list.replaceChildren(el("div", "当前筛选条件下暂无自进化记录。", "empty card"));
   } else {
-    list.replaceChildren(...state.timeline.map(renderTimelineItem));
+    list.replaceChildren(...state.timeline.map(item => item.kind === "review.finished" ? renderReviewEntry(item) : renderCompactEntry(item)));
   }
   byId("load-more-btn").hidden = !state.nextBefore || state.subview !== "timeline";
 }
 
-function renderTurns() {
+// --- Process: live turns ---
+function renderTurns(turns, codexSkillHints) {
   const container = byId("turns-list");
-  if (!state.turns.length) {
+  if (!turns.length) {
     container.replaceChildren(el("div", "当前筛选条件下暂无已采集回合。", "empty card"));
     return;
   }
   const card = el("div", undefined, "card");
-  const table = el("table", undefined, "table");
+  const wrap = el("div", undefined, "table-wrap");
+  const table = el("table", undefined, "table wide");
+  const colgroup = el("colgroup");
+  for (const width of ["20%", "18%", "20%", "18%", "24%"]) { const col = el("col"); col.style.width = width; colgroup.append(col); }
   const thead = el("thead");
   const tr = el("tr");
-  ["时间 / 项目", "来源", "采集与消费", "复盘进度", "召回与应用"].forEach(h => tr.append(el("th", h)));
+  ["时间 / 项目", "来源", "采集与消费", "复盘进度"].forEach(h => tr.append(el("th", h)));
+  const recallHeader = el("th", "召回与应用");
+  if (codexSkillHints === false) {
+    recallHeader.append(el("div", "Hook 技能提示已关闭", "turn-hook-status"));
+  }
+  tr.append(recallHeader);
   thead.append(tr);
   const tbody = el("tbody");
-  for (const t of state.turns) {
+  for (const t of turns) {
     const row = el("tr");
     const c1 = el("td");
-    c1.append(el("div", (t.source?.project || "").split("/").pop() || "全局"), el("div", formatTime(t.capture?.first_at), "muted"));
+    c1.append(el("div", (t.source?.project || "").split("/").pop() || "全局"), el("div", formatTime(t.capture?.first_at), "muted small-text"));
     const c2 = el("td");
-    c2.append(el("div", t.source?.executor || "Codex App"), el("div", (t.source?.chat || "").slice(0, 12) + " / " + (t.source?.turn || "").slice(0, 10), "muted"));
+    const chatId = el("div", "对话 ", "muted small-text");
+    chatId.append(idLabel(t.source?.chat));
+    const turnId = el("div", "回合 ", "muted small-text");
+    turnId.append(idLabel(t.source?.turn));
+    c2.append(el("div", t.source?.executor || "Codex App"), chatId, turnId);
     const c3 = el("td");
-    c3.append(el("span", (t.consumption?.state === "consumed" ? "已消费" : "待消费") + " · " + (t.capture?.events || 0) + " 事件", "pill " + (t.consumption?.state === "consumed" ? "ok" : "warn")));
-    if (t.execution?.turn_status) c3.append(el("div", "终态：" + t.execution.turn_status, "muted"));
+    const consumed = t.consumption?.state === "consumed";
+    c3.append(el("span", (consumed ? "已消费" : "待消费") + " · " + (t.capture?.events || 0) + " 事件", "pill " + (consumed ? "ok" : "warn")));
+    if (!consumed && t.consumption?.backlog_seconds > 60) c3.append(el("div", "积压 " + Math.round(t.consumption.backlog_seconds / 60) + " 分钟", "muted small-text"));
+    if (t.execution?.turn_status) c3.append(el("div", "终态：" + t.execution.turn_status, "muted small-text"));
     const c4 = el("td");
     const revState = t.review?.state || "unknown";
-    const revTone = revState === "completed" ? "ok" : (revState === "failed" || revState === "blocked") ? "err" : "accent";
-    c4.append(el("span", revState, "pill " + revTone));
-    if (t.review?.writes) {
-      c4.append(el("div", "生效 " + (t.review.writes.applied || 0) + " · 待审 " + (t.review.writes.staged || 0), "muted"));
-    }
+    const revTone = revState === "completed" ? "ok" : (revState === "failed" || revState === "blocked") ? "err" : revState === "not_observed" ? "" : "accent";
+    c4.append(el("span", label(turnReviewLabels, revState), "pill " + revTone));
+    if (t.review?.writes) c4.append(el("div", "生效 " + (t.review.writes.applied || 0) + " · 待审 " + (t.review.writes.staged || 0), "muted small-text"));
     const c5 = el("td");
-    const offered = t.recall?.offered_skills || t.recall?.recommended_skills || [];
-    const delivered = t.recall?.body_deliveries || [];
-    const apps = t.recall?.application_evidence || [];
-    c5.append(el("div", offered.length ? "推荐：" + offered.slice(0, 3).join("、") : "无技能推荐", "muted"));
-    if (delivered.length || apps.length) {
-      c5.append(el("div", "加载 " + delivered.length + " · 应用证据 " + apps.length, "pill ok"));
+    const recalledSkills = new Set((t.recall?.mcp_recommendations ?? []).flatMap(result =>
+      (result.skills ?? []).map(skill => skill.name)
+    ));
+    if (recalledSkills.size) {
+      c5.append(el("div", "MCP 召回 " + [...recalledSkills].join("、"), "turn-recall-names"));
     }
+    const deliveries = t.recall?.body_deliveries?.length ?? 0;
+    const applications = t.recall?.application_evidence?.length ?? 0;
+    const receipts = [];
+    if (deliveries) receipts.push("加载 " + deliveries);
+    if (applications) receipts.push("应用证据 " + applications);
+    if (receipts.length) c5.append(el("span", receipts.join(" · "), "pill"));
     row.append(c1, c2, c3, c4, c5);
     tbody.append(row);
   }
-  table.append(thead, tbody);
-  card.append(table);
+  table.append(colgroup, thead, tbody);
+  wrap.append(table);
+  card.append(wrap);
   container.replaceChildren(card);
 }
 
-// --- Approvals Tab ---
+// --- Approvals ---
+const opinionDrafts = new Map();
+const fileDiffCache = new Map();
+let replyRefresh;
+
+function appendDiscussion(container, entries = []) {
+  for (const entry of entries) {
+    const who = entry.action === "approve_generic" ? "你的批准意见" : entry.action === "keep_project" ? "你的保留意见" : "你";
+    container.append(el("strong", who + " · " + entry.version.slice(0, 10)), el("p", entry.comment, "exchange"));
+    if (entry.answer) container.append(el("strong", "Hermes"), el("p", entry.answer, "exchange"));
+    else if (entry.state === "queued") container.append(el("p", "Hermes 正在准备答复…", "muted"));
+    else if (entry.state === "failed") container.append(el("p", "暂时无法答复，意见已保存，可再次发送。", "muted"));
+  }
+}
+
+function awaitingReply(data) {
+  return (data?.groups || []).some(group => {
+    const pub = group.publication || {};
+    return [...(pub.candidates || []), ...(pub.decisions || [])].some(item => (item.discussion || []).some(entry => entry.state === "queued"));
+  });
+}
+
+function scheduleReplyRefresh(data) {
+  clearTimeout(replyRefresh);
+  if (awaitingReply(data)) replyRefresh = setTimeout(() => {
+    if (!document.hidden && state.tab === "approvals") loadPanel({force: true});
+  }, 4000);
+}
+
+function renderFileDiff(body, fileData) {
+  if (fileData.previous_unavailable) {
+    body.replaceChildren(el("p", "已共享版本的文件不可用，仅展示待审正文。", "muted"), el("pre", fileData.after || ""));
+  } else {
+    body.replaceChildren(renderDiff(fileData.before, fileData.after, ["已共享版本", "待审版本"], "无文件", "空文件"));
+  }
+}
+
+function renderMemoryProposal(group, memory, p) {
+  const item = el("div", undefined, "subcard");
+  const top = el("div", undefined, "between");
+  const meta = el("div", undefined, "row");
+  meta.append(el("strong", p.summary || "记忆提案 " + p.id), el("span", label(proposalStateLabels, p.state), "pill " + (p.state === "pending" ? "warn" : "")));
+  const when = el("span", "ID " + p.id + " · " + formatTime(p.created_at), "muted small-text");
+  top.append(meta, when);
+  item.append(top);
+  if (p.reason) item.append(el("p", p.reason, "muted"));
+  (p.operations || []).forEach((op, idx) => {
+    item.append(el("div", label(memoryActionLabels, op.action), "muted small-text"));
+    item.append(renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容", "memdiff:" + p.id + ":" + idx));
+  });
+  const btns = el("div", undefined, "row");
+  const approve = el("button", "批准此修改", "primary");
+  approve.disabled = !p.can_approve;
+  if (!p.can_approve) approve.title = label(proposalStateLabels, p.state) + "，不能直接批准";
+  approve.onclick = async () => {
+    if (!confirm("确认批准提案 " + p.id + " 并写入项目记忆？")) return;
+    await runAction({action: "memory_approve", project: group.project, id: p.id, revision: p.revision}, "已提交批准决定", null, approve);
+  };
+  const reject = el("button", "丢弃提案", "danger");
+  reject.disabled = !p.can_reject;
+  reject.onclick = async () => {
+    if (!confirm("确认丢弃提案 " + p.id + "？")) return;
+    await runAction({action: "memory_reject", project: group.project, id: p.id, revision: p.revision}, "已丢弃该提案", null, reject);
+  };
+  btns.append(approve, reject);
+  item.append(btns);
+  return item;
+}
+
+function renderCandidate(group, c, focus) {
+  const item = el("div", undefined, "subcard");
+  const top = el("div", undefined, "between");
+  top.append(el("strong", c.name), idLabel(c.version, "pill accent mono"));
+  item.append(top);
+  if (c.reason) item.append(el("p", c.reason, "muted"));
+  for (const res of c.resources || []) {
+    const cacheKey = JSON.stringify([group.project, c.name, c.revision, res.path]);
+    const body = el("div", "正在加载文件差异…", "muted");
+    let loading = false;
+    const load = async () => {
+      if (fileDiffCache.has(cacheKey)) { renderFileDiff(body, fileDiffCache.get(cacheKey)); return; }
+      if (loading) return;
+      loading = true;
+      try {
+        const qs = new URLSearchParams({project: group.project, name: c.name, revision: c.revision, file: res.path});
+        const fileData = await apiGet("/api/publication-file?" + qs.toString());
+        fileDiffCache.set(cacheKey, fileData);
+        renderFileDiff(body, fileData);
+      } catch (err) {
+        body.textContent = "加载文件差异失败：" + err.message;
+      } finally {
+        loading = false;
+      }
+    };
+    const panel = disclosure("file:" + cacheKey, res.path + "（" + res.change + "）", "", load);
+    panel.append(body);
+    item.append(panel);
+  }
+  appendDiscussion(item, c.discussion);
+  const key = JSON.stringify([group.project, c.name, c.revision]);
+  const input = el("textarea");
+  input.rows = 2;
+  input.maxLength = 2000;
+  input.dataset.opinion = key;
+  input.placeholder = "提问、补充条件，或请 Hermes 给出修订建议";
+  input.value = opinionDrafts.get(key)?.text || "";
+  if (focus.key === key) focus.target = input;
+  input.oninput = () => opinionDrafts.set(key, {text: input.value, id: crypto.randomUUID()});
+  const btns = el("div", undefined, "row");
+  btns.style.marginTop = "10px";
+  const submit = async (action, message, button) => {
+    const text = input.value.trim();
+    if (action === "publication_comment" && !text) { input.focus(); return; }
+    const draft = opinionDrafts.get(key) || (text ? {text: input.value, id: crypto.randomUUID()} : null);
+    if (draft) opinionDrafts.set(key, draft);
+    const extra = text ? {comment: text, request_id: draft.id} : {};
+    if (await runAction({action, project: group.project, name: c.name, revision: c.revision, ...extra}, message, () => {
+      if (opinionDrafts.get(key) === draft) opinionDrafts.delete(key);
+    }, button)) input.value = opinionDrafts.get(key)?.text || "";
+  };
+  if (c.can_comment) {
+    const field = el("label", "审批意见", "opinion");
+    field.append(input);
+    item.append(field);
+    const send = el("button", "发送意见");
+    send.onclick = () => submit("publication_comment", "意见已保存，答复会显示在这张卡片中", send);
+    btns.append(send);
+  }
+  const shareBtn = el("button", "批准跨项目共享", "primary");
+  shareBtn.onclick = async () => {
+    if (!confirm("确认批准将技能 " + c.name + "（版本 " + shortId(c.version) + "）跨项目共享？")) return;
+    await submit("publication_approve", "已提交共享批准，等待后台发布检查", shareBtn);
+  };
+  const keepBtn = el("button", "保留在本项目");
+  keepBtn.onclick = async () => {
+    if (!confirm("确认将技能 " + c.name + " 保留在本项目内、不跨项目共享？")) return;
+    await submit("publication_keep", "已将候选保留在本项目", keepBtn);
+  };
+  btns.append(shareBtn, keepBtn);
+  item.append(btns);
+  return item;
+}
+
 function renderApprovals(data) {
   const policySelect = byId("policy-select");
   policySelect.disabled = !data.publication_policy_enabled;
   if (data.publication_policy) policySelect.value = data.publication_policy;
 
   const container = byId("approvals-container");
+  const focused = document.activeElement;
+  const focus = {key: focused?.dataset?.opinion, target: null};
   const groups = data.groups || [];
+  let pending = 0, rollbacks = 0;
+  for (const group of groups) {
+    pending += (group.memory?.proposals?.length || 0) + (group.publication?.candidates?.length || 0);
+    rollbacks += group.publication?.rollbacks?.length || 0;
+  }
+  byId("approvals-summary").textContent = groups.length
+    ? "待审 " + pending + " 项 · 可撤回 " + rollbacks + " 项 · 涉及 " + groups.length + " 个项目。所有决定均校验当前显示版本，需确认后提交。"
+    : "所有决定均校验当前显示版本（revision），需明确确认后提交。";
+  scheduleReplyRefresh(data);
   if (!groups.length) {
     container.replaceChildren(el("div", "当前没有待审批项目，也没有可撤回的自动共享版本。", "empty card"));
     return;
   }
   const fragments = [];
-  for (const group of groups) {
+  const ordered = [...groups].sort((a, b) => Number(isScratchProject(a.project)) - Number(isScratchProject(b.project)));
+  for (const group of ordered) {
     const card = el("section", undefined, "card");
-    const header = el("div", undefined, "between");
+    const header = el("div", undefined, "card-head");
     const titleBox = el("div");
-    titleBox.append(el("h2", group.name), el("div", group.project, "muted"));
+    const title = el("h2", group.name);
+    if (isScratchProject(group.project)) {
+      const tag = el("span", "临时/验收目录", "pill warn");
+      tag.title = "该目录来自验收或临时任务；其中的共享版本仍对其他项目生效，撤回会影响共享技能库";
+      tag.style.marginLeft = "8px";
+      title.append(tag);
+    }
+    titleBox.append(title, el("div", group.project, "muted small-text"));
     const memory = group.memory || {proposals: [], decisions: []};
     const pub = group.publication || {candidates: [], decisions: [], rollbacks: []};
-    const prunable = (memory.proposals || []).filter(p => ["duplicate", "stale", "already_applied"].includes(p.state));
+    const proposals = memory.proposals || [];
+    const candidates = pub.candidates || [];
+    const prunable = proposals.filter(p => ["duplicate", "stale", "already_applied"].includes(p.state));
     const actions = el("div", undefined, "row");
     if (prunable.length) {
       const pruneBtn = el("button", "清理 " + prunable.length + " 项重复/过期提案");
       pruneBtn.onclick = async () => {
         if (!confirm("确认清理项目 " + group.name + " 中的 " + prunable.length + " 项重复或过期提案？")) return;
-        await runAction({action: "memory_prune", project: group.project, revision: memory.review_revision}, "已清理重复或过期提案");
+        await runAction({action: "memory_prune", project: group.project, revision: memory.review_revision}, "已清理重复或过期提案", null, pruneBtn);
       };
       actions.append(pruneBtn);
     }
     header.append(titleBox, actions);
     card.append(header);
 
-    // Memory proposals
-    card.append(el("h3", "记忆待审（" + (memory.proposals?.length || 0) + "）"));
-    if (!memory.proposals?.length) {
-      card.append(el("p", "当前无待审记忆提案。", "muted"));
-    } else {
-      for (const p of memory.proposals) {
-        const item = el("div", undefined, "card");
-        item.style.background = "var(--surface-alt)";
-        const top = el("div", undefined, "between");
-        const meta = el("div", undefined, "row");
-        meta.append(el("strong", p.summary || "记忆提案 " + p.id), el("span", proposalStateLabels[p.state] || p.state, "pill " + (p.state === "pending" ? "warn" : "")));
-        top.append(meta, el("span", "ID " + p.id + " · " + formatTime(p.created_at), "muted"));
-        item.append(top);
-        if (p.reason) item.append(el("p", p.reason, "muted"));
-        for (const op of p.operations || []) {
-          item.append(el("div", memoryActionLabels[op.action] || op.action, "muted"));
-          item.append(renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容"));
-        }
-        const btns = el("div", undefined, "row");
-        const approve = el("button", "批准此修改", "primary");
-        approve.disabled = !p.can_approve;
-        approve.onclick = async () => {
-          if (!confirm("确认批准提案 " + p.id + " 并写入项目记忆？")) return;
-          await runAction({action: "memory_approve", project: group.project, id: p.id, revision: p.revision}, "已提交批准决定");
-        };
-        const reject = el("button", "丢弃提案", "danger");
-        reject.disabled = !p.can_reject;
-        reject.onclick = async () => {
-          if (!confirm("确认丢弃提案 " + p.id + "？")) return;
-          await runAction({action: "memory_reject", project: group.project, id: p.id, revision: p.revision}, "已丢弃该提案");
-        };
-        btns.append(approve, reject);
-        item.append(btns);
-        card.append(item);
-      }
+    if (proposals.length) {
+      card.append(el("h3", "记忆待审（" + proposals.length + "）", "section-title"));
+      for (const p of proposals) card.append(renderMemoryProposal(group, memory, p));
     }
-
-    // Publication candidates
-    card.append(el("h3", "通用技能待审（" + (pub.candidates?.length || 0) + "）"));
-    if (!pub.candidates?.length) {
-      card.append(el("p", "当前无待审跨项目共享候选。", "muted"));
-    } else {
-      for (const c of pub.candidates) {
-        const item = el("div", undefined, "card");
-        item.style.background = "var(--surface-alt)";
-        const top = el("div", undefined, "between");
-        top.append(el("strong", c.name), el("span", "版本 " + c.version, "pill accent"));
-        item.append(top);
-        if (c.reason) item.append(el("p", c.reason, "muted"));
-        for (const res of c.resources || []) {
-          const panel = el("details");
-          const body = el("div", "展开以加载文件差异…", "muted");
-          let loaded = false;
-          panel.append(el("summary", res.path + "（" + res.change + "）"), body);
-          panel.ontoggle = async () => {
-            if (!panel.open || loaded) return;
-            try {
-              const qs = new URLSearchParams({project: group.project, name: c.name, revision: c.revision, file: res.path});
-              const fileData = await apiGet("/api/publication-file?" + qs.toString());
-              loaded = true;
-              if (fileData.previous_unavailable) {
-                body.replaceChildren(el("p", "已共享版本的文件不可用，仅展示待审正文。", "muted"), el("pre", fileData.after || ""));
-              } else {
-                body.replaceChildren(renderDiff(fileData.before, fileData.after, ["已共享版本", "待审版本"], "无文件", "空文件"));
-              }
-            } catch (err) {
-              body.textContent = "加载文件差异失败：" + err.message;
-            }
-          };
-          item.append(panel);
-        }
-        const btns = el("div", undefined, "row");
-        btns.style.marginTop = "10px";
-        const shareBtn = el("button", "批准跨项目共享", "primary");
-        shareBtn.onclick = async () => {
-          if (!confirm("确认批准将技能 " + c.name + "（版本 " + c.version + "）跨项目共享？")) return;
-          await runAction({action: "publication_approve", project: group.project, name: c.name, revision: c.revision}, "已提交共享批准，等待后台发布检查");
-        };
-        const keepBtn = el("button", "保留在本项目");
-        keepBtn.onclick = async () => {
-          if (!confirm("确认将技能 " + c.name + " 保留在本项目内、不跨项目共享？")) return;
-          await runAction({action: "publication_keep", project: group.project, name: c.name, revision: c.revision}, "已将候选保留在本项目");
-        };
-        btns.append(shareBtn, keepBtn);
-        item.append(btns);
-        card.append(item);
-      }
+    if (candidates.length) {
+      card.append(el("h3", "通用技能待审（" + candidates.length + "）", "section-title"));
+      for (const c of candidates) card.append(renderCandidate(group, c, focus));
     }
+    if (!proposals.length && !candidates.length) card.append(el("p", "该项目当前没有待审的记忆或共享候选。", "muted small-text"));
 
-    // Autonomous rollbacks
     if (pub.rollbacks?.length) {
-      card.append(el("h3", "可撤回的自动共享版本（" + pub.rollbacks.length + "）"));
+      card.append(el("h3", "可撤回的自动共享版本（" + pub.rollbacks.length + "）", "section-title"));
       for (const rb of pub.rollbacks) {
-        const row = el("div", undefined, "between");
-        row.style.padding = "8px 0";
-        row.style.borderTop = "1px solid var(--border)";
+        const row = el("div", undefined, "rollback-row");
         const info = el("div");
-        info.append(el("strong", rb.name + " · " + rb.version),
-          el("div", rb.previous_version ? "撤回后将恢复至 " + rb.previous_version : "撤回后将从跨项目目录移除（来源项目仍保留）", "muted"));
-        const btn = el("button", "撤回自动共享", "danger");
+        const name = el("div");
+        name.append(el("strong", rb.name + " "), idLabel(rb.version));
+        const note = el("div", undefined, "muted small-text");
+        if (rb.previous_version) note.append(el("span", "撤回后恢复至 "), idLabel(rb.previous_version));
+        else note.append(el("span", "撤回后将从跨项目目录移除（来源项目仍保留）"));
+        info.append(name, note);
+        const btn = el("button", "撤回自动共享", "danger small");
         btn.onclick = async () => {
-          if (!confirm("确认撤回技能 " + rb.name + " 的自动共享版本 " + rb.version + "？")) return;
-          await runAction({action: "publication_rollback", project: group.project, name: rb.name, revision: rb.revision}, "已撤回自动共享版本");
+          if (!confirm("确认撤回技能 " + rb.name + " 的自动共享版本 " + shortId(rb.version) + "？")) return;
+          await runAction({action: "publication_rollback", project: group.project, name: rb.name, revision: rb.revision}, "已撤回自动共享版本", null, btn);
         };
         row.append(info, btn);
         card.append(row);
       }
     }
 
-    // Recent decisions
     const recentMem = (memory.decisions || []).slice(-5).reverse();
     const recentPub = (pub.decisions || []).slice(0, 5);
     if (recentMem.length || recentPub.length) {
-      const det = el("details");
-      det.append(el("summary", "查看最近处理记录（记忆 " + recentMem.length + " · 共享 " + recentPub.length + "）"));
+      const det = disclosure("decisions:" + group.project, "最近处理记录（记忆 " + recentMem.length + " · 共享 " + recentPub.length + "）");
       for (const d of recentMem) {
-        det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + d.decision + " → " + d.state, "muted"));
+        det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + label(decisionLabels, d.decision) + " → " + label(decisionStateLabels, d.state), "muted small-text"));
       }
       for (const d of recentPub) {
-        det.append(el("p", formatTime(d.at) + " · 共享 " + d.name + " (" + d.version + ") → " + d.state + (d.reason ? " · " + d.reason : ""), "muted"));
+        det.append(el("p", formatTime(d.at) + " · 共享 " + d.name + "（" + shortId(d.version) + "）→ " + label(decisionStateLabels, d.state) + (d.reason ? " · " + d.reason : ""), "muted small-text"));
+        appendDiscussion(det, d.discussion);
       }
       card.append(det);
     }
     fragments.push(card);
   }
   container.replaceChildren(...fragments);
+  if (focus.target) { focus.target.focus({preventScroll: true}); focus.target.setSelectionRange(focused.selectionStart, focused.selectionEnd); }
 }
 
-// --- Knowledge Tab ---
+// --- Knowledge ---
+function skillMatchesState(skill, filter) {
+  if (filter === "all") return true;
+  if (filter === "project_only") return projectOnlyStates.has(skill.state);
+  return skill.state === filter;
+}
+
+function skillMatchesQuery(skill, query) {
+  if (!query) return true;
+  return [skill.name, skill.reason, ...(skill.origin_names || [])].some(text => String(text || "").toLowerCase().includes(query));
+}
+
 function renderKnowledge(data) {
-  const filtered = (data.skills || []).filter(s => state.skillState === "all" || s.state === state.skillState);
+  const skills = data.skills || [];
+  for (const filter of ["all", "published", "pending_review", "project_only", "withheld"]) {
+    byId("skill-count-" + filter).textContent = String(skills.filter(s => skillMatchesState(s, filter)).length);
+  }
+  const query = state.skillQuery.trim().toLowerCase();
+  const filtered = skills.filter(s => skillMatchesState(s, state.skillState) && skillMatchesQuery(s, query));
   const skillsBox = byId("knowledge-skills");
   if (!filtered.length) {
-    skillsBox.replaceChildren(el("div", "当前筛选条件下没有技能记录。", "empty card"));
+    skillsBox.replaceChildren(el("div", query ? "没有匹配「" + state.skillQuery.trim() + "」的技能。" : "当前筛选条件下没有技能记录。", "empty card"));
   } else {
     const card = el("div", undefined, "card");
-    card.append(el("h2", "技能资产目录（" + filtered.length + "）"));
-    const table = el("table", undefined, "table");
+    const head = el("div", undefined, "card-head");
+    head.append(el("h2", "技能资产目录（" + filtered.length + (filtered.length !== skills.length ? " / " + skills.length : "") + "）"));
+    card.append(head);
+    const wrap = el("div", undefined, "table-wrap");
+    const table = el("table", undefined, "table wide");
+    const colgroup = el("colgroup");
+    for (const width of ["30%", "16%", "15%", "21%", "18%"]) { const col = el("col"); col.style.width = width; colgroup.append(col); }
     const thead = el("thead");
     const hr = el("tr");
-    ["技能名", "共享状态", "来源项目", "版本 / 文件", "应用与验证"].forEach(h => hr.append(el("th", h)));
+    ["技能", "共享状态", "来源项目", "版本 / 文件", "应用与验证"].forEach(h => hr.append(el("th", h)));
     thead.append(hr);
     const tbody = el("tbody");
     for (const s of filtered) {
@@ -870,31 +1305,33 @@ function renderKnowledge(data) {
       const tone = s.state === "published" ? "ok" : s.state === "pending_review" ? "warn" : s.state === "withheld" ? "err" : "";
       const c1 = el("td");
       c1.append(el("strong", s.name));
-      if (s.reason) c1.append(el("div", s.reason, "muted"));
+      if (s.reason) c1.append(el("div", s.reason, "muted small-text"));
       const c2 = el("td");
-      c2.append(el("span", skillStateLabels[s.state] || s.state, "pill " + tone));
-      if (s.automatic_shared) c2.append(el("div", "自主审查共享", "muted"));
+      c2.append(el("span", label(skillStateLabels, s.state), "pill " + tone));
+      if (s.automatic_shared) c2.append(el("div", "自主审查共享", "muted small-text"));
+      if (s.rolled_back_versions?.length) c2.append(el("div", "已撤回 " + s.rolled_back_versions.length + " 个版本", "muted small-text"));
       const c3 = el("td", (s.origin_names || []).join("、") || "—");
       const c4 = el("td");
-      c4.append(el("div", "当前：" + (s.current_version || "—").slice(0, 14)),
-        el("div", (s.files || []).join(", ") || "—", "muted"));
-      const c5 = el("td", "应用 " + (s.applications || 0) + " · 已验证 " + (s.verified || 0));
+      c4.append(idLabel(s.current_version));
+      const files = s.files || [];
+      const fileLine = el("div", files.length ? files[0] + (files.length > 1 ? " 等 " + files.length + " 个文件" : "") : "—", "muted small-text");
+      if (files.length > 1) fileLine.title = files.join("\n");
+      c4.append(fileLine);
+      const c5 = el("td");
+      c5.append(el("div", "应用 " + (s.applications || 0) + " 次"), el("div", "已验证 " + (s.verified || 0) + " 次", "muted small-text"));
       tr.append(c1, c2, c3, c4, c5);
       tbody.append(tr);
     }
-    table.append(thead, tbody);
-    card.append(table);
+    table.append(colgroup, thead, tbody);
+    wrap.append(table);
+    card.append(wrap);
     skillsBox.replaceChildren(card);
   }
 
   const memBox = byId("knowledge-memories");
   memBox.replaceChildren();
   if (data.memory_entries && data.memory_entries.length) {
-    for (const entry of data.memory_entries) {
-      const p = el("div", undefined, "summary-box");
-      p.textContent = entry.text;
-      memBox.append(p);
-    }
+    for (const entry of data.memory_entries) memBox.append(el("div", entry.text, "subcard"));
   } else {
     if (data.memory_note) memBox.append(el("p", data.memory_note, "muted"));
     if (!data.memory_counts?.length) memBox.append(el("p", "暂无已索引的项目记忆。", "muted"));
@@ -905,7 +1342,7 @@ function renderKnowledge(data) {
       line.append(el("span", row.name), el("span", row.count + " 条记忆", "pill"));
       memBox.append(line);
     }
-    if (!state.project) memBox.append(el("p", "在顶部选择具体项目后，可在线查看该项目记忆正文。", "muted"));
+    if (!state.project) memBox.append(el("p", "在顶部选择具体项目后，可查看该项目记忆正文。", "muted small-text"));
   }
 
   const appBox = byId("knowledge-applications");
@@ -917,15 +1354,44 @@ function renderKnowledge(data) {
       row.style.padding = "7px 0";
       row.style.borderBottom = "1px solid var(--border)";
       const left = el("div");
-      left.append(el("strong", a.name || "—"), el("div", (a.project_name || "") + " · " + formatTime(a.created), "muted"));
-      const right = el("span", (a.validation || a.application || "recorded"), "pill " + (a.validation === "verified" ? "ok" : ""));
-      row.append(left, right);
+      left.append(el("strong", a.name || "—"), el("div", (a.project_name || "") + " · " + formatTime(a.created), "muted small-text"));
+      const verified = a.validation === "verified";
+      row.append(left, el("span", verified ? "已验证" : a.validation || a.application || "已记录", "pill " + (verified ? "ok" : "")));
       return row;
     }));
   }
 }
 
-// --- Reports & Health Tab ---
+// --- Reports & health ---
+function renderMarkdown(text) {
+  const wrap = el("div");
+  const stack = [];
+  const closeLists = depth => { while (stack.length > depth) stack.pop(); };
+  for (const rawLine of text.split("\n")) {
+    if (!rawLine.trim()) { closeLists(0); continue; }
+    const bullet = rawLine.match(/^(\s*)(?:[-*]|\d+\.)\s+(.*)$/);
+    if (bullet) {
+      const depth = Math.floor(bullet[1].replace(/\t/g, "  ").length / 2) + 1;
+      closeLists(depth);
+      while (stack.length < depth) {
+        const list = el("ul");
+        const parent = stack.length ? stack[stack.length - 1] : wrap;
+        const host = stack.length && parent.children.length ? parent.children[parent.children.length - 1] : parent;
+        host.append(list);
+        stack.push(list);
+      }
+      stack[stack.length - 1].append(el("li", bullet[2]));
+      continue;
+    }
+    closeLists(0);
+    const line = rawLine.trim();
+    const heading = line.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) wrap.append(el(["h2", "h2", "h3", "h4"][heading[1].length - 1], heading[2]));
+    else wrap.append(el("p", line));
+  }
+  return wrap;
+}
+
 function renderDigest(data) {
   const datesBox = byId("digest-dates");
   const contentBox = byId("digest-content");
@@ -937,7 +1403,8 @@ function renderDigest(data) {
   }
   datesBox.replaceChildren(...available.map(item => {
     const btn = el("button", undefined, "date-btn" + (item.date === data.date ? " active" : ""));
-    btn.append(el("div", item.date), el("div", item.preview || "查看日报", "muted"));
+    btn.type = "button";
+    btn.append(el("div", item.date), el("div", item.preview || "查看日报", "muted small-text"));
     btn.onclick = () => { state.selectedDigestDate = item.date; loadPanel(); };
     return btn;
   }));
@@ -945,104 +1412,137 @@ function renderDigest(data) {
     contentBox.replaceChildren(el("div", "该日期没有日报文件。", "empty"));
     return;
   }
-  const wrap = el("div");
-  for (const rawLine of data.content.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (line.startsWith("# ")) wrap.append(el("h2", line.slice(2)));
-    else if (line.startsWith("## ")) wrap.append(el("h3", line.slice(3)));
-    else if (line.startsWith("- ")) wrap.append(el("div", "• " + line.slice(2), "summary-box"));
-    else wrap.append(el("p", line, "muted"));
-  }
-  contentBox.replaceChildren(wrap);
+  contentBox.replaceChildren(renderMarkdown(data.content));
+}
+
+function retryDescription(r) {
+  const parts = [label(retryReasonLabels, r.reason)];
+  if (r.state === "waiting" && r.due) parts.push("计划 " + formatTime(r.due) + " 自动重试");
+  if (r.state === "blocked") parts.push("已暂停自动重试，需人工核对");
+  if (r.state === "exhausted") parts.push("自动重试次数已用尽");
+  return parts.join(" · ");
 }
 
 function renderRetriesAndHealth(ov) {
   const retriesBox = byId("retries-container");
   const retries = ov.retries || [];
-  if (!retries.length) {
-    retriesBox.replaceChildren(el("p", "当前无异常或重试队列记录。", "muted"));
+  const openRetries = retries.filter(r => OPEN_RETRY_STATES.has(r.state));
+  byId("retry-count-open").textContent = String(openRetries.length);
+  byId("retry-count-all").textContent = String(retries.length);
+  const shown = state.retryFilter === "open" ? openRetries : retries;
+  if (!shown.length) {
+    retriesBox.replaceChildren(el("p", state.retryFilter === "open"
+      ? "没有待处理的重试。" + (retries.length ? "最近 " + retries.length + " 条已结束的记录可在「全部」中查看。" : "")
+      : "当前无异常或重试记录。", "muted"));
   } else {
-    const table = el("table", undefined, "table");
+    const wrap = el("div", undefined, "table-wrap");
+    const table = el("table", undefined, "table wide");
+    const colgroup = el("colgroup");
+    for (const width of ["17%", "16%", "14%", "25%", "15%", "13%"]) { const col = el("col"); col.style.width = width; colgroup.append(col); }
     const thead = el("thead");
     const hr = el("tr");
-    ["项目 / 尝试 ID", "状态", "原因", "更新时间", "操作"].forEach(h => hr.append(el("th", h)));
+    ["项目", "尝试 ID", "状态", "说明", "更新时间", "操作"].forEach((h, index, all) => {
+      const th = el("th", h);
+      if (index === all.length - 1) th.style.textAlign = "right";
+      hr.append(th);
+    });
     thead.append(hr);
     const tbody = el("tbody");
-    for (const r of retries) {
+    for (const r of shown) {
       const tr = el("tr");
-      const c1 = el("td");
-      c1.append(el("div", r.project_name || "全局"), el("div", r.attempt_id, "muted"));
-      const tone = r.state === "completed" || r.state === "closed" ? "ok" : (r.state === "blocked" || r.state === "exhausted") ? "err" : "warn";
+      const c1 = el("td", r.project_name || "全局");
+      if (r.project) c1.title = r.project;
       const c2 = el("td");
-      c2.append(el("span", r.state, "pill " + tone));
-      if (r.due) c2.append(el("div", "计划：" + formatTime(r.due), "muted"));
-      const c3 = el("td", r.reason || "—");
-      const c4 = el("td", formatTime(r.updated));
+      c2.append(idLabel(r.attempt_id));
+      const c3 = el("td");
+      c3.append(el("span", label(retryStateLabels, r.state), "pill " + retryTone(r.state)));
+      const c4 = el("td", retryDescription(r));
       const c5 = el("td");
-      if (["waiting", "blocked", "exhausted", "ready"].includes(r.state)) {
-        const row = el("div", undefined, "row");
-        const retryBtn = el("button", "重试");
-        retryBtn.onclick = async () => {
-          try {
-            const preview = await apiGet("/api/retry-preview?attempt=" + encodeURIComponent(r.attempt_id));
-            if (!confirm("确认立即重试尝试 " + r.attempt_id + "？（预览状态：" + (preview.state || "ready") + "）")) return;
-            await runAction({action: "retry_apply", attempt: r.attempt_id}, "已提交复盘重试");
-          } catch (err) {
-            showToast(err.message, "err");
-          }
-        };
-        const closeBtn = el("button", "关闭", "danger");
-        closeBtn.onclick = async () => {
-          const note = prompt("填写关闭该异常重试记录的原因：", "已在工作台核对并关闭");
-          if (!note || !note.trim()) return;
-          await runAction({action: "retry_close", attempt: r.attempt_id, note: note.trim()}, "已关闭该重试记录");
-        };
-        row.append(retryBtn, closeBtn);
-        c5.append(row);
+      c5.append(el("div", ago(r.updated) || "—"), el("div", formatTime(r.updated), "muted small-text"));
+      const c6 = el("td", undefined, "actions-cell");
+      if (canRetryNow(r) || canCloseRetry(r)) {
+        const row = el("div", undefined, "actions");
+        if (canRetryNow(r)) {
+          const retryBtn = el("button", "立即重试", "small");
+          retryBtn.onclick = async () => {
+            try {
+              const preview = await apiGet("/api/retry-preview?attempt=" + encodeURIComponent(r.attempt_id));
+              if (!confirm("确认立即重试尝试 " + shortId(r.attempt_id) + "？（预览状态：" + label(retryStateLabels, preview.state || "ready") + "）")) return;
+              await runAction({action: "retry_apply", attempt: r.attempt_id}, "已提交复盘重试", null, retryBtn);
+            } catch (err) {
+              showToast(err.message, "err");
+            }
+          };
+          row.append(retryBtn);
+        }
+        if (canCloseRetry(r)) {
+          const closeBtn = el("button", "核对后关闭", "danger small");
+          closeBtn.title = "复盘结果未确认时不会自动重试；核对回执与当前技能版本后可关闭";
+          closeBtn.onclick = async () => {
+            const note = prompt("关闭原因（例如：写入已落盘，或后续复盘已覆盖）：", "");
+            if (!note || !note.trim()) return;
+            const evidence = prompt("核对依据（回执编号、审计文件路径或技能版本）：", "");
+            if (!evidence || !evidence.trim()) return;
+            await runAction({action: "retry_close", attempt: r.attempt_id, note: note.trim(), evidence: evidence.trim()}, "已关闭该重试记录", null, closeBtn);
+          };
+          row.append(closeBtn);
+        }
+        c6.append(row);
       } else {
-        c5.textContent = "—";
+        c6.textContent = "—";
       }
-      tr.append(c1, c2, c3, c4, c5);
+      tr.append(c1, c2, c3, c4, c5, c6);
       tbody.append(tr);
     }
-    table.append(thead, tbody);
-    retriesBox.replaceChildren(table);
+    table.append(colgroup, thead, tbody);
+    wrap.append(table);
+    retriesBox.replaceChildren(wrap);
   }
 
   const rt = ov.runtime || {};
+  const update = rt.update || {};
+  const updateState = update.state ? label(updateStateLabels, update.state) : update.checked_at ? "状态未知" : "尚未检查";
   const cards = [
     ["学习后台", (rt.worker?.online ? "在线" : "离线") + " · " + (rt.worker?.state || "unknown"),
-      "PID " + (rt.worker?.pid || "—") + " · API v" + (rt.worker?.learning_api || "—") + " · 采集范围 " + (rt.capture_scope || "—")],
+      "PID " + (rt.worker?.pid || "—") + " · API v" + (rt.worker?.learning_api || "—") + (rt.worker?.build?.version ? " · 插件 " + rt.worker.build.version : "") + " · 采集范围 " + (rt.capture_scope || "—"),
+      rt.worker?.online ? "ok" : "err"],
     ["模型与共享策略", (rt.model?.active_model || "默认") + (rt.model?.effort ? " (" + rt.model.effort + ")" : ""),
-      "共享策略：" + (rt.publication_policy || "未启用") + " · 日报时区：" + (rt.notification_digest?.timezone || "local")],
-    ["运行时更新", (rt.update?.state || "unknown") + (rt.update?.current ? " · " + rt.update.current : ""),
-      "更新策略：" + (rt.update?.mode || "—") + (rt.update?.latest ? " · 最新稳定版 " + rt.update.latest : "")],
+      "共享策略：" + (rt.publication_policy || "未启用") + " · 日报时区：" + (rt.notification_digest?.timezone || "local"), "ok"],
+    ["运行时更新", updateState + (update.current ? " · " + update.current : ""),
+      "更新策略：" + (update.mode || "—") + (update.latest ? " · 最新稳定版 " + update.latest : "") + (update.checked_at ? " · 检查于 " + formatTime(update.checked_at) : ""),
+      update.state === "failed" ? "err" : update.state === "available" ? "warn" : update.state ? "ok" : ""],
   ];
   const capture = captureHealth(rt.codex_capture);
-  if (capture) cards.splice(1, 0, ["Codex 采集", capture.label, capture.detail, capture.tone]);
-  byId("runtime-health").replaceChildren(...cards.map(([title, val, sub, tone]) => {
-    const box = el("div", undefined, "stage-box");
-    box.append(el("div", title, "stage-title"), el("div", val, tone ? "pill " + tone : "muted"), el("div", sub, "stage-sub"));
+  if (capture) cards.splice(1, 0, ["Codex 采集", capture.label, capture.detail, capture.tone === "muted" ? "" : capture.tone]);
+  byId("runtime-health").replaceChildren(...cards.map(([title, value, sub, tone]) => {
+    const box = el("div", undefined, "tile");
+    box.append(el("div", title, "tile-title"), el("div", value, "tile-val " + (tone || "")), el("div", sub, "tile-sub"));
     return box;
   }));
 }
 
-// --- Data Loading & Actions ---
+// --- Data loading ---
 const panels = {
   timeline: {
     containers: ["timeline-list"],
-    render(data, append) {
-      state.timeline = append ? [...state.timeline, ...data.items] : data.items;
-      state.nextBefore = data.has_more ? data.next_before : null;
+    render(data, {append = false, refreshing = false} = {}) {
+      if (append) {
+        state.timeline = [...state.timeline, ...data.items];
+        state.nextBefore = data.has_more ? data.next_before : null;
+      } else if (refreshing && data.has_more && state.timeline.length > data.items.length) {
+        const oldestFresh = data.items[data.items.length - 1]?.seq;
+        state.timeline = [...data.items, ...state.timeline.filter(item => item.seq < oldestFresh)];
+      } else {
+        state.timeline = data.items;
+        state.nextBefore = data.has_more ? data.next_before : null;
+      }
       renderTimeline();
     },
   },
   turns: {
     containers: ["turns-list"],
     render(data) {
-      state.turns = data.turns || [];
-      renderTurns();
+      renderTurns(data.turns ?? [], data.codex_skill_hints);
     },
   },
   approvals: {
@@ -1050,6 +1550,9 @@ const panels = {
     render(data) {
       state.approvals = data;
       renderApprovals(data);
+    },
+    unchanged() {
+      scheduleReplyRefresh(state.approvals);
     },
   },
   knowledge: {
@@ -1063,6 +1566,7 @@ const panels = {
 };
 const pendingReads = new Map();
 const renderedPanels = new Map();
+const panelSignatures = new Map();
 let overviewRequest, panelRequest;
 
 function readData(path, force) {
@@ -1091,7 +1595,7 @@ async function loadOverview(force) {
     if (overviewRequest === request && state.project === project && !state.overview) {
       const badge = byId("worker-badge");
       badge.textContent = "概览暂不可用";
-      badge.className = "pill warn";
+      badge.className = "pill warn status-chip";
     }
     return false;
   }
@@ -1121,6 +1625,7 @@ async function loadPanel({force = false, append = false} = {}) {
   if (!hasContent) {
     for (const id of panel.containers) byId(id).replaceChildren();
     renderedPanels.delete(name);
+    panelSignatures.delete(name);
     if (name === "knowledge") state.knowledge = null;
     if (name === "approvals") {
       state.approvals = null;
@@ -1140,7 +1645,17 @@ async function loadPanel({force = false, append = false} = {}) {
   try {
     const data = await read.request;
     if (panelRequest !== read) return true;
-    panel.render(data, append);
+    if (append) {
+      panel.render(data, {append: true});
+    } else {
+      const signature = JSON.stringify(data);
+      if (hasContent && panelSignatures.get(name) === signature) {
+        if (panel.unchanged) panel.unchanged();
+      } else {
+        panel.render(data, {refreshing: hasContent});
+        panelSignatures.set(name, signature);
+      }
+    }
     renderedPanels.set(name, path);
     setPanelStatus("");
     return true;
@@ -1166,48 +1681,40 @@ async function refreshActive({notify = false, force = false} = {}) {
   }
 }
 
-async function runAction(payload, successMessage) {
+async function runAction(payload, successMessage, saved, trigger) {
+  if (trigger) trigger.disabled = true;
   try {
     const res = await apiPost(payload);
-    showToast(successMessage + (res.state ? "（状态：" + res.state + "）" : ""), "ok");
+    if (saved) saved();
+    showToast(successMessage + (res.state && res.state !== "comment_saved" ? "（状态：" + res.state + "）" : ""), "ok");
     await refreshActive({force: true});
+    return true;
   } catch (err) {
     showToast(err.message || "提交失败", "err");
+    return false;
+  } finally {
+    if (trigger) trigger.disabled = false;
   }
 }
 
-// --- Event Wiring ---
+// --- Event wiring ---
 document.querySelectorAll("button.tab").forEach(btn => {
-  btn.onclick = () => {
-    state.tab = btn.dataset.tab;
-    document.querySelectorAll("button.tab").forEach(b => b.classList.toggle("active", b === btn));
-    ["process", "approvals", "knowledge", "reports"].forEach(name => {
-      byId("view-" + name).hidden = name !== state.tab;
-    });
-    loadPanel();
-  };
+  btn.onclick = () => navigate({tab: btn.dataset.tab});
 });
-
+byId("tablist").onkeydown = event => {
+  const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+  if (!step) return;
+  event.preventDefault();
+  const next = TABS[(TABS.indexOf(state.tab) + step + TABS.length) % TABS.length];
+  navigate({tab: next});
+  byId("tab-" + next).focus();
+};
 document.querySelectorAll("[data-subview]").forEach(btn => {
-  btn.onclick = () => {
-    state.subview = btn.dataset.subview;
-    document.querySelectorAll("[data-subview]").forEach(b => b.classList.toggle("active", b === btn));
-    byId("timeline-list").hidden = state.subview !== "timeline";
-    byId("turns-list").hidden = state.subview !== "turns";
-    byId("kind-filters").hidden = state.subview !== "timeline";
-    byId("load-more-btn").hidden = state.subview !== "timeline" || !state.nextBefore;
-    loadPanel();
-  };
+  btn.onclick = () => navigate({subview: btn.dataset.subview});
 });
-
 document.querySelectorAll("[data-kind]").forEach(btn => {
-  btn.onclick = () => {
-    state.kind = btn.dataset.kind;
-    document.querySelectorAll("[data-kind]").forEach(b => b.classList.toggle("active", b === btn));
-    loadPanel();
-  };
+  btn.onclick = () => navigate({kind: btn.dataset.kind});
 });
-
 document.querySelectorAll("[data-skill-state]").forEach(btn => {
   btn.onclick = () => {
     state.skillState = btn.dataset.skillState;
@@ -1215,33 +1722,52 @@ document.querySelectorAll("[data-skill-state]").forEach(btn => {
     if (state.knowledge) renderKnowledge(state.knowledge);
   };
 });
-
+document.querySelectorAll("[data-retry-filter]").forEach(btn => {
+  btn.onclick = () => {
+    state.retryFilter = btn.dataset.retryFilter;
+    applyNavigation();
+    if (state.overview) renderRetriesAndHealth(state.overview);
+  };
+});
+byId("skill-search").oninput = event => {
+  state.skillQuery = event.target.value;
+  if (state.knowledge) renderKnowledge(state.knowledge);
+};
 byId("project-select").onchange = e => {
   state.project = e.target.value;
   state.overview = null;
   for (const id of ["pipeline-strip", "retries-container", "runtime-health"]) byId(id).replaceChildren();
+  writeLocation();
   refreshActive();
 };
 byId("refresh-btn").onclick = () => refreshActive({notify: true, force: true});
 byId("load-more-btn").onclick = () => loadPanel({append: true});
 byId("selftest-btn").onclick = async () => {
   if (!confirm("运行隔离自检会在临时目录验证原生审批契约，不调用模型、不修改现有知识。确认继续？")) return;
-  await runAction({action: "self_test"}, "隔离自检已通过");
+  await runAction({action: "self_test"}, "隔离自检已通过", null, byId("selftest-btn"));
 };
-byId("policy-select").onchange = async e => {
-  const nextMode = e.target.value;
+byId("policy-select").onchange = async event => {
+  const select = event.target;
+  const nextMode = select.value;
   const prevMode = state.approvals?.publication_policy || "manual";
+  if (nextMode === prevMode) return;
   if (!confirm("确认将通用技能共享策略从 " + prevMode + " 切换为 " + nextMode + "？")) {
-    e.target.value = prevMode;
+    select.value = prevMode;
     return;
   }
-  await runAction({action: "publication_policy", mode: nextMode}, "已更新技能共享策略为 " + nextMode);
+  select.disabled = true;
+  const ok = await runAction({action: "publication_policy", mode: nextMode}, "已更新技能共享策略为 " + nextMode);
+  if (ok && state.approvals) state.approvals.publication_policy = nextMode;
+  select.value = ok ? nextMode : prevMode;
+  select.disabled = !state.approvals?.publication_policy_enabled;
 };
 
 setInterval(() => {
   if (!document.hidden) refreshActive();
 }, 60000);
 
+readLocation();
+applyNavigation();
 refreshActive();
 </script>
 </html>

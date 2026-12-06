@@ -146,10 +146,37 @@ class DesktopConsoleTests(unittest.TestCase):
         server, backend = self._server()
         token = "fixture-console-token-0123456789"
         self.assertEqual(self._request(server, "GET", "/")[0], 403)
-        status, html, headers = self._request(server, "GET", "/?" + urlencode({"token": token}))
+        self.assertEqual(self._request(server, "POST", "/api/launch-ticket")[0], 403)
+        self.assertEqual(self._request(server, "POST", "/api/launch-ticket",
+                                       headers={"X-Hermes-Console-Token": "wrong"})[0], 403)
+        status, body, _ = self._request(server, "POST", "/api/launch-ticket",
+                                        headers={"X-Hermes-Console-Token": token})
+        self.assertEqual(status, 200)
+        launch_url = json.loads(body)["url"]
+        self.assertTrue(launch_url.startswith(server.base_url + "/?ticket="))
+        self.assertNotIn(token, launch_url)
+        launch_path = launch_url[len(server.base_url):]
+        status, _, headers = self._request(server, "GET", launch_path)
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], "/")
+        cookie = headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertNotIn(token, cookie)
+        self.assertEqual(self._request(server, "GET", launch_path)[0], 403)
+        session = cookie.split(";", 1)[0].split("=", 1)[1]
+        status, html, headers = self._request(server, "GET", "/", headers={"Cookie": cookie.split(";", 1)[0]})
         self.assertEqual(status, 200)
         self.assertIn("Hermes 自进化工作台", html.decode("utf-8"))
+        self.assertNotIn(token, html.decode("utf-8"))
+        self.assertIn(session, html.decode("utf-8"))
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertEqual(self._request(server, "GET", "/", headers={"Cookie": "hermes_console_session=s1.1.x.bad"})[0], 403)
+        self.assertEqual(self._request(server, "GET", "/?" + urlencode({"token": token}))[0], 303)
+        self.assertEqual(self._request(server, "GET", "/?" + urlencode({"token": "wrong"}))[0], 403)
+        self.assertNotIn(token, server.access_url)
+        self.assertEqual(self._request(server, "GET", "/api/overview",
+                                       headers={"X-Hermes-Console-Token": session})[0], 200)
 
         self.assertEqual(self._request(server, "GET", "/api/overview")[0], 403)
         auth = {"X-Hermes-Console-Token": token}
@@ -185,9 +212,11 @@ class DesktopConsoleTests(unittest.TestCase):
         self.assertEqual(self._request(server, "POST", "/api/action", policy, write_headers)[0], 200)
         backend.publication_policy.assert_called_once_with("smart")
 
-        retry_close = {"action": "retry_close", "attempt": "att-1", "note": "checked"}
+        retry_close = {"action": "retry_close", "attempt": "att-1", "note": "checked", "evidence": "receipt 42"}
         self.assertEqual(self._request(server, "POST", "/api/action", retry_close, write_headers)[0], 200)
-        backend.retry_close.assert_called_once_with("att-1", "checked")
+        backend.retry_close.assert_called_once_with("att-1", "checked", "receipt 42")
+        without_evidence = {"action": "retry_close", "attempt": "att-1", "note": "checked"}
+        self.assertEqual(self._request(server, "POST", "/api/action", without_evidence, write_headers)[0], 400)
 
         # Extra injected keys rejected
         bad = {**approve, "extra": "inject"}
@@ -219,7 +248,11 @@ class DesktopConsoleTests(unittest.TestCase):
             self.assertEqual(app.name, setup.APP_NAME)
             self.assertTrue((app / "Contents/MacOS" / setup.APP_EXECUTABLE).is_file())
             self.assertTrue((app / "Contents/Resources/AppIcon.icns").is_file())
-            self.assertIn("launchctl kickstart", (app / "Contents/MacOS" / setup.APP_EXECUTABLE).read_text(encoding="utf-8"))
+            launcher_text = (app / "Contents/MacOS" / setup.APP_EXECUTABLE).read_text(encoding="utf-8")
+            self.assertIn("launchctl kickstart", launcher_text)
+            self.assertIn("/api/launch-ticket", launcher_text)
+            self.assertIn("-H @-", launcher_text)
+            self.assertNotIn("?token=", launcher_text)
             cli = setup.install_cli_shortcut(state / "open-console.command", bin_dir=bin_dir)
             self.assertTrue(cli.is_symlink())
             self.assertEqual(cli.resolve(), (state / "open-console.command").resolve())

@@ -76,7 +76,14 @@ def render_launcher(token_file: Path, plist_path: Path, *, port: int = DEFAULT_P
         '  exit 1\n'
         'fi\n'
         'TOKEN=$(/usr/bin/tr -d "\\r\\n" < "$TOKEN_FILE")\n'
-        'exec /usr/bin/open "${URL_BASE}/?token=${TOKEN}"\n'
+        'TICKET_JSON=$(printf \'X-Hermes-Console-Token: %s\\n\' "$TOKEN" | /usr/bin/curl -fsS --max-time 5 -X POST -H @- "${URL_BASE}/api/launch-ticket" 2>/dev/null || true)\n'
+        'unset TOKEN\n'
+        'URL=$(printf \'%s\' "$TICKET_JSON" | /usr/bin/python3 -c "import json, sys; u = json.load(sys.stdin).get(\'url\', \'\'); print(u if u.startswith(sys.argv[1] + \'/?ticket=\') else \'\')" "$URL_BASE" 2>/dev/null || true)\n'
+        'if [ -z "$URL" ]; then\n'
+        '  /usr/bin/osascript -e \'display alert "Hermes 自进化工作台登录失败" message "未能取得一次性入口票据，请重新安装工作台或查看 console-error.log"\' >/dev/null 2>&1 || true\n'
+        '  exit 1\n'
+        'fi\n'
+        'exec /usr/bin/open "$URL"\n'
     )
 
 

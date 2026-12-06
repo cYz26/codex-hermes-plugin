@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import plistlib
@@ -35,6 +36,9 @@ ATTEMPT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 TIMELINE_KINDS = frozenset({"all", "review", "publication", "retry", "update", "recall"})
 PUBLICATION_ACTIONS = frozenset({"approve_generic", "keep_project", "rollback", "comment"})
 POLICY_MODES = frozenset({"manual", "smart", "autonomous"})
+SESSION_COOKIE = "hermes_console_session"
+SESSION_TTL = 30 * 86400
+TICKET_TTL = 60
 
 
 def _validate_abs_path(value: str, label: str) -> str:
@@ -260,12 +264,14 @@ class BridgeConsole:
             raise ValueError("重试尝试编号格式无效")
         return self._run(["review-retry", "--attempt", attempt, "--apply"], retryable=False)
 
-    def retry_close(self, attempt: str, note: str) -> dict:
+    def retry_close(self, attempt: str, note: str, evidence: str) -> dict:
         if not isinstance(attempt, str) or not ATTEMPT_RE.fullmatch(attempt):
             raise ValueError("重试尝试编号格式无效")
-        if not isinstance(note, str) or not 1 <= len(note.strip()) <= 500 or "\x00" in note:
-            raise ValueError("关闭重试记录需要填写简短说明")
-        return self._run(["review-retry", "--attempt", attempt, "--close-without-retry", "--note", note.strip(), "--apply"], retryable=False)
+        for value, message in ((note, "关闭重试记录需要填写简短说明"), (evidence, "关闭重试记录需要填写核对依据")):
+            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 500 or "\x00" in value:
+                raise ValueError(message)
+        return self._run(["review-retry", "--attempt", attempt, "--close-without-retry", "--note", note.strip(),
+                          "--evidence", evidence.strip(), "--apply"], retryable=False)
 
     def approvals_inbox(self, project: str | None = None) -> dict:
         ov = self.overview(project)
@@ -445,11 +451,52 @@ class ConsoleServer(ThreadingHTTPServer):
         self.backend = backend
         self.token = token or secrets.token_urlsafe(32)
         self.template = Path(__file__).with_name("console.html").read_text(encoding="utf-8")
+        self._tickets: dict[str, float] = {}
+        self._tickets_lock = threading.Lock()
         super().__init__((host, port), ConsoleHandler)
         self.base_url = f"http://127.0.0.1:{self.server_address[1]}"
-        self.access_url = self.base_url + "/?" + urlencode({"token": self.token})
 
-    def render_page(self) -> tuple[bytes, str]:
+    @property
+    def access_url(self) -> str:
+        return self.issue_ticket_url()
+
+    def issue_ticket_url(self) -> str:
+        ticket = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._tickets_lock:
+            self._tickets = {key: expiry for key, expiry in self._tickets.items() if expiry > now}
+            self._tickets[ticket] = now + TICKET_TTL
+        return self.base_url + "/?" + urlencode({"ticket": ticket})
+
+    def redeem_ticket(self, ticket: str) -> bool:
+        now = time.time()
+        with self._tickets_lock:
+            expiry = self._tickets.pop(ticket, None)
+        return expiry is not None and expiry > now
+
+    def _sign(self, body: str) -> str:
+        return hmac.new(self.token.encode("utf-8"), body.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def issue_session(self) -> str:
+        body = f"s1.{int(time.time())}.{secrets.token_urlsafe(12)}"
+        return body + "." + self._sign(body)
+
+    def session_valid(self, value: str) -> bool:
+        parts = value.split(".")
+        if len(parts) != 4 or parts[0] != "s1" or not parts[1].isdigit():
+            return False
+        body, signature = ".".join(parts[:3]), parts[3]
+        if not secrets.compare_digest(signature, self._sign(body)):
+            return False
+        age = time.time() - int(parts[1])
+        return -60 <= age <= SESSION_TTL
+
+    def credential_valid(self, value: str) -> bool:
+        if not value:
+            return False
+        return secrets.compare_digest(value, self.token) or self.session_valid(value)
+
+    def render_page(self, session: str) -> tuple[bytes, str]:
         nonce = secrets.token_urlsafe(24)
         def literal(value):
             return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
@@ -459,7 +506,7 @@ class ConsoleServer(ThreadingHTTPServer):
         }
         html = (
             self.template
-            .replace("__TOKEN_JSON__", literal(self.token))
+            .replace("__TOKEN_JSON__", literal(session))
             .replace("__BOOTSTRAP_JSON__", literal(bootstrap))
             .replace("__CSP_NONCE__", nonce)
         )
@@ -478,10 +525,29 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Hermes-Console-Token", "")
         return (
             self.host_allowed()
-            and bool(token)
-            and secrets.compare_digest(token, self.server.token)
+            and self.server.credential_valid(token)
             and (not writing or self.headers.get("Origin") == self.server.base_url)
         )
+
+    def session_cookie(self) -> str:
+        for part in self.headers.get("Cookie", "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == SESSION_COOKIE and self.server.session_valid(value):
+                return value
+        return ""
+
+    def redirect_with_session(self) -> None:
+        session = self.server.issue_session()
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header(
+            "Set-Cookie",
+            f"{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def reply(self, status: int, value, content_type: str = "application/json; charset=utf-8", *, nonce: str = ""):
         body = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -489,6 +555,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         csp_script = f"script-src 'nonce-{nonce}'" if nonce else "script-src 'none'"
@@ -514,10 +581,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return self.reply(403, {"error": "本地工作台 Host 校验失败"})
         query = parse_qs(parsed.query)
         if parsed.path == "/":
-            supplied = query.get("token")
-            if not supplied or len(supplied) != 1 or not secrets.compare_digest(supplied[0], self.server.token):
-                return self.reply(403, {"error": "请使用本机工作台入口链接（含有效访问令牌）打开页面"})
-            body, nonce = self.server.render_page()
+            ticket = query.get("ticket")
+            legacy = query.get("token")
+            if ticket is not None or legacy is not None:
+                if ticket is not None and len(ticket) == 1 and self.server.redeem_ticket(ticket[0]):
+                    return self.redirect_with_session()
+                if legacy is not None and len(legacy) == 1 and secrets.compare_digest(legacy[0], self.server.token):
+                    return self.redirect_with_session()
+                return self.reply(403, {"error": "入口链接已失效，请重新从“Hermes 自进化工作台”应用打开"})
+            session = self.session_cookie()
+            if not session:
+                return self.reply(403, {"error": "请从“Hermes 自进化工作台”应用或 open-console 命令打开页面"})
+            body, nonce = self.server.render_page(session)
             return self.reply(200, body, "text/html; charset=utf-8", nonce=nonce)
         if not self.api_allowed():
             return self.reply(403, {"error": "工作台访问令牌无效"})
@@ -562,6 +637,11 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return self.reply(502, {"error": str(error)})
 
     def do_POST(self):
+        if urlsplit(self.path).path == "/api/launch-ticket":
+            supplied = self.headers.get("X-Hermes-Console-Token", "")
+            if not self.host_allowed() or not supplied or not secrets.compare_digest(supplied, self.server.token):
+                return self.reply(403, {"error": "工作台访问令牌无效"})
+            return self.reply(200, {"url": self.server.issue_ticket_url()})
         if not self.api_allowed(writing=True):
             return self.reply(403, {"error": "请在当前工作台页面中提交操作"})
         if urlsplit(self.path).path != "/api/action":
@@ -600,8 +680,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 result = backend.publication_policy(payload["mode"])
             elif action == "retry_apply" and set(payload) == {"action", "attempt"}:
                 result = backend.retry_apply(payload["attempt"])
-            elif action == "retry_close" and set(payload) == {"action", "attempt", "note"}:
-                result = backend.retry_close(payload["attempt"], payload["note"])
+            elif action == "retry_close" and set(payload) == {"action", "attempt", "note", "evidence"}:
+                result = backend.retry_close(payload["attempt"], payload["note"], payload["evidence"])
             elif action == "self_test" and set(payload) == {"action"}:
                 result = backend.approvals_self_test()
             else:

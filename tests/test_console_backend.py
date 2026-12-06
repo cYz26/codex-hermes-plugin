@@ -87,7 +87,8 @@ class ConsoleBackendTests(unittest.TestCase):
                     store.db.execute(
                         "INSERT INTO review_retries(id, handle, state, due, payload, updated) VALUES (?,?,?,?,?,?)",
                         ("att-1", "h1", "waiting", now + 300,
-                         json.dumps({"project": str(proj_a), "root_intent": "intent-0", "reason": "timeout"}), now - 5),
+                         json.dumps({"project": str(proj_a), "root_intent": "intent-0", "reason": "timeout",
+                                     "last_attempt": "attempt-uuid-1"}), now - 5),
                     )
                 store.capture({
                     "hook_event_name": "UserPromptSubmit",
@@ -110,6 +111,8 @@ class ConsoleBackendTests(unittest.TestCase):
                 self.assertEqual(ov["counts"]["pending_memory"], 1)
                 self.assertEqual(ov["counts"]["published_skills"], 1)
                 self.assertEqual(ov["counts"]["open_retries"], 1)
+                # Retry and close actions look up the queue by the last native attempt.
+                self.assertEqual(ov["retries"][0]["attempt_id"], "attempt-uuid-1")
                 self.assertEqual(ov["digests"][0]["date"], "2026-12-03")
                 proj_entry = next(p for p in ov["projects"] if p["path"] == str(proj_a))
                 self.assertEqual(proj_entry["pending_memory_count"], 1)
@@ -140,6 +143,51 @@ class ConsoleBackendTests(unittest.TestCase):
                     console.digest(settings, day="../secret")
                 with self.assertRaises(ValueError):
                     console.overview(settings, read_store, project="relative/path")
+            finally:
+                read_store.close()
+
+    def test_turns_page_matches_full_history_grouping(self):
+        from hermes_codex_learning.progress import summarize
+
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            settings, proj_a, proj_b = self._make_env(tmp)
+            store = Store(settings.state)
+            try:
+                sequence = [
+                    ("chat-1", "turn-1", proj_a, "host-1"), ("chat-2", "turn-2", proj_b, "host-1"),
+                    ("chat-1", "turn-1", proj_a, "host-1"), ("chat-3", "turn-3", proj_a, "host-2"),
+                    ("chat-1", "turn-1", proj_b, "host-1"), ("chat-4", "turn-4", proj_a, "host-1"),
+                    ("chat-2", "turn-2", proj_b, "host-1"), ("chat-1", "turn-1", proj_a, "host-2"),
+                    ("chat-5", "turn-5", proj_b, "host-1"), ("chat-3", "turn-3", proj_a, "host-2"),
+                ]
+                for index, (chat, turn, project, host) in enumerate(sequence):
+                    store.capture({"hook_event_name": "PostToolUse", "session_id": chat, "turn_id": turn,
+                                   "bridge_project": str(project), "bridge_host": host, "n": index})
+            finally:
+                store.close()
+            read_store = ReadStore(settings.state)
+            try:
+                for project in (None, str(proj_a), str(proj_b)):
+                    for limit in (1, 2, 3, 4, 8):
+                        where, args = ["json_extract(payload,'$.session_id') IS NOT NULL"], []
+                        if project:
+                            where.append("json_extract(payload,'$.bridge_project') = ?")
+                            args.append(project)
+                        expected_rows = read_store.db.execute(
+                            "SELECT MIN(rowid) AS cursor FROM events WHERE " + " AND ".join(where)
+                            + " GROUP BY json_extract(payload,'$.session_id'), json_extract(payload,'$.turn_id'), "
+                              "json_extract(payload,'$.bridge_project'), json_extract(payload,'$.bridge_host') "
+                              "ORDER BY cursor DESC LIMIT ?", [*args, limit]).fetchall()
+                        after = max(0, expected_rows[-1]["cursor"] - 1) if expected_rows else 0
+                        expected = summarize(read_store, project=project, limit=limit, after_cursor=after, now=1)["turns"]
+                        original = console.summarize_progress
+                        console.summarize_progress = lambda *a, **k: original(*a, now=1, **k)
+                        try:
+                            actual = console.turns(settings, read_store, project=project, limit=limit)["turns"]
+                        finally:
+                            console.summarize_progress = original
+                        self.assertEqual(actual, list(reversed(expected)), (project, limit))
             finally:
                 read_store.close()
 
