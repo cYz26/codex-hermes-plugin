@@ -316,13 +316,18 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     retries_summary = ReviewRetryQueue(settings, store).summary()
     open_retries = []
     retry_by_project = Counter()
-    for row in store.db.execute("SELECT id, state, due, payload, updated FROM review_retries ORDER BY updated DESC LIMIT 50"):
+    open_retry_states = {"waiting", "blocked", "exhausted", "ready", "running"}
+    for row in store.db.execute(
+        "SELECT id, state, due, payload, updated FROM review_retries "
+        "ORDER BY CASE WHEN state IN ('waiting','ready','running','blocked','exhausted') THEN 0 ELSE 1 END, "
+        "updated DESC LIMIT 50"
+    ):
         payload = json.loads(row["payload"])
         proj = settings.project_for(payload.get("project")) if payload.get("project") else None
         if selected_project and proj != selected_project:
             continue
         state = row["state"]
-        if state in {"waiting", "blocked", "exhausted", "ready", "running"} and proj:
+        if state in open_retry_states and proj:
             retry_by_project[proj] += 1
         open_retries.append({
             "id": row["id"],
@@ -338,6 +343,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "due": row["due"],
             "updated": row["updated"],
         })
+    open_retry_visible = sum(1 for item in open_retries if item["state"] in open_retry_states)
 
     project_rows = []
     total_pending_memory = 0
@@ -422,7 +428,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         },
         "projects": project_rows,
         "digests": _available_digests(settings),
-        "retries": open_retries[:20],
+        "retries": open_retries[:max(20, open_retry_visible)],
         "retry_counts": retries_summary.get("counts") or {},
     }
 

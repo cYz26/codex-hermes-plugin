@@ -251,6 +251,41 @@ class ConsoleBackendTests(unittest.TestCase):
             finally:
                 read_store.close()
 
+    def test_overview_prioritizes_open_retries_ahead_of_newer_completed_rows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            settings, proj_a, _ = self._make_env(tmp)
+            store = Store(settings.state)
+            now = time.time()
+            try:
+                with store.db:
+                    for idx in range(5):
+                        store.db.execute(
+                            "INSERT INTO review_retries(id, handle, state, due, payload, updated) VALUES (?,?,?,?,?,?)",
+                            (f"done-{idx}", "h1", "completed", None,
+                             json.dumps({"project": str(proj_a), "reason": "rate_limit", "last_attempt": f"done-att-{idx}"}),
+                             now - idx),
+                        )
+                    for idx in range(19):
+                        store.db.execute(
+                            "INSERT INTO review_retries(id, handle, state, due, payload, updated) VALUES (?,?,?,?,?,?)",
+                            (f"open-{idx}", "h1", "blocked", None,
+                             json.dumps({"project": str(proj_a), "reason": "non_transient", "last_attempt": f"open-att-{idx}"}),
+                             now - 1000 - idx),
+                        )
+            finally:
+                store.close()
+
+            read_store = ReadStore(settings.state)
+            try:
+                ov = console.overview(settings, read_store, now=now)
+                self.assertEqual(ov["counts"]["open_retries"], 19)
+                open_in_list = [r for r in ov["retries"] if r["state"] == "blocked"]
+                self.assertEqual(len(open_in_list), 19)
+                self.assertEqual(open_in_list[-1]["attempt_id"], "open-att-18")
+            finally:
+                read_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@
 
 采集卡片把回合分为“运行中”（`status=running` 且 24 小时内仍有活动）与“结果未判定”（`status=incomplete`：回合已由 Stop 或超时收尾，但工具结果没有被判定为成功或失败），后者不是仍在执行的回合。项目下拉框把验收、`/tmp`、系统临时目录与 `.runs/` 等目录归入“临时与验收目录”分组；审批页把它们排在最后并加标签，撤回其中的共享版本仍会影响共享技能库。
 
-重试队列按状态给出动作：“立即重试”只对 `waiting` 记录显示；“核对后关闭”只对原因为 `unconfirmed_outcome` 或 `review_deadline`、且尚未派生后续复盘的 `blocked` 记录显示，需要填写关闭原因与核对依据（如审计文件路径），对应 `bridge review-retry --close-without-retry --note … --evidence …`。
+重试队列按状态给出动作：“立即重试”只对 `waiting` 记录显示；“核对后关闭”对原因为 `unconfirmed_outcome`、`review_deadline`、`non_transient`、`model_unavailable` 或 `native_rejected`、且尚未派生后续复盘的 `blocked` 记录显示，需要填写关闭原因与核对依据（如审计文件路径），对应 `bridge review-retry --close-without-retry --note … --evidence …`。
 
 ## 开发机前置
 

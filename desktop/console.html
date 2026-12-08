@@ -356,7 +356,9 @@ const bootstrap = __BOOTSTRAP_JSON__;
 const TABS = ["process", "approvals", "knowledge", "reports"];
 const TIMELINE_KINDS = ["all", "review", "publication", "recall", "retry", "update"];
 const OPEN_RETRY_STATES = new Set(["waiting", "blocked", "exhausted", "ready", "running"]);
-const CLOSABLE_RETRY_REASONS = new Set(["unconfirmed_outcome", "review_deadline"]);
+const CLOSABLE_RETRY_REASONS = new Set([
+  "unconfirmed_outcome", "review_deadline", "non_transient", "model_unavailable", "native_rejected",
+]);
 const canRetryNow = r => r.state === "waiting";
 const SCRATCH_PROJECT = /(^\/$)|\/\.hermes-codex-learning\/acceptance\/|^\/(private\/)?tmp\/|^\/(private\/)?var\/folders\/|\/\.runs\//;
 const isScratchProject = path => typeof path === "string" && SCRATCH_PROJECT.test(path);
@@ -656,7 +658,7 @@ const retryStateLabels = {
 const retryReasonLabels = {
   interrupted: "复盘中断", connection: "连接中断", rate_limit: "模型限流", provider_unavailable: "模型服务暂不可用",
   model_unavailable: "模型不可用", unconfirmed_outcome: "执行结果待核对", native_rejected: "原生审核拒绝",
-  review_deadline: "达到复盘总时限", timeout: "超时",
+  non_transient: "非瞬时错误", review_deadline: "达到复盘总时限", timeout: "超时",
 };
 const turnReviewLabels = {
   completed: "已复盘", awaiting_review: "等待复盘", not_observed: "未进入复盘", not_requested: "未请求复盘",
@@ -1482,7 +1484,7 @@ function renderRetriesAndHealth(ov) {
         }
         if (canCloseRetry(r)) {
           const closeBtn = el("button", "核对后关闭", "danger small");
-          closeBtn.title = "复盘结果未确认时不会自动重试；核对回执与当前技能版本后可关闭";
+          closeBtn.title = "该记录已暂停自动重试；核对回执与当前状态后可人工关闭";
           closeBtn.onclick = async () => {
             const note = prompt("关闭原因（例如：写入已落盘，或后续复盘已覆盖）：", "");
             if (!note || !note.trim()) return;

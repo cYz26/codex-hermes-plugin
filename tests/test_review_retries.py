@@ -343,6 +343,22 @@ class NativeRetryContracts(unittest.TestCase):
         self.assertEqual((original["run_status"], original["uncertain"]), ("interrupted", [fact]))
         self.assertEqual(len(self.service.runtime.reviews), 1)
 
+    def test_blocked_non_transient_review_can_be_closed_without_retry(self):
+        self.fail_review(error="content_policy_blocked: historical record")
+        bridge = self.bridge()
+        bridge.reviews()
+        params = {"attempt_id": "failed-1", "close_without_retry": True,
+                  "note": "Historical non-transient failure inspected; no pending writes.",
+                  "evidence": "/audit/non-transient-closure.md"}
+        preview = bridge.rpc("review_retry", params)
+        self.assertEqual((preview["state"], preview["reason"], preview["can_close_without_retry"]),
+                         ("blocked", "non_transient", True))
+        applied = bridge.rpc("review_retry", {**params, "dry_run": False})
+        self.assertEqual((applied["state"], applied["applied"]), ("closed_without_retry", True))
+        bridge.retry_queue.sync(self.service, force=True)
+        self.assertEqual(bridge.retry_queue.summary()["counts"], {"closed_without_retry": 1})
+        self.assertEqual(len(self.service.runtime.reviews), 1)
+
     def bridge(self, **settings_overrides):
         from hermes_codex_learning.daemon import Bridge
         def read(**kwargs):

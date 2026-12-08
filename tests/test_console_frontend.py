@@ -82,10 +82,13 @@ const overview = {
             publication_policy: 'autonomous', publication_policy_enabled: true, update: {mode: 'auto', state: 'current', current: 'v0.23.6'}},
   pipeline: {total_turns: 42, pending_events: 0, incomplete_turns: 1, queued_reviews: 0, applications: {verified: 2}},
   counts: {reviews_7d: 5, reviews_total: 20, applied_changes_7d: 4, applied_changes_total: 15, reviews_failed_7d: 0,
-           pending_memory: 1, pending_publication: 0, pending_total: 1, rollbacks: 1, published_skills: 3, open_retries: 1},
+           pending_memory: 1, pending_publication: 0, pending_total: 1, rollbacks: 1, published_skills: 3, open_retries: 2},
   projects: [{path: '/proj-a', name: 'proj-a', review_count: 5, pending_total: 1},
              {path: '/proj-b', name: 'proj-b', review_count: 0, pending_total: 0}],
-  retries: [{attempt_id: 'att-1', project_name: 'proj-a', state: 'waiting', reason: 'timeout', updated: 1700000000}],
+  retries: [
+    {attempt_id: 'att-1', project_name: 'proj-a', state: 'waiting', reason: 'timeout', updated: 1700000000},
+    {attempt_id: 'att-2', project_name: 'proj-a', state: 'blocked', reason: 'non_transient', updated: 1699999000},
+  ],
   digests: [{date: '2026-12-03', preview: '复盘 10 轮'}],
 };
 const timeline = {
@@ -232,6 +235,9 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));
   tabs[3].onclick(); await tick(); await tick();
   assert(fullText(document.getElementById('digest-content')).includes('复盘 10 轮'));
+  const retriesBox = document.getElementById('retries-container');
+  assert(fullText(retriesBox).includes('非瞬时错误'));
+  assert(flatten(retriesBox).some(n => n.tag === 'button' && n.textContent === '核对后关闭'));
 
   // Project-specific results must render independently of the overview and ignore late responses.
   tabs[2].onclick(); await tick(); await tick();

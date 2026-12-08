@@ -15,6 +15,14 @@ _MODEL_UNAVAILABLE_RE = re.compile(
     r"(?i)requested model is currently unavailable|try another model|model_not_available|endpoint.*unavailable"
 )
 
+CLOSABLE_BLOCKED_REASONS = frozenset({
+    "unconfirmed_outcome",
+    REVIEW_DEADLINE,
+    "non_transient",
+    "model_unavailable",
+    "native_rejected",
+})
+
 
 def is_model_unavailable_error(error: str | None) -> bool:
     return bool(error and _MODEL_UNAVAILABLE_RE.search(str(error)))
@@ -201,7 +209,7 @@ class ReviewRetryQueue:
             if row is None:
                 raise ValueError("Attempt is not in the recovery queue; inspect learning_status after discovery")
             value = json.loads(row["payload"])
-            can_close = (value["state"] == "blocked" and value["reason"] in {"unconfirmed_outcome", REVIEW_DEADLINE}
+            can_close = (value["state"] == "blocked" and value["reason"] in CLOSABLE_BLOCKED_REASONS
                          and not value.get("child_intent") and value.get("next_retry_at") is None)
             applied = can_close and not dry_run
             if applied:
