@@ -5,6 +5,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from hermes_codex_learning.config import Settings
 from hermes_codex_learning.native_projection import (
@@ -99,11 +100,12 @@ class CrossLineSharingTests(unittest.TestCase):
         self.assertEqual(mems["USER.md"], "Prefers concise Chinese replies.")
         self.assertEqual(mems["MEMORY.md"], "Gateway uses port 11863.")
 
-        ctx = scoped_context(
-            self.settings, self.store,
-            {"memories": {}, "skills": [], "publications": {}, "bridge_provenance": {}},
-            str(self.project), "gateway",
-        )
+        with patch("hermes_codex_learning.shared_storage._raw_entries", return_value=[]):
+            ctx = scoped_context(
+                self.settings, self.store,
+                {"memories": {}, "skills": [], "publications": {}, "bridge_provenance": {}},
+                str(self.project), "gateway",
+            )
         self.assertEqual(ctx["hermes_native_memories"]["USER.md"], "Prefers concise Chinese replies.")
         self.assertEqual(ctx["hermes_native_memories"]["MEMORY.md"], "Gateway uses port 11863.")
         self.assertEqual(ctx["memories"], {})
