@@ -64,6 +64,30 @@ class BridgeReviews:
         return self._run(["approvals", decision, "--cwd", self.scope, "--id", identifier,
                           "--revision", revision], self._client())
 
+    def _memory_action_args(self, action, identifier, revision, operation):
+        if (not re.fullmatch(r"[a-f0-9]{8}", identifier) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+                or type(operation) is not int or not 0 <= operation < 100):
+            raise ValueError("请先核对要讨论的待审条目和版本。")
+        return ["approvals", action, "--cwd", self.scope, "--id", identifier, "--revision", revision,
+                "--operation", str(operation)]
+
+    def memory_comment(self, identifier, revision, operation, comment, request_id):
+        args = self._memory_action_args("comment", identifier, revision, operation)
+        if (not isinstance(comment, str) or not comment.strip() or len(comment) > 2000
+                or not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id)):
+            raise ValueError("请输入 1 至 2000 字的审批意见，然后重试。")
+        return self._run([*args, "--request-id", request_id], self._client(), stdin=comment)
+
+    def memory_adopt(self, identifier, revision, operation, message_id):
+        args = self._memory_action_args("adopt", identifier, revision, operation)
+        if not re.fullmatch(r"[a-f0-9]{64}", message_id):
+            raise ValueError("请选择这条记忆下的一项改写建议。")
+        return self._run([*args, "--message-id", message_id], self._client())
+
+    def approve_memory_item(self, identifier, revision, operation):
+        args = self._memory_action_args("approve", identifier, revision, operation)
+        return self._run(args, self._client())
+
     def publications(self):
         bridge = self._client()
         if not self.publication_enabled:
@@ -268,6 +292,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
             action = value.get("action")
             if action in {"approve", "reject"} and set(value) == {"action", "id", "revision"}:
                 result = self.server.reviews.decide(value["id"], value["revision"], action)
+            elif action == "memory_comment" and set(value) == {"action", "id", "revision", "operation", "comment", "request_id"}:
+                result = self.server.reviews.memory_comment(value["id"], value["revision"], value["operation"],
+                                                           value["comment"], value["request_id"])
+            elif action == "memory_adopt" and set(value) == {"action", "id", "revision", "operation", "message_id"}:
+                result = self.server.reviews.memory_adopt(value["id"], value["revision"], value["operation"], value["message_id"])
+            elif action == "memory_approve_item" and set(value) == {"action", "id", "revision", "operation"}:
+                result = self.server.reviews.approve_memory_item(value["id"], value["revision"], value["operation"])
             elif action in PUBLICATION_DECISIONS and set(value) == {"action", "name", "revision"}:
                 result = self.server.reviews.publication(action, value["name"], value["revision"])
             elif action in (*PUBLICATION_DECISIONS, "comment") and set(value) == {

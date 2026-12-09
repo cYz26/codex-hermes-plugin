@@ -30,7 +30,45 @@ def notification_scope(event: dict) -> str:
 
 def _pending_file(home: Path, target: str, identifier: str) -> bool:
     path = home / "pending" / PROPOSAL_DIRECTORIES[target] / (identifier + ".json")
-    return not path.is_symlink() and path.is_file()
+    return not any(p.is_symlink() for p in (path, path.parent, path.parent.parent)) and path.is_file()
+
+
+def _pending_home(settings, project):
+    from .memory_housekeeping import enabled
+    if enabled(settings, project):
+        from .shared_storage import directories
+        return directories(settings, project)[0]
+    return settings.home
+
+
+def _managed_record(settings, project, home, identifier):
+    from .memory_housekeeping import background_record, enabled
+    if not enabled(settings, project) or not _pending_file(home, "memory", identifier):
+        return None
+    path = home / "pending/memory" / (identifier + ".json")
+    try:
+        if path.stat().st_size <= 65536:
+            record = json.loads(path.read_bytes())
+            if background_record(record) and record.get("id") == identifier:
+                return record
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def background_memory_count(settings, store, project, identifiers):
+    from .memory_housekeeping import enabled, status_key
+    if not enabled(settings, project):
+        return 0
+    home = _pending_home(settings, project)
+    count = 0
+    for identifier in identifiers:
+        record = _managed_record(settings, project, home, identifier)
+        if record:
+            status = store.get(status_key(project, identifier), {})
+            if status.get("revision") != digest(record) or status.get("state") != "decision":
+                count += 1
+    return count
 
 
 def approval_notice(settings, event: dict) -> dict | None:
@@ -46,7 +84,10 @@ def approval_notice(settings, event: dict) -> dict | None:
             continue
         subsystem = "memory" if fact["tool"] == "memory" else "skills"
         target = "user" if subsystem == "memory" and fact.get("target") == "user" else subsystem
-        if _pending_file(settings.home, target, identifier):
+        home = _pending_home(settings, project)
+        if target == "memory" and _managed_record(settings, project, home, identifier):
+            continue
+        if _pending_file(home, target, identifier):
             proposals[target].add(identifier)
 
     counts, details, entities = [], [], []
@@ -84,8 +125,20 @@ def approval_is_pending(settings, store, notice: dict) -> bool:
         matches = current.get("review_notice") == notice["id"]
         return any(matches or digest(candidate) == notice.get("review_candidate")
                    for candidate, *_ in pending(settings, store, project, name=name))
-    return any(target in PROPOSAL_DIRECTORIES and ID_PATTERN.fullmatch(identifier)
-               and _pending_file(settings.home, target, identifier) for target, _, identifier in proposals)
+    home = _pending_home(settings, project)
+    for target, _, identifier in proposals:
+        if target not in PROPOSAL_DIRECTORIES or not ID_PATTERN.fullmatch(identifier) or not _pending_file(home, target, identifier):
+            continue
+        record = _managed_record(settings, project, home, identifier) if target == "memory" else None
+        if record:
+            from .memory_housekeeping import status_key
+            status = store.get(status_key(project, identifier), {})
+            if (notice.get("approval_subject") == "project_memory" and status.get("state") == "decision"
+                    and status.get("revision") == digest(record) and status.get("topic") == notice.get("review_candidate")):
+                return True
+        elif notice.get("approval_subject") != "project_memory":
+            return True
+    return False
 
 
 def update_notice_state(event: dict) -> str | None:
@@ -143,6 +196,8 @@ def message(event: dict) -> str:
 
 def _message(event: dict) -> str:
     kind = event.get("kind")
+    if kind == APPROVAL_REQUIRED and event.get("approval_subject") == "project_memory":
+        return "项目记忆有需要确认的差异"
     if kind == APPROVAL_RECEIPTS_ATTENTION:
         return f"项目记忆批量审批有 {event['count']} 笔回执待核对"
     if kind == "publication.applied":

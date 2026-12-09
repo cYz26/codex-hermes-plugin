@@ -90,6 +90,20 @@ class Store:
               attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, created REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS publication_feedback_topic ON publication_feedback(project,name,topic,created);
             CREATE INDEX IF NOT EXISTS publication_feedback_due ON publication_feedback(state,due);
+            CREATE TABLE IF NOT EXISTS memory_feedback(
+              id TEXT PRIMARY KEY, project TEXT NOT NULL, proposal TEXT NOT NULL, revision TEXT NOT NULL,
+              operation INTEGER NOT NULL, comment TEXT NOT NULL, state TEXT NOT NULL, answer TEXT, model TEXT,
+              attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL, created REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS memory_feedback_topic ON memory_feedback(project,proposal,revision,operation);
+            CREATE INDEX IF NOT EXISTS memory_feedback_due ON memory_feedback(state,due);
+            CREATE TABLE IF NOT EXISTS memory_suggestions(
+              message_id TEXT PRIMARY KEY, entry TEXT NOT NULL, result_revision TEXT UNIQUE);
+            CREATE TABLE IF NOT EXISTS memory_compactions(
+              id TEXT PRIMARY KEY, project TEXT NOT NULL, proposal TEXT NOT NULL, revision TEXT NOT NULL,
+              operation INTEGER, state TEXT NOT NULL, created REAL NOT NULL,
+              result_id TEXT, result_revision TEXT, operation_map TEXT, message TEXT);
+            CREATE INDEX IF NOT EXISTS memory_compactions_project ON memory_compactions(project,proposal,revision);
+            CREATE INDEX IF NOT EXISTS memory_compactions_state ON memory_compactions(state,created);
             CREATE TABLE IF NOT EXISTS retired_events(source_key TEXT PRIMARY KEY, id TEXT, created REAL);
             CREATE TABLE IF NOT EXISTS learning_requests(
               id TEXT PRIMARY KEY, project TEXT NOT NULL, chat TEXT NOT NULL,

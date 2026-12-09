@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .policy import published_resource, sharing_check
 from . import publication_discussion as discussion
+from .review_discussion import clean_comment, message_id
 from .store import digest, dumps
 
 UNASSESSED = 'data_classification_unassessed'
@@ -299,8 +300,8 @@ def decide(settings, store, project, name, revision, decision, read_current, *, 
         raise ValueError('需要明确批准共享或保留在本项目。')
     if not enabled(settings):
         raise ValueError('当前部署未启用个人技能共享审批。')
-    text = discussion.clean_comment(comment, required=decision == discussion.COMMENT)
-    identifier = discussion.message_id(project, name, revision, decision, text, request_id)
+    text = clean_comment(comment, required=decision == discussion.COMMENT)
+    identifier = message_id(project, name, revision, decision, text, request_id)
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
         existing = store.db.execute('SELECT * FROM publication_feedback WHERE id=?', (identifier,)).fetchone()

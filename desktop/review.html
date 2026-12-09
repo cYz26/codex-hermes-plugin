@@ -14,8 +14,14 @@ button.primary { color: white; background: #3565c6; border-color: #3565c6; } but
 .opinion { display: block; margin: 12px 0; }
 .opinion textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px; font: inherit; color: inherit; background: transparent; border: 1px solid #8590a3; border-radius: 6px; resize: vertical; }
 .exchange { white-space: pre-wrap; overflow-wrap: anywhere; }
+.memory-discussion { margin: 0 0 16px; }
+.memory-discussion > summary { width: fit-content; padding: 8px 2px; color: light-dark(#234b86, #a5c4ff); }
+.memory-suggestion { margin: 6px 0 14px; padding: 10px 12px; border: 1px solid light-dark(#dce0e8, #3c424e); border-radius: 7px; }
+.memory-item-actions { margin: 0 0 10px; }
+.memory-capacity { margin: 6px 0 12px; }
+.memory-capacity.over-limit { color: light-dark(#755013, #ffcf87); }
 button:not(:disabled):active { transform: translateY(1px); }
-button:focus-visible, summary:focus-visible { outline: 2px solid #5382dc; outline-offset: 3px; }
+button:focus-visible, summary:focus-visible, textarea:focus-visible { outline: 2px solid #5382dc; outline-offset: 3px; }
 .card { margin-top: 20px; padding: 20px; border-radius: 10px; background: light-dark(#fff, #23262d); border: 1px solid light-dark(#dce0e8, #3c424e); }
 .badge { font-size: 12px; padding: 3px 9px; border-radius: 14px; background: light-dark(#edf1f8, #354056); }
 .diff, .originals { margin: 10px 0 18px; }
@@ -81,6 +87,10 @@ pre { font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; white-space
       <h2>记忆待审</h2>
       <div id="counts" class="muted"></div>
       <div id="proposals"></div>
+      <details id="background-proposals" hidden>
+        <summary id="background-count"></summary>
+        <div id="background-cards"></div>
+      </details>
       <section id="history"></section>
       <section id="shared-learning-status" hidden></section>
     </section>
@@ -296,11 +306,66 @@ async function request(path, body) {
     byId("refresh-status").textContent = value.error;
     byId("refresh-status").className = "error";
   }
-  if (!response.ok || value.state === "failed") throw new Error(value.error || value.reason || "本次操作未完成");
+  if (!response.ok || value.state === "failed" && !value.compaction) throw new Error(value.error || value.reason || "本次操作未完成");
   return value;
 }
 function candidates() {
   return current ? current.proposals.filter(p => ["duplicate", "stale", "already_applied"].includes(p.state)) : [];
+}
+function memoryDiffId(id, revision, index) {
+  return "memory-diff-" + id + "-" + revision + "-" + index;
+}
+async function adoptSuggestion(proposal, entry, button) {
+  let revision;
+  await perform(button, "正在采用…", "/api/decision", {action: "memory_adopt", id: proposal.id,
+    revision: proposal.revision, operation: entry.operation, message_id: entry.id}, result => {
+    if (result.state !== "revised") return ["待审条目的更新尚未确认，请刷新后核对。", "warning"];
+    revision = result.revision;
+    return [result.compaction ? "改写已进入待审，Hermes 正在整理记忆。" : "待审条目已更新，请核对新差异后批准。", "success"];
+  });
+  if (!revision) return;
+  const diff = byId(memoryDiffId(proposal.id, revision, entry.operation));
+  if (diff?.tagName === "DETAILS") diff.open = true;
+  diff?.scrollIntoView({block: "center"});
+  diff?.focus({preventScroll: true});
+}
+function memoryDiscussion(proposal, change, index) {
+  const panel = node("details", undefined, "memory-discussion");
+  const summary = node("summary");
+  const thread = node("div");
+  thread.setAttribute("aria-live", "polite");
+  panel.append(summary, thread);
+  if (change.can_comment) {
+    const input = node("textarea");
+    input.rows = 2;
+    input.maxLength = 2000;
+    input.placeholder = "提问、补充事实，或请 Hermes 建议改写";
+    const field = node("label", "审批意见", "opinion");
+    field.append(input);
+    const send = node("button", "发送意见");
+    send.onclick = () => {
+      if (!input.value.trim()) { input.focus(); return; }
+      const extra = opinion(input);
+      return perform(send, "正在发送…", "/api/decision", {action: "memory_comment", id: proposal.id,
+        revision: proposal.revision, operation: index, ...extra}, result => {
+        if (result.state !== "comment_saved") return ["意见尚未确认，请核对后重试。", "warning"];
+        if (input.value.trim() === extra.comment) input.value = "";
+        delete input.dataset.requestId;
+        return ["意见已保存，答复会显示在这条记忆下。", "success"];
+      });
+    };
+    panel.append(field, send);
+  }
+  let rendered;
+  return {panel, update(discussion = []) {
+    const entries = discussion.filter(entry => entry.operation === index);
+    const key = JSON.stringify(entries);
+    if (key === rendered) return;
+    rendered = key;
+    panel.hidden = !entries.length && !change.can_comment;
+    summary.textContent = entries.length ? "讨论这条（" + entries.length + "）" : "讨论这条";
+    thread.replaceChildren(...discussionRows(entries, false, (entry, button) => adoptSuggestion(proposal, entry, button)));
+  }};
 }
 function render(value) {
   if (JSON.stringify(value) === JSON.stringify(current)) return;
@@ -322,43 +387,105 @@ function render(value) {
     }
   }
   const counts = value.counts || {};
-  byId("counts").textContent = "待审 " + (counts.pending || 0) + " 项 · 重复 " + (counts.duplicate || 0)
+  const quiet = value.proposals.filter(p => p.background_only);
+  byId("counts").textContent = "待你审批 " + (value.proposals.length - quiet.length) + " 项"
+    + (quiet.length ? " · 后台整理 " + quiet.length + " 份" : "") + " · 重复 " + (counts.duplicate || 0)
     + " 项 · 过期或已包含 " + ((counts.stale || 0) + (counts.already_applied || 0)) + " 项";
   byId("cleanup").disabled = !candidates().length;
   const container = byId("proposals");
   const cards = new Map();
   for (const proposal of value.proposals) {
-    const key = JSON.stringify(proposal);
+    const {discussion, ...details} = proposal;
+    const pendingDecision = (value.decisions || []).find(d => d.pending_id === proposal.id && d.revision === proposal.revision
+      && ["queued", "applying"].includes(d.state));
+    const activeDrafts = (proposal.compaction_requests || []).filter(request => request.draft_id
+      && value.proposals.some(row => row.id === request.draft_id));
+    const key = JSON.stringify([details, pendingDecision, activeDrafts]);
     const saved = memoryCards.get(proposal.id);
     if (saved?.key === key) {
+      for (const thread of saved.threads) thread.update(discussion);
       cards.set(proposal.id, saved);
       continue;
     }
     const card = node("article", undefined, "card");
     const heading = node("div", undefined, "row");
-    heading.append(node("h2", "提案 " + proposal.id), node("span", labels[proposal.state] || proposal.state, "badge"));
-    card.append(heading, node("p", proposal.reason, "muted"));
-    if (proposal.duplicate_of) card.append(node("p", "相同修改的保留提案：" + proposal.duplicate_of, "muted"));
-    for (const change of proposal.operations) {
-      card.append(node("h3", actions[change.action] || change.action));
-      card.append(comparison(change.action === "add" ? null : change.before, change.action === "remove" ? null : change.after,
-        ["当前记忆", "待审内容"], "无条目", "空内容"));
+    heading.append(node("h2", "提案 " + proposal.id), node("span", proposal.background_only ? "后台整理" : labels[proposal.state] || proposal.state, "badge"));
+    card.append(heading, node("p", proposal.housekeeping?.reason || proposal.reason, "muted"));
+    for (const issue of proposal.housekeeping?.issues || []) {
+      card.append(node("p", "第 " + (issue.index + 1) + " 项 · " + issue.reason, "muted"));
     }
+    if (proposal.duplicate_of) card.append(node("p", "相同修改的保留提案：" + proposal.duplicate_of, "muted"));
+    const batch = proposal.operations.length > 1;
+    const compactions = proposal.compaction_requests || [];
+    const awaitingCompaction = operation => compactions.some(request => request.operation === operation
+      && (request.state === "queued" || request.state === "ready" && value.proposals.some(row => row.id === request.draft_id)));
+    const threads = proposal.operations.map((change, index) => {
+      card.append(node("h3", actions[change.action] || change.action));
+      const diff = comparison(change.action === "add" ? null : change.before, change.action === "remove" ? null : change.after,
+        ["当前记忆", "待审内容"], "无条目", "空内容");
+      diff.id = memoryDiffId(proposal.id, proposal.revision, index);
+      diff.tabIndex = -1;
+      card.append(diff);
+      if (batch && proposal.can_approve) {
+        const controls = node("div", undefined, "row memory-item-actions");
+        const button = node("button", pendingDecision?.operation === index ? "等待后台批准…" : "批准此条");
+        button.disabled = Boolean(pendingDecision) || !change.can_approve_separately
+          || Boolean(change.approval_space_needed && (!proposal.can_compact || awaitingCompaction(index)));
+        button.onclick = () => decide(button, proposal, "approve", index);
+        controls.append(button);
+        if (!change.can_approve_separately) controls.append(node("span", "与同批次的其他变更有关联", "muted"));
+        if (change.approval_space_needed) controls.append(node("span", "单独写入还差 " + change.approval_space_needed + " 个字符的容量", "muted"));
+        card.append(controls);
+      }
+      const thread = memoryDiscussion(proposal, change, index);
+      thread.update(discussion);
+      card.append(thread.panel);
+      return thread;
+    });
     const controls = node("div", undefined, "row");
-    const approve = node("button", "批准此修改", "primary");
-    approve.disabled = !proposal.can_approve;
+    const approve = node("button", batch ? "批准全部待审条目" : "批准此修改", "primary");
+    const capacity = proposal.approval_capacity;
+    const overCapacity = Boolean(capacity?.shortfall_chars);
+    approve.disabled = Boolean(pendingDecision) || !proposal.can_approve
+      || Boolean(overCapacity && (!proposal.can_compact || awaitingCompaction(null)));
     approve.onclick = () => decide(approve, proposal, "approve");
     const reject = node("button", "丢弃提案");
-    reject.disabled = !proposal.can_reject;
+    reject.disabled = Boolean(pendingDecision) || !proposal.can_reject;
     reject.onclick = () => decide(reject, proposal, "reject");
+    if (capacity) {
+      const estimate = "批准后预计 " + capacity.projected_chars.toLocaleString("zh-CN") + " / "
+        + capacity.limit_chars.toLocaleString("zh-CN") + " 个字符";
+      card.append(node("p", estimate + (overCapacity ? "，还需缩短 " + capacity.shortfall_chars.toLocaleString("zh-CN")
+        + " 个字符。" : "。"), "memory-capacity " + (overCapacity ? "over-limit" : "muted")));
+    }
+    if (proposal.compaction_draft) card.append(node("p", "Hermes 已整理记忆，请核对差异后批准。", "muted"));
+    for (const request of compactions) {
+      const scope = request.operation == null ? "" : "第 " + (request.operation + 1) + " 条 · ";
+      const text = request.state === "queued" ? "Hermes 正在整理记忆…" : request.message;
+      if (text) card.append(node("p", scope + text, "muted"));
+    }
     controls.append(approve, reject);
     card.append(controls);
-    cards.set(proposal.id, {key, card});
+    cards.set(proposal.id, {key, card, threads});
   }
-  const visible = Array.from(cards.values(), item => item.card);
-  if (!visible.length) visible.push(node("p", "当前项目没有待审记忆修改。", "card"));
-  if (visible.length !== container.children.length || visible.some((card, i) => card !== container.children[i])) {
-    container.replaceChildren(...visible);
+  const visible = value.proposals.filter(p => !p.background_only).map(p => cards.get(p.id).card);
+  if (!cards.size) visible.push(node("p", "当前项目没有待审记忆修改。", "card"));
+  const panel = byId("background-proposals");
+  const backgroundCards = byId("background-cards");
+  panel.hidden = !quiet.length;
+  byId("background-count").textContent = "后台整理（" + quiet.length + "）";
+  const focused = document.activeElement?.tagName === "TEXTAREA" && byId("memory-section").contains(document.activeElement)
+    ? document.activeElement : null;
+  const selection = focused && [focused.selectionStart, focused.selectionEnd];
+  for (const [target, items] of [[container, visible], [backgroundCards, quiet.map(p => cards.get(p.id).card)]]) {
+    if (items.length !== target.children.length || items.some((card, i) => card !== target.children[i])) {
+      target.replaceChildren(...items);
+    }
+  }
+  if (focused?.isConnected && document.activeElement !== focused) {
+    if (backgroundCards.contains(focused)) panel.open = true;
+    focused.focus({preventScroll:true});
+    focused.setSelectionRange(...selection);
   }
   memoryCards = cards;
   const history = byId("history");
@@ -366,9 +493,18 @@ function render(value) {
   if (value.decisions && value.decisions.length) {
     history.append(node("h2", "最近处理结果"));
     for (const result of value.decisions.slice().reverse()) {
-      const outcome = result.state === "approved" ? "已批准并写入" : result.state === "rejected" ? "已丢弃"
+      const approved = result.operation == null ? "已批准并写入" : "已批准第 " + (result.operation + 1)
+        + " 条 · 另有 " + result.remaining_count + " 条继续待审";
+      const outcome = result.state === "approved" ? approved : result.state === "rejected" ? "已丢弃"
+        : ["queued", "applying"].includes(result.state) ? "等待后台处理"
         : result.state === "approved_pending_cleanup" ? "已写入，待清理提案" : "操作未完成";
-      history.append(node("p", new Date(result.at * 1000).toLocaleString() + " · " + result.pending_id + " · " + outcome));
+      history.append(node("p", new Date(result.at * 1000).toLocaleString() + " · " + result.pending_id + " · "
+        + (result.automatic ? (result.housekeeping_summary || "后台整理") + " · " : "") + outcome));
+      if (result.discussion?.length) {
+        const thread = node("details");
+        thread.append(node("summary", "查看讨论"), ...discussionRows(result.discussion, true));
+        history.append(thread);
+      }
     }
   }
 }
@@ -401,14 +537,27 @@ function resource(candidate, file) {
   panel.open = file.path === "SKILL.md" && file.change !== "unchanged";
   return panel;
 }
-function discussionRows(entries = []) {
+function discussionRows(entries = [], showOperation = false, adopt) {
   return entries.map(entry => {
     const row = node("div", undefined, "exchange");
     const who = entry.action === "approve_generic" ? "你的批准意见" : entry.action === "keep_project" ? "你的保留意见" : "你";
-    row.append(node("strong", who + " · " + entry.version.slice(0, 10)), node("p", entry.comment));
+    const context = entry.operation === undefined ? " · " + entry.version.slice(0, 10)
+      : showOperation ? " · 第 " + (entry.operation + 1) + " 条" : "";
+    row.append(node("strong", who + context), node("p", entry.comment));
     if (entry.answer) row.append(node("strong", "Hermes"), node("p", entry.answer));
     else if (entry.state === "queued") row.append(node("p", "Hermes 正在准备答复…", "muted"));
     else if (entry.state === "failed") row.append(node("p", "暂时无法答复，意见已保存，可再次发送。", "muted"));
+    else if (entry.state === "unavailable") row.append(node("p", "待审条目已变化或不可用，意见已保存。", "muted"));
+    if (entry.suggested_entry) {
+      const suggestion = node("div", undefined, "memory-suggestion");
+      suggestion.append(node("strong", entry.adopted ? "已采用的改写" : "建议改写"), node("p", entry.suggested_entry));
+      if (adopt && entry.can_adopt) {
+        const button = node("button", "采用建议");
+        button.onclick = () => adopt(entry, button);
+        suggestion.append(button);
+      }
+      row.append(suggestion);
+    }
     return row;
   });
 }
@@ -588,14 +737,26 @@ async function perform(button, working, path, body, outcome) {
     }
   }
 }
-function decide(button, proposal, decision) {
-  const text = decision === "approve" ? "批准提案 " + proposal.id + " 并写入上方显示的修改？"
+function decide(button, proposal, decision, operation = null) {
+  if (button.disabled) return;
+  const item = operation !== null;
+  const text = item ? "批准第 " + (operation + 1) + " 条修改？其余条目继续待审。"
+    : decision === "approve" ? "批准提案 " + proposal.id + " 并写入上方显示的全部待审修改？"
     : "丢弃提案 " + proposal.id + "？原记忆会保留。";
-  if (!confirm(text)) return message("已取消，未提交决定。");
+  const overCapacity = item ? proposal.operations[operation]?.approval_space_needed : proposal.approval_capacity?.shortfall_chars;
+  if (!confirm(text + (decision === "approve" && overCapacity ? "容量不足时，Hermes 会先生成一份整理稿。" : "")))
+    return message("已取消，未提交决定。");
   perform(button, decision === "approve" ? "正在批准…" : "正在丢弃…", "/api/decision",
-    {action: decision, id: proposal.id, revision: proposal.revision}, result => result.state === "approved" && result.applied
-      ? ["提案已批准并写入记忆。", "success"] : result.state === "rejected" ? ["提案已丢弃，原记忆保留。", "success"]
-      : result.applied ? ["修改已写入，提案还需要清理。", "warning"] : ["这条提案已被处理或发生变化，请核对当前状态。", "warning"]);
+    {action: item ? "memory_approve_item" : decision, id: proposal.id, revision: proposal.revision,
+      ...(item ? {operation} : {})}, result => {
+      if (result.compaction) return [result.compaction.state === "ready" ? "已有整理稿等待确认。" : "容量不足，Hermes 正在整理记忆。"];
+      if (result.state === "approved" && result.applied) return [item ? "此条已写入，另有 " + result.remaining_count
+        + " 条继续待审。" : "提案已批准并写入记忆。", "success"];
+      if (["queued", "applying"].includes(result.state)) return ["已提交批准，等待后台写入。"];
+      if (result.state === "rejected") return ["提案已丢弃，原记忆保留。", "success"];
+      if (result.applied) return ["修改已写入，提案还需要清理。", "warning"];
+      return [result.error || "提案已变化或操作尚未完成，请核对当前状态。", "warning"];
+    });
 }
 function opinion(input) {
   const comment = input?.value?.trim();

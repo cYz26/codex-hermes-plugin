@@ -240,6 +240,7 @@ def _live_runtime_info(settings: Settings, store: ReadStore) -> dict:
 
 
 def overview(settings: Settings, store: ReadStore, *, project: str | None = None, now: float | None = None) -> dict:
+    from .notify import background_memory_count
     now = time.time() if now is None else now
     selected_project = _project_filter(settings, project)
     projects = _authorized_projects(settings, store)
@@ -351,7 +352,9 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     total_rollbacks = 0
     for proj in projects:
         pub_view = list_publication_pending(settings, store, proj)
-        pending_mem = len(pending_memory_map.get(proj, []))
+        identifiers = pending_memory_map.get(proj, [])
+        background_mem = background_memory_count(settings, store, proj, identifiers)
+        pending_mem = len(identifiers) - background_mem
         pending_pub = len(pub_view.get("candidates") or [])
         rollbacks_n = len(pub_view.get("rollbacks") or [])
         if selected_project is None or proj == selected_project:
@@ -367,6 +370,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "applied_count": stats.get("applied", 0),
             "last_review_at": stats.get("last_review_at") or None,
             "pending_memory_count": pending_mem,
+            "background_memory_count": background_mem,
             "pending_publication_count": pending_pub,
             "rollback_count": rollbacks_n,
             "pending_total": pending_mem + pending_pub,

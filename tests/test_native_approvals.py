@@ -112,6 +112,33 @@ class NativeApprovalTests(unittest.TestCase):
         self.assertEqual(self.memory.read_bytes(), before)
         self.assertTrue(pending.exists())
 
+    def test_adopt_rewrites_native_pending_under_the_same_id_without_writing_memory(self):
+        from hermes_codex_learning.memory_discussion import adopt, present
+
+        identifier = self.stage()
+        project = str(self.project)
+        original = self.reviews.list(project, identifier)["proposals"][0]
+        revision = original["revision"]
+        message = digest([project, identifier, revision, "fixture reply"])
+        draft = "Project fixture: operator-selected rewrite"
+        with self.store.db:
+            self.store.db.execute("INSERT INTO memory_feedback(id,project,proposal,revision,operation,comment,state,due,created) "
+                                  "VALUES (?,?,?,?,0,'请改写','answered',0,0)", (message, project, identifier, revision))
+            self.store.db.execute("INSERT INTO memory_suggestions(message_id,entry) VALUES (?,?)", (message, draft))
+        before = self.memory.read_bytes()
+        adopted = adopt(self.settings, self.store, project, {"id": identifier, "revision": revision,
+                                                             "operation": 0, "message_id": message})
+        self.assertEqual(self.memory.read_bytes(), before)
+        updated, = present(self.store, self.reviews.list(project, identifier))["proposals"]
+        self.assertEqual(updated["revision"], adopted["revision"])
+        self.assertEqual(updated["operations"][0]["after"], draft)
+        self.assertTrue(updated["discussion"][0]["adopted"])
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            self.reviews.decide(project, identifier, revision, "approve")
+        self.assertEqual(self.reviews.decide(project, identifier, updated["revision"], "approve")["state"], "approved")
+        self.assertIn(draft, self.memory.read_text())
+        self.assertIn(self.foreign, self.memory.read_text())
+
     def test_duplicate_cleanup_uses_native_rejection_without_changing_memory(self):
         first = self.stage()
         second = self.stage()

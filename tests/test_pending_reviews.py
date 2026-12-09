@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from hermes_codex_learning.config import Settings
 from hermes_codex_learning.store import Store, digest
@@ -105,6 +105,31 @@ class PendingReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "changed"):
             self.reviews.decide(str(self.project), "11111111", revision, "approve")
         self.assertTrue(all(call.args[0] == "inspect" for call in self.native.call_args_list))
+
+    def test_queued_memory_comment_rechecks_legacy_pending_revision_after_restart(self):
+        from hermes_codex_learning.memory_discussion import DiscussionResponder, present, submit
+
+        item = self.record("11111111")
+        self.native.return_value = [item]
+        project = str(self.project)
+        card, = present(self.store, self.reviews.list(project))["proposals"]
+        request = {"id": card["id"], "revision": card["revision"], "operation": 0,
+                   "comment": "为什么要替换原内容？", "request_id": "q1"}
+        with patch("hermes_codex_learning.approvals.NativeApprovals", return_value=self.native):
+            saved = submit(self.settings, self.store, project, request)
+            self.assertEqual(saved["answer_state"], "queued")
+            self.assertTrue(card["operations"][0]["can_comment"])
+            item["record"]["payload"]["operations"][0]["content"] = "different draft"
+            restarted = DiscussionResponder()
+            self.addCleanup(restarted.close)
+            with patch("hermes_codex_learning.publication_guardian.run_auxiliary") as provider:
+                restarted.wake(self.settings, self.store)
+                restarted.future.result(timeout=5)
+                provider.assert_not_called()
+            new_card, = present(self.store, self.reviews.list(project))["proposals"]
+            self.assertNotEqual(new_card["revision"], card["revision"])
+            self.assertEqual(new_card["discussion"], [])
+            self.assertEqual(submit(self.settings, self.store, project, request)["answer_state"], "unavailable")
 
     def test_cleanup_is_previewed_and_keeps_the_canonical_pending_proposal(self):
         items = [self.record("11111111"), self.record("22222222", created=2),

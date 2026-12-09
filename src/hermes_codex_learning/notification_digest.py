@@ -5,6 +5,7 @@ import json
 import time
 from collections import Counter
 from datetime import date, datetime, time as local_time, timedelta
+from itertools import chain
 from zoneinfo import ZoneInfo
 
 from .notice_presentation import brief
@@ -18,12 +19,22 @@ LAST_REPORT_DATE = "notification-digest:last-date"
 
 
 def render(day, timezone, events):
+    from .memory_housekeeping import LABELS
     reviews, kinds, projects = Counter(), Counter(), Counter()
+    housekeeping = Counter()
+    document_sources = set()
+    unresolved_housekeeping = 0
     scheduled_retries, shared_skills = set(), set()
     changes = approvals = important = recovered = 0
     for event in events:
         kind = event["kind"]
         kinds[kind] += 1
+        if kind == "memory.housekeeping" and event["state"] in {"applied", "rejected"}:
+            housekeeping.update(LABELS[k] for k in event["basis"] if k in LABELS)
+            for proof in event.get("references", []):
+                document_sources.add(brief(event["project"] + "/" + proof["path"], 220))
+        elif kind == "memory.housekeeping":
+            unresolved_housekeeping += 1
         if kind == "review.finished":
             reviews[event.get("run_status")] += 1
             if project := event.get("project"):
@@ -52,6 +63,14 @@ def render(day, timezone, events):
     ) if reviews[status])
     lines.append(f"- 复盘 {reviews.total()} 轮，记录到 {changes} 项生效变更。" + (f"{outcomes}。" if outcomes else ""))
     lines.append(f"- 待审批提醒 {approvals} 条，重要异常或升级提醒 {important} 条。")
+    if housekeeping or kinds["memory.housekeeping"] or kinds["memory.housekeeping.deferred"]:
+        details = [f"{kind} {count} 项" for kind, count in housekeeping.items()]
+        if kinds["memory.housekeeping.deferred"]:
+            details.append(f"暂缓整理记录 {kinds['memory.housekeeping.deferred']} 条")
+        if unresolved_housekeeping:
+            details.append(f"尚未办结的处理记录 {unresolved_housekeeping} 条")
+        lines.append("- 项目记忆后台整理：" + ("，".join(details) or "处理结果待核对") + "。")
+        lines.extend(f"  - 文档依据 {source}" for source in sorted(document_sources))
     lines.append(f"- 通用技能共享 {kinds['publication.applied']} 次，候选待检查记录 {kinds['publication.pending']} 条。")
     if shared_skills:
         names = "、".join(sorted(shared_skills)[:8])
@@ -86,10 +105,13 @@ def write_due(settings, store, *, now=None):
         end = datetime.combine(next_day, local_time.min, zone).timestamp()
         rows = store.db.execute(
             "SELECT payload FROM notices WHERE created>=? AND created<? AND json_extract(payload,'$.kind') IN "
-            "('review.finished','review.retry_scheduled','approval.required','publication.applied','publication.pending','update.notice') "
+            "('review.finished','review.retry_scheduled','approval.required','publication.applied','publication.pending','update.notice',"
+            "'memory.housekeeping.deferred') "
             "ORDER BY seq", (start, end))
+        from .memory_housekeeping import digest_events
         report = render(day, settings.notification_digest_timezone or "宿主本地时区",
-                        (json.loads(row[0]) for row in rows))
+                        chain((json.loads(row[0]) for row in rows),
+                              digest_events(store, start, end, settings.memory_housekeeping_projects)))
         atomic_text(folder / f"{day}.md", report)
         atomic_text(folder / "latest.md", report)
         store.set(LAST_REPORT_DATE, day.isoformat())

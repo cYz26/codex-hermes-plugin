@@ -16,7 +16,7 @@ try:
     from tools.memory_tool import MemoryStore, apply_memory_pending, load_on_disk_store
     from tools.memory_tool_store import _patch_entry
     from tools import write_approval
-    from hermes_codex_learning.approvals import ID_PATTERN, inspect_record
+    from hermes_codex_learning.approvals import ID_PATTERN, inspect_record, memory_limits
     from hermes_codex_learning.store import digest
 
     home = get_hermes_home().resolve()
@@ -27,9 +27,10 @@ try:
         raise ValueError("Approval request exceeds 64 KiB")
     request = json.loads(raw)
     action = request.get("action")
-    if action not in {"inspect", "approve", "reject"}:
+    if action not in {"inspect", "approve", "reject", "revise"}:
         raise ValueError("Unsupported native approval action")
     entries = MemoryStore._read_file(home / "memories/MEMORY.md")
+    capacity = memory_limits().get("memory") if action == "inspect" else None
     result = []
     identifiers = request.get("ids", []) if action == "inspect" else [request.get("id")]
     for identifier in identifiers:
@@ -44,7 +45,7 @@ try:
             record = write_approval.get_pending(write_approval.MEMORY, identifier)
             if record is None or record.get("id") != identifier:
                 raise ValueError("Native pending proposal is invalid")
-            result.append(inspect_record(record, entries, patcher=_patch_entry))
+            result.append(inspect_record(record, entries, patcher=_patch_entry, capacity=capacity))
     if action != "inspect":
         if len(result) != 1:
             raise ValueError("Native pending proposal no longer exists")
@@ -55,6 +56,20 @@ try:
             removed = write_approval.discard_pending(write_approval.MEMORY, identifiers[0])
             result = {"state": "rejected" if removed else "not_found", "applied": False,
                       "pending_removed": removed}
+        elif action == "revise":
+            from hermes_codex_learning.memory_revision import revised_record, write_pending
+
+            index = request.get("operation")
+            if item["state"] != "pending" or type(index) is not int or not 0 <= index < len(item["changes"]):
+                raise ValueError("待审条目已变化，请刷新后重试。")
+            updated = revised_record(item["record"], index, request["entry"], request["message_id"])
+            actual = digest(updated)
+            if actual != request.get("new_revision"):
+                raise ValueError("待审提案的修订无法确认。")
+            if len(json.dumps(updated, ensure_ascii=False, indent=2).encode()) >= 65536:
+                raise ValueError("更新后的待审提案过大。")
+            write_pending(path, identifiers[0], request["revision"], updated)
+            result = {"state": "revised", "revision": actual}
         else:
             if item["state"] != "pending":
                 raise ValueError("Native pending proposal is stale or unsupported; refresh the review")

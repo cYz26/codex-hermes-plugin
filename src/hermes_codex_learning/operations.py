@@ -128,7 +128,7 @@ def execute(args):
         from .ipc import request
         params = {"cwd": args.cwd, "action": args.action, "name": args.name, "revision": args.revision, "file": args.file}
         if args.comment_stdin or args.comment is not None:
-            from .publication_discussion import MAX_COMMENT, clean_comment
+            from .review_discussion import MAX_COMMENT, clean_comment
             if args.action not in {"comment", "approve_generic", "keep_project"}:
                 raise ValueError("这个操作不接收审批意见。")
             params["comment"] = clean_comment(sys.stdin.read(MAX_COMMENT + 1) if args.comment_stdin else args.comment,

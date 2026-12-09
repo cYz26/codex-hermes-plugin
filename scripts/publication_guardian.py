@@ -16,6 +16,20 @@ request = json.loads(payload)
 if request.get("mode") == "publication_discussion":
     from hermes_codex_learning.publication_discussion import native_reply
     print(json.dumps(native_reply(request)))
+elif request.get("mode") == "memory_discussion":
+    from hermes_codex_learning.memory_discussion import native_reply
+    print(json.dumps(native_reply(request)))
+elif request.get("mode") == "memory_housekeeping":
+    from hermes_codex_learning.memory_review import PROMPT
+    from hermes_codex_learning.review_discussion import native_reply
+    print(json.dumps(native_reply(request, PROMPT)))
+elif request.get("mode") == "project_memory_admission":
+    from hermes_codex_learning.memory_admission import PROMPT
+    from hermes_codex_learning.review_discussion import native_reply
+    print(json.dumps(native_reply(request, PROMPT)))
+elif request.get("mode") == "memory_compaction":
+    from hermes_codex_learning.memory_compaction import native_plan
+    print(json.dumps(native_plan(request)))
 elif request.get("mode") in {"scope_audit", "scope_audit_check", "preference_evidence"}:
     from hermes_codex_learning.routing_audit import native_plan
     print(json.dumps(native_plan(request)))

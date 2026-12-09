@@ -204,6 +204,31 @@ class BridgeConsole:
             raise ValueError("请先查看提案差异，再提交带精确版本的决定")
         return self._run(["approvals", decision, "--cwd", project, "--id", identifier, "--revision", revision], retryable=False)
 
+    def _memory_action_args(self, action, project, identifier, revision, operation):
+        project = self.ensure_authorized_project(project)
+        if (not HEX8.fullmatch(identifier) or not HEX64.fullmatch(revision)
+                or type(operation) is not int or not 0 <= operation < 100):
+            raise ValueError("请先核对要讨论的待审条目和版本。")
+        return ["approvals", action, "--cwd", project, "--id", identifier, "--revision", revision,
+                "--operation", str(operation)]
+
+    def memory_comment(self, project, identifier, revision, operation, comment, request_id):
+        args = self._memory_action_args("comment", project, identifier, revision, operation)
+        if (not isinstance(comment, str) or not comment.strip() or len(comment) > 2000
+                or not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id)):
+            raise ValueError("请输入 1 至 2000 字的审批意见，然后重试。")
+        return self._run([*args, "--request-id", request_id], retryable=False, stdin=comment)
+
+    def memory_adopt(self, project, identifier, revision, operation, message_id):
+        args = self._memory_action_args("adopt", project, identifier, revision, operation)
+        if not HEX64.fullmatch(message_id):
+            raise ValueError("请选择这条记忆下的一项改写建议。")
+        return self._run([*args, "--message-id", message_id], retryable=False)
+
+    def approve_memory_item(self, project, identifier, revision, operation):
+        args = self._memory_action_args("approve", project, identifier, revision, operation)
+        return self._run(args, retryable=False)
+
     def approval_history(self, project: str, request_ids: list[str]) -> dict:
         project = self.ensure_authorized_project(project)
         if not 1 <= len(request_ids) <= 20 or any(not HEX64.fullmatch(identifier) for identifier in request_ids):
@@ -292,7 +317,7 @@ class BridgeConsole:
         else:
             target_projects = [
                 p for p in all_projects
-                if p.get("pending_memory_count") or p.get("pending_publication_count") or p.get("rollback_count")
+                if p.get("pending_memory_count") or p.get("background_memory_count") or p.get("pending_publication_count") or p.get("rollback_count")
             ]
             # If nothing is pending globally, still show the top active project's recent decisions.
             if not target_projects and all_projects:
@@ -672,6 +697,16 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if action in {"memory_approve", "memory_reject"} and set(payload) == {"action", "project", "id", "revision"}:
                 decision = "approve" if action == "memory_approve" else "reject"
                 result = backend.approvals_decide(payload["project"], payload["id"], payload["revision"], decision)
+            elif action == "memory_comment" and set(payload) == {
+                    "action", "project", "id", "revision", "operation", "comment", "request_id"}:
+                result = backend.memory_comment(payload["project"], payload["id"], payload["revision"],
+                                                payload["operation"], payload["comment"], payload["request_id"])
+            elif action == "memory_adopt" and set(payload) == {
+                    "action", "project", "id", "revision", "operation", "message_id"}:
+                result = backend.memory_adopt(payload["project"], payload["id"], payload["revision"],
+                                              payload["operation"], payload["message_id"])
+            elif action == "memory_approve_item" and set(payload) == {"action", "project", "id", "revision", "operation"}:
+                result = backend.approve_memory_item(payload["project"], payload["id"], payload["revision"], payload["operation"])
             elif action == "memory_prune" and set(payload) == {"action", "project", "revision"}:
                 result = backend.approvals_prune(payload["project"], payload["revision"])
             elif action in {"publication_approve", "publication_keep", "publication_rollback"} and set(payload) == {

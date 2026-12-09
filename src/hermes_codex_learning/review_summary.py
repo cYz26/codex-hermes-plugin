@@ -178,10 +178,14 @@ def install_summary_capture(runtime, settings=None) -> None:
         def fork(parent, history, prompt, task_cfg, review_run, st, review_memory=False, explicit=False):
             own_review = parent.session_id == handle
             routed = False
-            if own_review and scoped_storage and not settings.data_policy:
+            project = None
+            if own_review and scoped_storage:
                 from agent.shared_learning_scope import current
                 scope = current.get()
-                if scope and scope.project and intent.get("reason") in REVIEW_REASONS and not intent.get("request_id"):
+                if scope:
+                    project = scope.project
+            if own_review and scoped_storage and not settings.data_policy:
+                if project and intent.get("reason") in REVIEW_REASONS and not intent.get("request_id"):
                     # Preserve the native retry/focus suffix. Replace only a genuine native
                     # prompt; enterprise and workflow-only evidence have their own contract.
                     key = background_review._PROMPT_NAME_BY_SCOPE[(intent["memory"], intent["skills"])]
@@ -192,17 +196,21 @@ def install_summary_capture(runtime, settings=None) -> None:
                         routed = True
             if own_review and automatic_skills:
                 prompt += GUIDANCE
-            if own_review and scoped_storage and not routed:
-                from agent.shared_learning_scope import current
-                if (scope := current.get()) is not None and scope.project:
-                    if review_memory and parent._memory_enabled:
-                        prompt += _PROJECT_MEMORY_PROMPT
-                    if intent.get("skills"):
-                        prompt += _PROJECT_SKILL_PROMPT
+            if project and not routed:
+                if review_memory and parent._memory_enabled:
+                    prompt += _PROJECT_MEMORY_PROMPT
+                if intent.get("skills"):
+                    prompt += _PROJECT_SKILL_PROMPT
+            admission = nullcontext()
+            if (project and review_memory and not explicit and intent.get("reason") in REVIEW_REASONS
+                    and not intent.get("request_id") and source.get("executor") != EXECUTOR):
+                from .memory_admission import GUIDANCE as MEMORY_GUIDANCE, admit_writes
+                prompt += MEMORY_GUIDANCE
+                admission = admit_writes(settings, project, history)
             if own_review and collect:
                 prompt += SUMMARY_PROMPT
             try:
-                with (constrain_writes() if own_review and automatic_skills else nullcontext()), \
+                with admission, (constrain_writes() if own_review and automatic_skills else nullcontext()), \
                         (routed_requests(handle, history, settings) if routed else nullcontext()):
                     return native_fork(parent, history, prompt, task_cfg, review_run, st, review_memory, explicit)
             finally:

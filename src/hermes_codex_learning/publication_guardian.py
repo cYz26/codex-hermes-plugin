@@ -300,7 +300,9 @@ def run_auxiliary(settings, request):
                              input=dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env={**os.environ, **settings.native_environment()},
                              timeout=80 if request.get("mode") in {"autonomous", "scope_audit", "scope_audit_check",
-                                                                   "publication_discussion"} else 45, check=True)
+                                                                   "publication_discussion", "memory_discussion",
+                                                                   "memory_compaction", "memory_housekeeping",
+                                                                   "project_memory_admission"} else 45, check=True)
     return json.loads(process.stdout)
 
 

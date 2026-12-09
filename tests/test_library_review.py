@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -38,7 +39,9 @@ class AutoRoutingTests(unittest.TestCase):
             bg._run_review_fork(parent, history, base + "\nretry evidence", {}, None, SimpleNamespace(),
                                 intent["memory"], False)
         runtime = SimpleNamespace(review=review)
-        with patch.dict(sys.modules, modules), patch.object(audit, "confirmed_preference",
+        with patch.dict(sys.modules, modules), \
+                patch("hermes_codex_learning.memory_admission.admit_writes", return_value=nullcontext()), \
+                patch.object(audit, "confirmed_preference",
                 side_effect=lambda settings, claim, messages: claim == text):
             install_summary_capture(runtime, SimpleNamespace(uses_scoped_storage=True, data_policy={}))
             for mem, skills, reason in [(False, True, "native_threshold"), (True, False, "idle_flush"),

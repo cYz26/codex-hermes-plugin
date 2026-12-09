@@ -130,6 +130,7 @@ const knowledge = {
 const digest = {date: '2026-12-03', available: [{date: '2026-12-03', preview: '复盘 10 轮'}], content: '# 日报\n\n- 复盘 10 轮。'};
 const rejectRequest = 'c'.repeat(64);
 let rejectState = 'queued';
+let overflowApproval = false;
 
 const context = {
   document, TextEncoder, URLSearchParams,
@@ -143,6 +144,10 @@ const context = {
     if (blocked.has(path)) await blocked.get(path);
     if (options.method === 'POST') {
       const {action} = JSON.parse(options.body);
+      if (action === 'memory_approve' && overflowApproval) {
+        approvals.groups[0].memory.proposals[0].compaction_requests = [{state:'queued', operation:null}];
+        return {ok: true, json: async () => ({state:'compaction_queued', compaction:{state:'queued'}})};
+      }
       return {ok: true, json: async () => action === 'memory_reject'
         ? {state: 'queued', request_id: rejectRequest} : {state: 'ok'}};
     }
@@ -193,11 +198,38 @@ const tick = () => new Promise(r => setImmediate(r));
   tabs[1].onclick();
   await tick(); await tick();
   const appBox = document.getElementById('approvals-container');
+  const fixture = approvals.groups[0].memory.proposals[0];
+  approvals.groups[0].memory.proposals.push({...fixture, id: '22222222', summary: '保留原文的草稿', background_only: true});
+  tabs[1].onclick(); await tick(); await tick();
+  const background = flatten(appBox).find(n => n.tag === 'details' && n.children[0]?.textContent === '后台整理（1）');
+  assert(background && !background.open && fullText(background).includes('保留原文的草稿'));
+  assert(document.getElementById('approvals-summary').textContent.includes('待你审批 1 项 · 后台整理 1 份'));
+  approvals.groups[0].memory.proposals.pop();
+  const singleOperation = fixture.operations;
+  fixture.operations = [
+    {...singleOperation[0], can_approve_separately: true},
+    {action: 'add', after: '新增条目', can_approve_separately: true, approval_space_needed: 21},
+  ];
+  fixture.approval_capacity = {used_chars: 2192, projected_chars: 2221, limit_chars: 2200, shortfall_chars: 21};
+  tabs[1].onclick(); await tick(); await tick();
+  assert(fullText(appBox).includes('批准后预计 2,221 / 2,200 个字符，还需缩短 21 个字符。'));
+  const buttons = label => flatten(appBox).filter(n => n.tag === 'button' && n.textContent === label);
+  const [batchApprove] = buttons('批准全部待审条目');
+  assert(batchApprove.disabled);
+  assert.deepStrictEqual(buttons('批准此条').map(n => n.disabled), [false, true]);
+  confirmOk = true;
+  await batchApprove.onclick();
+  assert.strictEqual(calls.filter(c => c.method === 'POST').length, 0);
+
+  fixture.operations = singleOperation;
+  fixture.approval_capacity = {used_chars: 2192, projected_chars: 1505, limit_chars: 2200, shortfall_chars: 0};
+  tabs[1].onclick(); await tick(); await tick();
+  assert(fullText(appBox).includes('批准后预计 1,505 / 2,200 个字符。'));
   const marks = flatten(appBox).filter(n => n.tag === 'mark').map(fullText);
   assert.deepStrictEqual(marks, ['30', '60']);
   const approveBtn = flatten(appBox).find(n => n.tag === 'button' && n.textContent === '批准此修改');
   const rollbackBtn = flatten(appBox).find(n => n.tag === 'button' && n.textContent === '撤回自动共享');
-  assert(approveBtn && rollbackBtn);
+  assert(approveBtn && !approveBtn.disabled && rollbackBtn);
   confirmOk = false;
   await approveBtn.onclick();
   assert.strictEqual(calls.filter(c => c.method === 'POST').length, 0);
@@ -209,6 +241,26 @@ const tick = () => new Promise(r => setImmediate(r));
     {action: 'memory_approve', project: '/proj-a', id: '11111111', revision: 'a'.repeat(64)},
     {action: 'publication_rollback', project: '/proj-a', name: 'demo-skill', revision: 'b'.repeat(64)},
   ]);
+
+  overflowApproval = true;
+  fixture.can_compact = true;
+  fixture.operations = [singleOperation[0], {action: 'add', after: '新增记忆'}];
+  fixture.approval_capacity = {used_chars: 2192, projected_chars: 2221, limit_chars: 2200, shortfall_chars: 21};
+  tabs[1].onclick(); await tick(); await tick();
+  const [prepareBatch] = buttons('批准全部待审条目');
+  assert(!prepareBatch.disabled);
+  await prepareBatch.onclick();
+  assert.match(document.getElementById('toast').textContent, /Hermes 正在整理记忆/);
+  assert(buttons('批准全部待审条目')[0].disabled);
+  fixture.revision = 'd'.repeat(64);
+  fixture.operations = singleOperation;
+  fixture.approval_capacity = {used_chars: 2192, projected_chars: 1505, limit_chars: 2200, shortfall_chars: 0};
+  fixture.compaction_requests = [];
+  fixture.compaction_draft = {source_id: fixture.id, operation: null};
+  overflowApproval = false;
+  tabs[1].onclick(); await tick(); await tick();
+  assert(fullText(appBox).includes('Hermes 已整理记忆，请核对差异后批准。'));
+  assert(!buttons('批准此修改')[0].disabled);
 
   // A queued discard may take longer than the first refresh. Keep the card and count
   // until the owner removes it, then update both without a manual refresh.

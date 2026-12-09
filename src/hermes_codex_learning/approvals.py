@@ -2,20 +2,31 @@
 from __future__ import annotations
 
 import difflib
+import fcntl
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
+from .knowledge import ENTRY_DELIMITER
 from .store import digest, redact
 
 STATES = ("pending", "duplicate", "stale", "already_applied", "unsupported")
 STALE_STATES = {"stale", "already_applied"}
 ID_PATTERN = re.compile(r"[a-f0-9]{8}")
+
+
+@contextmanager
+def approval_lock(settings):
+    with (settings.state / "approval-decisions.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def pending_proposal_id(fact):
@@ -30,7 +41,50 @@ def change_fingerprint(changes):
     return digest([{key: change[key] for key in ("action", "before", "after")} for change in changes])
 
 
-def inspect_record(record, entries, patcher=None, *, allow_user=False):
+def _preview_change(entries, action, before, after):
+    if action == "add":
+        if after.strip() and after.strip() not in entries:
+            entries.append(after.strip())
+    elif before not in entries:
+        return False
+    else:
+        index = entries.index(before)
+        entries[index:index + 1] = [after if action == "patch" else after.strip()] if after else []
+    return True
+
+
+def _separate_preview(entries, final_entries, changes, index):
+    selected = changes[index]
+    first = list(entries)
+    if not _preview_change(first, selected["action"], selected["before"], selected["after"]):
+        return None
+    remaining = list(first)
+    for change in (*changes[:index], *changes[index + 1:]):
+        if not _preview_change(remaining, change["action"], change["before"], change["after"]):
+            return None
+    # Applying a removal now must not make the remainder reintroduce a removed entry.
+    if Counter(remaining) != Counter(final_entries) or (set(entries) - set(first)) & set(remaining):
+        return None
+    return first
+
+
+def memory_limits():
+    from hermes_cli.config import load_config_readonly
+    from tools.memory_tool import get_builtin_memory_config
+
+    try:
+        config = get_builtin_memory_config(load_config_readonly() or {})
+        return {"memory": int(config.get("memory_char_limit", 2200)), "user": int(config.get("user_char_limit", 1375))}
+    except (OSError, TypeError, ValueError):
+        return {}
+
+
+def capacity_message(usage):
+    return (f"批准后预计 {usage['projected_chars']:,} / {usage['limit_chars']:,} 个字符，"
+            f"还需缩短 {usage['shortfall_chars']:,} 个字符。")
+
+
+def inspect_record(record, entries, patcher=None, *, allow_user=False, capacity=None):
     """Describe the pinned proposal, without applying it or replacing its payload."""
     payload = record.get("payload", {})
     operations = payload.get("operations") if payload.get("action") == "batch" else [payload]
@@ -62,15 +116,8 @@ def inspect_record(record, entries, patcher=None, *, allow_user=False):
                 state, reason = "unsupported", "原生修订校验未通过：" + error
             else:
                 after = patched
-        if state != "unsupported":
-            if action == "add":
-                if after.strip() and after.strip() not in working:
-                    working.append(after.strip())
-            elif before not in working:
-                state, reason = "stale", "原条目已经变化，此提案不能直接应用"
-            else:
-                index = working.index(before)
-                working[index:index + 1] = [after if action == "patch" else after.strip()] if after else []
+        if state != "unsupported" and not _preview_change(working, action, before, after):
+            state, reason = "stale", "原条目已经变化，此提案不能直接应用"
         changes.append({"action": action, "before": before, "after": after,
                         "diff": "".join(difflib.unified_diff(
                             (before + ("\n" if before and not before.endswith("\n") else "")).splitlines(keepends=True),
@@ -78,7 +125,23 @@ def inspect_record(record, entries, patcher=None, *, allow_user=False):
                             fromfile="修改前", tofile="修改后", lineterm="\n"))})
     if state == "stale" and changes and all(change["after"] and change["after"] in entries for change in changes):
         state, reason = "already_applied", "提案中的新内容已经存在，可丢弃这份旧提案"
-    return {"record": record, "state": state, "reason": reason, "changes": changes}
+    if state == "pending" and len(changes) > 1:
+        for index, change in enumerate(changes):
+            selected = _separate_preview(entries, working, changes, index)
+            change["can_approve_separately"] = selected is not None
+            if selected is not None and selected != entries and change["action"] != "remove" and capacity is not None:
+                shortfall = len(ENTRY_DELIMITER.join(selected)) - capacity
+                if shortfall > 0:
+                    change["approval_space_needed"] = shortfall
+    result = {"record": record, "state": state, "reason": reason, "changes": changes}
+    if state == "pending" and capacity is not None:
+        used, projected = (len(ENTRY_DELIMITER.join(texts)) for texts in (entries, working))
+        limit_applies = any(change["action"] != "remove" for change in changes)
+        if len(changes) == 1 and working == entries and payload["action"] in {"add", "batch"}:
+            limit_applies = False
+        result["approval_capacity"] = {"used_chars": used, "projected_chars": projected, "limit_chars": capacity,
+                                       "shortfall_chars": max(0, projected - capacity) if limit_applies else 0}
+    return result
 
 
 class NativeApprovals:
@@ -130,6 +193,14 @@ class PendingReviews:
                     identifiers.add(identifier)
         return sorted(identifiers)
 
+    def decisions(self, project, request_ids=()):
+        from .shared_storage import approval_history
+
+        legacy = [item for item in self.store.get("approval-history-v1", []) if item["project"] == project
+                  and (not request_ids or item["id"] in request_ids)]
+        decisions = legacy + approval_history(self.store, project, request_ids, item_only=True)
+        return sorted(decisions, key=lambda item: item["at"])[-20:]
+
     def list(self, cwd, identifier=None):
         project = self.project(cwd)
         from .enterprise import boundary, scrub
@@ -168,12 +239,14 @@ class PendingReviews:
                               "summary": record.get("summary", ""), "created_at": record.get("created_at"),
                               "state": item["state"], "reason": item["reason"], "operations": item["changes"],
                               "duplicate_of": duplicate_of, "can_approve": item["state"] == "pending",
-                              "can_reject": True})
+                              "can_reject": True,
+                              **({"approval_capacity": item["approval_capacity"]}
+                                 if item["state"] == "pending" and "approval_capacity" in item else {})})
         counts = Counter(proposal["state"] for proposal in proposals)
         revision = digest([(p["id"], p["revision"], p["state"]) for p in proposals])
         return {"project": project, "proposals": [p for p in proposals if identifier is None or p["id"] == identifier],
                 "counts": {state: counts[state] for state in STATES}, "review_revision": revision,
-                "decisions": [item for item in self.store.get("approval-history-v1", []) if item["project"] == project][-20:],
+                "decisions": self.decisions(project),
                 "automatic_approval": False}
 
     def decide(self, cwd, identifier, revision, decision):
@@ -181,19 +254,26 @@ class PendingReviews:
             raise ValueError("Decision must be approve or reject")
         if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
             raise ValueError("Review the proposal and supply its exact revision before deciding")
-        from .updates import exclusive
-        with exclusive(self.settings.state / "approval-decisions.lock"):
+        with approval_lock(self.settings):
             return self._decide(cwd, identifier, revision, decision)
 
     def _decide(self, cwd, identifier, revision, decision):
+        from .memory_partial import UNCERTAIN, intent_key
+
+        if self.store.get(intent_key(self.settings, self.project(cwd), "memory")):
+            raise RuntimeError(UNCERTAIN)
         view = self.list(cwd, identifier)
         if not view["proposals"]:
             raise RuntimeError("Pending proposal no longer exists; refresh the review")
         proposal = view["proposals"][0]
         if proposal["revision"] != revision:
             raise RuntimeError("Pending proposal changed after review; refresh before deciding")
-        if decision == "approve" and not proposal["can_approve"]:
-            raise RuntimeError("Pending proposal cannot be applied: " + proposal["reason"])
+        if decision == "approve":
+            if not proposal["can_approve"]:
+                raise RuntimeError("Pending proposal cannot be applied: " + proposal["reason"])
+            usage = proposal.get("approval_capacity", {})
+            if usage.get("shortfall_chars"):
+                raise ValueError(capacity_message(usage))
         from .enterprise import boundary
         enterprise = boundary(self.settings.data_policy)
         if self.settings.data_policy.get("mode") == "trusted_enterprise" and not enterprise:
@@ -225,8 +305,7 @@ class PendingReviews:
         return audit
 
     def prune(self, cwd, revision=None, *, apply=False):
-        from .updates import exclusive
-        with exclusive(self.settings.state / "approval-decisions.lock"):
+        with approval_lock(self.settings):
             view = self.list(cwd)
             candidates = [p for p in view["proposals"] if p["state"] in {"duplicate", "stale", "already_applied"}]
             if not apply:
@@ -249,17 +328,25 @@ class PendingReviews:
 def add_parsers(commands):
     parser = commands.add_parser("approvals", help="Inspect and explicitly decide native pending memory proposals")
     actions = parser.add_subparsers(dest="approval_action", required=True)
-    for action in ("list", "show", "approve", "reject", "history", "prune"):
+    for action in ("list", "show", "approve", "reject", "comment", "adopt", "history", "prune"):
         sub = actions.add_parser(action)
         sub.add_argument("--settings")
         sub.add_argument("--cwd", required=True)
         if action == "list":
             sub.add_argument("--omit-shared-status", action="store_true",
                              help="Skip contribution and delivery statistics for the workbench inbox")
-        if action in {"show", "approve", "reject"}:
+        if action in {"show", "approve", "reject", "comment", "adopt"}:
             sub.add_argument("--id", required=True)
-        if action in {"approve", "reject"}:
+        if action in {"approve", "reject", "comment", "adopt"}:
             sub.add_argument("--revision", required=True, help="Exact revision from the reviewed proposal")
+        if action in {"comment", "adopt"}:
+            sub.add_argument("--operation", type=int, required=True, help="Zero-based index of the change to discuss")
+        if action == "approve":
+            sub.add_argument("--operation", type=int, help="Approve only this zero-based operation in the displayed batch")
+        if action == "comment":
+            sub.add_argument("--request-id", required=True, help="Idempotency key for the opinion read from stdin")
+        if action == "adopt":
+            sub.add_argument("--message-id", required=True, help="Hermes reply containing the selected rewrite")
         if action == "history":
             sub.add_argument("--request-id", action="append", help="Read the receipt for an exact approval request")
         if action == "prune":
@@ -294,11 +381,26 @@ def execute(args):
     from .config import Settings
     from .store import ReadStore, Store
     settings = Settings.load(args.settings)
-    if args.approval_action == "self-test":
+    action = args.approval_action
+    if action == "self-test":
         return self_test(settings)
+    if action == "comment":
+        from .ipc import request
+        from .review_discussion import MAX_COMMENT, clean_comment
+        comment = clean_comment(sys.stdin.read(MAX_COMMENT + 1), required=True)
+        return request(settings, "memory_review_comment", {"cwd": args.cwd, "id": args.id, "revision": args.revision,
+                                                           "operation": args.operation, "comment": comment,
+                                                           "request_id": args.request_id})
+    if action == "adopt":
+        from .ipc import request
+        return request(settings, "memory_review_adopt", {"cwd": args.cwd, "id": args.id, "revision": args.revision,
+                                                         "operation": args.operation, "message_id": args.message_id}, timeout=45)
+    if action == "approve" and args.operation is not None:
+        from .ipc import request
+        return request(settings, "shared_approval_decision", {"cwd": args.cwd, "id": args.id, "revision": args.revision,
+                                                              "decision": "approve", "operation": args.operation}, timeout=15)
     if settings.uses_scoped_storage:
         from .ipc import request
-        action = args.approval_action
         params = {"cwd": args.cwd, "id": getattr(args, "id", None)}
         if action == "history" and args.request_id:
             from contextlib import closing
@@ -316,6 +418,8 @@ def execute(args):
                 **params, "decision": action, "revision": args.revision}, timeout=15)
         if getattr(args, "omit_shared_status", False):
             params["include_shared_status"] = False
+        if action in {"list", "show"}:
+            params["include_discussion"] = True
         data = request(settings, "pending_reviews", params)
         if action == "history":
             return {"project": data["project"], "decisions": data["decisions"]}
@@ -342,15 +446,14 @@ def execute(args):
     store = Store(settings.state)
     try:
         reviews = PendingReviews(settings, store)
-        if args.approval_action in {"approve", "reject"}:
-            return reviews.decide(args.cwd, args.id, args.revision, args.approval_action)
-        if args.approval_action == "history":
+        if action in {"approve", "reject"}:
+            return reviews.decide(args.cwd, args.id, args.revision, action)
+        if action == "history":
             project = reviews.project(args.cwd)
-            return {"project": project, "decisions": [item for item in store.get("approval-history-v1", [])
-                                                       if item["project"] == project
-                                                       and (not args.request_id or item["id"] in args.request_id)]}
-        if args.approval_action == "prune":
+            return {"project": project, "decisions": reviews.decisions(project, args.request_id or ())}
+        if action == "prune":
             return reviews.prune(args.cwd, args.revision, apply=args.apply)
-        return reviews.list(args.cwd, getattr(args, "id", None))
+        from .memory_discussion import present
+        return present(store, reviews.list(args.cwd, getattr(args, "id", None)))
     finally:
         store.close()

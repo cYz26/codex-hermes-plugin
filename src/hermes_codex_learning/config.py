@@ -69,8 +69,13 @@ class Settings:
     library_review_consumer: str | None = None
     notification_digest_timezone: str | None = None
     codex_monitor_cli: Path | None = None
+    memory_housekeeping_projects: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if not isinstance(self.memory_housekeeping_projects, (list, tuple)) or any(
+                not isinstance(path, str) or not Path(path).is_absolute() or Path(path).resolve() == Path("/")
+                for path in self.memory_housekeeping_projects):
+            raise ValueError("learning.memory_housekeeping_projects must list absolute project paths")
         if self.codex_monitor_cli is not None and not self.codex_monitor_cli.is_absolute():
             raise ValueError("hook.codex_monitor_cli must be an absolute executable path")
         if self.shared_profile is not None or self.shared_client_id is not None:
@@ -329,6 +334,7 @@ class Settings:
             automatic_review_interval_seconds=data.get("learning", {}).get("automatic_review_interval_seconds", 120),
             notification_digest_enabled=notification_digest.get("enabled", True),
             weekly_library_review=data.get("learning", {}).get("weekly_library_review", False),
+            memory_housekeeping_projects=data.get("learning", {}).get("memory_housekeeping_projects", ()),
             library_review_consumer=data.get("learning", {}).get("library_review_consumer"),
             notification_digest_timezone=notification_digest.get("timezone"),
             codex_monitor_cli=(Path(data["hook"]["codex_monitor_cli"]).expanduser()

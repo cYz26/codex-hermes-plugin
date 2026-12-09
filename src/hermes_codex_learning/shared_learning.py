@@ -241,10 +241,13 @@ def recover(bridge):
     if bridge.settings.uses_scoped_storage:
         from .shared_storage import recover_memory_intents
         recover_memory_intents(bridge.settings, bridge.store)
+    from .memory_partial import ITEM_DECISION, recover as recover_items
+    recover_items(bridge, restart=True)
+    if bridge.settings.uses_scoped_storage:
         with bridge.store.db:
-            bridge.store.db.execute(
-                "UPDATE shared_writes SET state='uncertain',result=? WHERE state='applying'",
-                (dumps({"error": "Owner stopped during a native operation; inspect the current knowledge before retrying"}),))
+            bridge.store.db.execute("UPDATE shared_writes SET state='uncertain',result=? WHERE state='applying' AND NOT ("
+                                    + ITEM_DECISION + ")",
+                                    (dumps({"error": "Owner stopped during a native operation; inspect the current knowledge before retrying"}),))
 
 
 def _encode_receipt(result):
@@ -259,11 +262,15 @@ def _encode_receipt(result):
 
 
 def drain(bridge):
-    if not bridge.settings.uses_scoped_storage:
-        return
     from .approval_receipts import evidence_key
+    from .memory_partial import ITEM_DECISION, recover as recover_items
     from .shared_storage import apply_write
-    rows = bridge.store.db.execute("SELECT * FROM shared_writes WHERE state='queued' ORDER BY rowid LIMIT 20").fetchall()
+
+    recover_items(bridge)
+    query = "SELECT * FROM shared_writes WHERE state='queued'"
+    if not bridge.settings.uses_scoped_storage:
+        query += " AND " + ITEM_DECISION
+    rows = bridge.store.db.execute(query + " ORDER BY rowid LIMIT 20").fetchall()
     for row in rows:
         with bridge.store.db:
             bridge.store.db.execute("UPDATE shared_writes SET state='applying' WHERE id=?", (row["id"],))
@@ -274,7 +281,7 @@ def drain(bridge):
         except Exception as exc:
             state, result = "uncertain", {"error": type(exc).__name__}
         with bridge.store.db:
-            bridge.store.db.execute("UPDATE shared_writes SET state=?,result=? WHERE id=?",
+            bridge.store.db.execute("UPDATE shared_writes SET state=?,result=? WHERE id=? AND state='applying'",
                                     (state, _encode_receipt(result), row["id"]))
             if state != "uncertain":
                 bridge.store.db.execute("DELETE FROM meta WHERE key=?", (evidence_key(row["id"]),))

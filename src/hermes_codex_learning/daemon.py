@@ -47,6 +47,12 @@ class Bridge:
         self.publication_guardian = PublicationGuardian()
         from .publication_discussion import DiscussionResponder
         self.publication_responder = DiscussionResponder()
+        from .memory_discussion import DiscussionResponder as MemoryResponder
+        self.memory_responder = MemoryResponder()
+        from .memory_compaction import CompactionQueue
+        self.memory_compactions = CompactionQueue()
+        from .memory_housekeeping import MemoryHousekeeping
+        self.memory_housekeeping = MemoryHousekeeping()
         from .library_review import LibraryReview
         self.library_review = LibraryReview()
         self.startup_context = None
@@ -1123,10 +1129,12 @@ class Bridge:
     def loop(self) -> None:
         from .shared_learning import drain as drain_shared_writes, drain_client, recover as recover_shared_writes
         migrate_shared = self.settings.uses_scoped_storage
+        recover_writes = True
         if self.resume.is_set():
+            recover_shared_writes(self)
+            recover_writes = False
             if migrate_shared:
                 from .shared_storage import migrate
-                recover_shared_writes(self)
                 migrate(self, dry_run=False)
                 migrate_shared = False
             from .feedback import reconcile as reconcile_feedback
@@ -1155,17 +1163,22 @@ class Bridge:
                 self.stop.wait(0.2)
                 continue
             try:
+                if recover_writes:
+                    recover_shared_writes(self)
+                    recover_writes = False
                 if migrate_shared:
                     from .shared_storage import migrate
-                    recover_shared_writes(self)
                     migrate(self, dry_run=False)
                     migrate_shared = False
                 from .review_resolution import process as resolve_reviews
                 self.publication_responder.wake(self.settings, self.store)
+                self.memory_responder.wake(self.settings, self.store)
+                self.memory_compactions.wake(self.settings, self.store)
                 resolve_reviews(self)
                 drain_client(self)
                 consumed = self.ingest()
                 drain_shared_writes(self)
+                self.memory_housekeeping.tick(self)
                 now = time.monotonic()
                 if self.settings.uses_scoped_storage and now - last_stale_memory_check >= 30:
                     from .shared_storage import prune_stale_memory
@@ -1249,10 +1262,16 @@ class Bridge:
 
     def rpc(self, method: str, params: dict) -> dict:
         if method == "shared_approval_decision":
-            if not self.settings.uses_scoped_storage:
+            if not self.settings.uses_scoped_storage and "operation" not in params:
                 raise ValueError("Shared learning is disabled")
+            if "operation" in params and (not self.resume.is_set() or self.drain.is_set()):
+                raise RuntimeError("学习服务正在更新，请稍后批准。")
             from .shared_storage import approval_decision
-            return approval_decision(self, self.request_project(params), params)
+            result = approval_decision(self, self.request_project(params), params)
+            if result.get("compaction") and self.resume.is_set() and not self.drain.is_set():
+                with StoreConnection(self.settings) as store:
+                    self.memory_compactions.wake(self.settings, store)
+            return result
         if method.startswith("shared_"):
             from .shared_learning import rpc as shared_rpc
             return shared_rpc(self, method, params)
@@ -1330,15 +1349,35 @@ class Bridge:
                     result["worker"] = {"ready":self.ready.is_set(), "paused":not self.resume.is_set(),
                                         "draining":self.drain.is_set(), "state":store.get("state")}
                 return result
+        if method in {"memory_review_comment", "memory_review_adopt"}:
+            from . import memory_discussion
+            project = self.request_project({"cwd": params.get("cwd")})
+            if not self.resume.is_set() or self.drain.is_set():
+                raise RuntimeError("学习服务正在更新，请稍后操作。")
+            with StoreConnection(self.settings) as store:
+                if method == "memory_review_adopt":
+                    result = memory_discussion.adopt(self.settings, store, project, params)
+                    if result.get("compaction"):
+                        self.memory_compactions.wake(self.settings, store)
+                    return result
+                result = memory_discussion.submit(self.settings, store, project, params)
+                self.memory_responder.wake(self.settings, store)
+                return result
         if method == "pending_reviews":
-            if self.settings.uses_scoped_storage:
-                from .shared_storage import approval_list
-                with StoreConnection(self.settings, read_only=True) as store:
-                    return approval_list(self.settings, store, self.request_project(params), params.get("id"),
-                                         include_shared_status=params.get("include_shared_status") is not False)
-            from .approvals import PendingReviews
             with StoreConnection(self.settings, read_only=True) as store:
-                return PendingReviews(self.settings, store).list(params.get("cwd"), params.get("id"))
+                if self.settings.uses_scoped_storage:
+                    from .memory_compaction import present as present_compactions
+                    from .shared_storage import approval_list
+                    view = approval_list(self.settings, store, self.request_project(params), params.get("id"),
+                                         include_shared_status=params.get("include_shared_status") is not False)
+                    present_compactions(store, view)
+                else:
+                    from .approvals import PendingReviews
+                    view = PendingReviews(self.settings, store).list(params.get("cwd"), params.get("id"))
+                if params.get("include_discussion") is True:
+                    from .memory_discussion import present
+                    return present(store, view)
+                return view
         if method == "capabilities":
             return {"build":self.build,"native":self.native_capabilities}
         if method == "worker_health":
@@ -1440,6 +1479,7 @@ class Bridge:
                 from .native_projection import projection_status
                 from .publication_guardian import policy
                 from .publication_review import enabled
+                from .memory_housekeeping import enabled as memory_housekeeping_enabled
                 from .library_review import status as library_status
                 return {"snapshot": snapshot, "shared_learning": shared,
                         "weekly_library_review": library_status(self.settings, store),
@@ -1453,7 +1493,7 @@ class Bridge:
                                                   "native_memory_only": True, "publication_reviews": True,
                                                   "publication_discussion": True,
                                                   "publication_mode": policy(store)["mode"] if enabled(self.settings) else None,
-                                                  "automatic_approval": False},
+                                                  "automatic_approval": memory_housekeeping_enabled(self.settings, project)},
                         "console_capabilities": {"overview": True, "timeline": True, "turns": True,
                                                  "knowledge": True, "digest": True},
                         "coverage": {
@@ -1621,6 +1661,9 @@ def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> i
         settings.socket.unlink(missing_ok=True)
         bridge.publication_guardian.close()
         bridge.publication_responder.close()
+        bridge.memory_responder.close()
+        bridge.memory_compactions.close()
+        bridge.memory_housekeeping.close()
         bridge.library_review.close()
         api.close()
         bridge.store.close()

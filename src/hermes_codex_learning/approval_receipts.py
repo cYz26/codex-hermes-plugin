@@ -201,8 +201,9 @@ def _repair(bridge, row, identity, started_at, now):
             observed = _verify_contents(settings, store, project, path, commit)
             if store.db.execute("SELECT 1 FROM shared_writes WHERE project=? AND id<>? AND "
                                 + DECISIONS + " AND json_extract(payload,'$.args.id')=? "
+                                "AND NOT (json_type(payload,'$.args.operation') IS 'integer' AND state='applied' AND created<=?) "
                                 "AND state IN ('queued','applying','uncertain','applied','rejected') LIMIT 1",
-                                (project, row["id"], pid)).fetchone():
+                                (project, row["id"], pid, row["created"])).fetchone():
                 raise Unverified("competing_decision")
             result = {"success": True, "pending_removed": True, "target": "memory",
                       "verification": VERIFICATION, "original_native_result_available": False,
@@ -242,8 +243,8 @@ def _reconciled(result):
 def audit(bridge, started_at, now):
     result = {"checked_at": now, "reconciled": [], "needs_review": []}
     rows = bridge.store.db.execute(
-        "SELECT id, project, payload, state, result FROM shared_writes WHERE project IS NOT NULL AND " +
-        DECISIONS + " AND json_extract(payload,'$.args.decision')='approve' AND "
+        "SELECT id, project, payload, state, result, created FROM shared_writes WHERE project IS NOT NULL AND " +
+        DECISIONS + " AND json_extract(payload,'$.args.decision')='approve' AND json_type(payload,'$.args.operation') IS NULL AND "
         "(state IN ('applying','uncertain') OR (state='applied' AND json_extract(result,'$.verification')=? "
         "AND json_extract(result,'$.weekly_review_started_at')=?)) ORDER BY created,id",
         (VERIFICATION, started_at)).fetchall()

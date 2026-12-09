@@ -1,19 +1,14 @@
 """Project-scoped operator conversations about exact skill publication candidates."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import json
 import re
-import threading
 import time
 
-from .enterprise import explicitly_restricted
-from .store import ReadStore, Store, digest, dumps, redact
+from .review_discussion import ReplyQueue, checked_answer, native_reply as call_reply
+from .store import digest, dumps
 
 COMMENT = "comment"
-MAX_COMMENT = 2000
-MAX_REPLY = 3600
 FIELDS = "id,version,revision,action,comment,state,answer,model,decision,review_hash,created"
 FEEDBACK_INSTRUCTIONS = (
     "Historical publication feedback below is scoped to the named skill and its source project. "
@@ -29,25 +24,6 @@ PROMPT = """你在 Hermes 技能共享审批卡片中与审批人交谈。用中
 不能批准、拒绝、执行、写回或设定全局默认。不要声称已完成其中任何操作。区别用户原话与模型建议。
 返回 JSON，对话答复为 {"answer":"…"}。如果需要核对可用的固定版本源码，先返回 {"queries":["path#symbol"]}，
 优先从 source_catalog 选取路径。收到 lookups_remaining=0 后，根据给出的证据作答。"""
-
-
-def clean_comment(value, *, required=False):
-    if value is None and not required:
-        return ""
-    if not isinstance(value, str) or len(value) > MAX_COMMENT:
-        raise ValueError("审批意见最多可填写 2000 字。")
-    text = value.strip()
-    if required and not text:
-        raise ValueError("请先填写审批意见或问题。")
-    if "\x00" in text or explicitly_restricted(text) or redact(text) != text:
-        raise ValueError("请移除意见中的凭据或受限材料后再提交。")
-    return text
-
-
-def message_id(project, name, revision, action, text, request_id):
-    if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id)):
-        raise ValueError("审批意见请求标识无效。")
-    return digest([project, name, revision, action, request_id if request_id else text])
 
 
 def receipt(row):
@@ -148,19 +124,7 @@ def relevant_learning(store, project, messages):
 
 
 def native_reply(request):
-    from agent.auxiliary_client import call_llm
-
-    response = call_llm(task="approval", messages=[{"role": "system", "content": PROMPT},
-                        {"role": "user", "content": dumps(request)}], temperature=0, max_tokens=1600,
-                        timeout=45, reasoning_config={"enabled": False})
-    raw = response.choices[0].message.content.strip()
-    fence = chr(96) * 3
-    if raw.startswith(fence + "json") and raw.endswith(fence):
-        raw = raw[7:-3].strip()
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid discussion response")
-    return {**value, "model": str(getattr(response, "model", "") or "")[:120]}
+    return call_reply(request, PROMPT)
 
 
 def respond(settings, row, prior):
@@ -201,66 +165,23 @@ def respond(settings, row, prior):
                 envelope["evidence"].pop()
                 break
         result = guardian.run_auxiliary(settings, envelope)
-    answer = result.get("answer") if isinstance(result, dict) else None
-    if not isinstance(answer, str) or not 1 <= len(answer.strip()) <= MAX_REPLY or explicitly_restricted(answer):
-        raise ValueError("Invalid discussion answer")
-    return redact(answer.strip()), str(result.get("model") or "")[:120]
+    return checked_answer(result)
 
 
-class DiscussionResponder:
-    """A single reader of the durable queue, independent of long native learning jobs."""
-
-    next_turn = ("SELECT f.* FROM publication_feedback f WHERE f.state='queued' AND f.due<=? "
-                 "AND NOT EXISTS (SELECT 1 FROM publication_feedback prior WHERE prior.project=f.project "
-                 "AND prior.name=f.name AND prior.topic=f.topic AND prior.rowid<f.rowid AND prior.state='queued') "
-                 "ORDER BY f.created,f.rowid LIMIT 1")
-
+class DiscussionResponder(ReplyQueue):
     def __init__(self):
-        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="publication-discussion")
-        self.lock = threading.Lock()
-        self.future = None
-        self.running = False
+        super().__init__("publication_feedback", ("project", "name", "topic"), self.reply_in_scope,
+                         thread_name="publication-discussion")
 
     def wake(self, settings, store):
         from .publication_review import enabled
 
-        if not enabled(settings):
-            return
-        with self.lock:
-            if self.running and self.future and not self.future.done():
-                return
-            if store.db.execute(self.next_turn, (time.time(),)).fetchone():
-                self.running = True
-                self.future = self.pool.submit(self.run, settings)
+        if enabled(settings):
+            super().wake(settings, store)
 
-    def run(self, settings):
-        with closing(Store(settings.state)) as store:
-            while True:
-                with self.lock:
-                    row = store.db.execute(self.next_turn, (time.time(),)).fetchone()
-                    if row is None:
-                        self.running = False
-                        return
-                try:
-                    with closing(ReadStore(settings.state)) as view:
-                        index = view.get("knowledge-index-v1", {}).get("skills", {})
-                        if index.get(row["name"], {}).get("projects") != [row["project"]]:
-                            raise ValueError("Source scope changed")
-                        prior = view.db.execute("SELECT version,comment,answer FROM publication_feedback WHERE "
-                                                "project=? AND name=? AND topic=? AND rowid < "
-                                                "(SELECT rowid FROM publication_feedback WHERE id=?) ORDER BY rowid DESC LIMIT 10",
-                                                (row["project"], row["name"], row["topic"], row["id"])).fetchall()
-                    answer, model = respond(settings, row, list(reversed(prior)))
-                except Exception:
-                    attempts = row["attempts"] + 1
-                    with store.db:
-                        store.db.execute("UPDATE publication_feedback SET attempts=?,state=?,due=? WHERE id=?",
-                                         (attempts, "failed" if attempts >= 3 else "queued",
-                                          time.time() + 30 * attempts, row["id"]))
-                else:
-                    with store.db:
-                        store.db.execute("UPDATE publication_feedback SET state='answered',answer=?,model=? WHERE id=?",
-                                         (answer, model, row["id"]))
-
-    def close(self):
-        self.pool.shutdown(wait=True, cancel_futures=True)
+    @staticmethod
+    def reply_in_scope(settings, store, row, prior):
+        index = store.get("knowledge-index-v1", {}).get("skills", {})
+        if index.get(row["name"], {}).get("projects") != [row["project"]]:
+            raise ValueError("Source scope changed")
+        return respond(settings, row, prior)

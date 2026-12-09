@@ -149,6 +149,13 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); font-size: 13
 .opinion { display: block; margin-top: 12px; font-size: 13px; }
 .opinion textarea { display: block; width: 100%; margin-top: 4px; padding: 8px; resize: vertical; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
 .exchange { white-space: pre-wrap; overflow-wrap: anywhere; margin: 4px 0 10px; }
+.memory-discussion { margin: 0 0 14px; }
+.memory-discussion > summary { width: fit-content; padding: 8px 2px; color: var(--accent); }
+.memory-discussion .row { margin-top: 8px; }
+.memory-suggestion { margin: 6px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.memory-item-actions { margin: 0 0 10px; }
+.memory-capacity { margin: 6px 0 12px; }
+.memory-capacity.over-limit { color: var(--warn); }
 
 /* Reports */
 .health-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
@@ -1025,22 +1032,39 @@ function renderTurns(turns, codexSkillHints) {
 // --- Approvals ---
 const opinionDrafts = new Map();
 const fileDiffCache = new Map();
+const pendingProposalActions = new Set();
 let replyRefresh;
 
-function appendDiscussion(container, entries = []) {
+function appendDiscussion(container, entries = [], showOperation = false, adopt) {
   for (const entry of entries) {
     const who = entry.action === "approve_generic" ? "你的批准意见" : entry.action === "keep_project" ? "你的保留意见" : "你";
-    container.append(el("strong", who + " · " + entry.version.slice(0, 10)), el("p", entry.comment, "exchange"));
+    const context = entry.operation === undefined ? " · " + entry.version.slice(0, 10)
+      : showOperation ? " · 第 " + (entry.operation + 1) + " 条" : "";
+    container.append(el("strong", who + context), el("p", entry.comment, "exchange"));
     if (entry.answer) container.append(el("strong", "Hermes"), el("p", entry.answer, "exchange"));
     else if (entry.state === "queued") container.append(el("p", "Hermes 正在准备答复…", "muted"));
     else if (entry.state === "failed") container.append(el("p", "暂时无法答复，意见已保存，可再次发送。", "muted"));
+    else if (entry.state === "unavailable") container.append(el("p", "待审条目已变化或不可用，意见已保存。", "muted"));
+    if (entry.suggested_entry) {
+      const suggestion = el("div", undefined, "memory-suggestion");
+      suggestion.append(el("strong", entry.adopted ? "已采用的改写" : "建议改写"), el("p", entry.suggested_entry, "exchange"));
+      if (adopt && entry.can_adopt) {
+        const button = el("button", "采用建议");
+        button.onclick = () => adopt(entry, button);
+        suggestion.append(button);
+      }
+      container.append(suggestion);
+    }
   }
 }
 
 function awaitingReply(data) {
   return (data?.groups || []).some(group => {
     const pub = group.publication || {};
-    return [...(pub.candidates || []), ...(pub.decisions || [])].some(item => (item.discussion || []).some(entry => entry.state === "queued"));
+    const memory = group.memory || {};
+    return [...(pub.candidates || []), ...(pub.decisions || []), ...(memory.proposals || []), ...(memory.decisions || [])]
+      .some(item => (item.discussion || []).some(entry => entry.state === "queued")
+        || (item.compaction_requests || []).some(request => request.state === "queued"));
   });
 }
 
@@ -1059,35 +1083,166 @@ function renderFileDiff(body, fileData) {
   }
 }
 
-function renderMemoryProposal(group, memory, p) {
+function opinionInput(key, focus, placeholder) {
+  const input = el("textarea");
+  input.rows = 2;
+  input.maxLength = 2000;
+  input.dataset.opinion = key;
+  input.placeholder = placeholder;
+  input.value = opinionDrafts.get(key)?.text || "";
+  if (focus.key === key) focus.target = input;
+  input.oninput = () => opinionDrafts.set(key, {text: input.value, id: crypto.randomUUID()});
+  return input;
+}
+
+function memoryDiscussion(project, proposal, operation, index, focus, adopt) {
+  const entries = (proposal.discussion || []).filter(entry => entry.operation === index);
+  if (!operation.can_comment && !entries.length) return null;
+  const key = JSON.stringify(["memory", project, proposal.id, proposal.revision, index]);
+  const summary = entries.length ? "讨论这条（" + entries.length + "）" : "讨论这条";
+  const panel = disclosure(key, summary, "memory-discussion");
+  const thread = el("div");
+  thread.setAttribute("aria-live", "polite");
+  appendDiscussion(thread, entries, false, adopt);
+  panel.append(thread);
+  if (!operation.can_comment) return panel;
+  const input = opinionInput(key, focus, "提问、补充事实，或请 Hermes 建议改写");
+  const field = el("label", "审批意见", "opinion");
+  field.append(input);
+  const controls = el("div", undefined, "row");
+  const send = el("button", "发送意见");
+  send.onclick = async () => {
+    const comment = input.value.trim();
+    if (!comment) { input.focus(); return; }
+    const draft = opinionDrafts.get(key) || {text: input.value, id: crypto.randomUUID()};
+    opinionDrafts.set(key, draft);
+    const payload = {action: "memory_comment", project, id: proposal.id, revision: proposal.revision,
+                     operation: index, comment, request_id: draft.id};
+    if (await runAction(payload, "意见已保存，答复会显示在这条记忆下", () => {
+      if (opinionDrafts.get(key) === draft) opinionDrafts.delete(key);
+    }, send)) input.value = opinionDrafts.get(key)?.text || "";
+  };
+  controls.append(send);
+  panel.append(field, controls);
+  return panel;
+}
+
+function memoryDiffId(project, id, revision, index) {
+  return "memory-diff-" + encodeURIComponent(project) + "-" + id + "-" + revision + "-" + index;
+}
+
+function renderMemoryProposal(group, memory, p, focus) {
   const item = el("div", undefined, "subcard");
   const top = el("div", undefined, "between");
   const meta = el("div", undefined, "row");
-  meta.append(el("strong", p.summary || "记忆提案 " + p.id), el("span", label(proposalStateLabels, p.state), "pill " + (p.state === "pending" ? "warn" : "")));
+  const stateLabel = p.background_only ? "后台整理" : label(proposalStateLabels, p.state);
+  meta.append(el("strong", p.summary || "记忆提案 " + p.id), el("span", stateLabel, "pill " + (p.state === "pending" && !p.background_only ? "warn" : "")));
   const when = el("span", "ID " + p.id + " · " + formatTime(p.created_at), "muted small-text");
   top.append(meta, when);
   item.append(top);
-  if (p.reason) item.append(el("p", p.reason, "muted"));
-  (p.operations || []).forEach((op, idx) => {
-    item.append(el("div", label(memoryActionLabels, op.action), "muted small-text"));
-    item.append(renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容", "memdiff:" + p.id + ":" + idx));
-  });
-  const btns = el("div", undefined, "row");
+  if (p.housekeeping?.reason || p.reason) item.append(el("p", p.housekeeping?.reason || p.reason, "muted"));
+  for (const issue of p.housekeeping?.issues || []) {
+    item.append(el("p", "第 " + (issue.index + 1) + " 项 · " + issue.reason, "muted"));
+  }
   const pendingDecision = (memory.decisions || []).find(d =>
     d.pending_id === p.id && d.revision === p.revision && memoryDecisionPending.has(d.state));
-  const approve = el("button", pendingDecision?.decision === "approve" ? "等待后台批准…" : "批准此修改", "primary");
-  approve.disabled = Boolean(pendingDecision) || !p.can_approve;
+  const capacity = p.approval_capacity;
+  const overCapacity = Boolean(capacity?.shortfall_chars);
+  const compactions = p.compaction_requests || [];
+  const awaitingCompaction = operation => compactions.some(request => request.operation === operation
+    && (request.state === "queued" || request.state === "ready" && memory.proposals.some(row => row.id === request.draft_id)));
+  const canApproveAll = () => !pendingDecision && p.can_approve
+    && (!overCapacity || p.can_compact && !awaitingCompaction(null));
+  const actionKey = JSON.stringify([group.project, p.id, p.revision]);
+  const adopt = async (entry, button) => {
+    if (pendingProposalActions.has(actionKey)) return;
+    pendingProposalActions.add(actionKey);
+    approve.disabled = reject.disabled = true;
+    const label = button.textContent;
+    button.textContent = "正在采用…";
+    try {
+      await runAction({action: "memory_adopt", project: group.project, id: p.id, revision: p.revision,
+        operation: entry.operation, message_id: entry.id}, "待审条目已更新，请核对新差异后批准。", result => {
+        const diff = byId(memoryDiffId(group.project, p.id, result.revision, entry.operation));
+        if (diff?.tagName === "DETAILS") diff.open = true;
+        diff?.scrollIntoView({block: "center"});
+        diff?.focus({preventScroll: true});
+      }, button);
+    } finally {
+      pendingProposalActions.delete(actionKey);
+      approve.disabled = !canApproveAll();
+      reject.disabled = Boolean(pendingDecision) || !p.can_reject;
+      button.textContent = label;
+    }
+  };
+  const batch = p.operations?.length > 1;
+  (p.operations || []).forEach((op, idx) => {
+    item.append(el("div", label(memoryActionLabels, op.action), "muted small-text"));
+    const diff = renderDiff(op.before ?? "", op.after ?? "", ["当前记忆", "待审内容"], "无原条目", "空内容", "memdiff:" + p.id + ":" + idx);
+    diff.id = memoryDiffId(group.project, p.id, p.revision, idx);
+    diff.tabIndex = -1;
+    item.append(diff);
+    if (batch && p.can_approve) {
+      const controls = el("div", undefined, "row memory-item-actions");
+      const button = el("button", pendingDecision?.operation === idx ? "等待后台批准…" : "批准此条");
+      button.disabled = Boolean(pendingDecision) || !op.can_approve_separately
+        || Boolean(op.approval_space_needed && (!p.can_compact || awaitingCompaction(idx)));
+      button.onclick = async () => {
+        if (button.disabled || pendingProposalActions.has(actionKey)) return;
+        if (!confirm("批准第 " + (idx + 1) + " 条修改？其余条目继续待审。"
+          + (op.approval_space_needed ? "容量不足时，Hermes 会先生成一份整理稿。" : ""))) return;
+        pendingProposalActions.add(actionKey);
+        approve.disabled = reject.disabled = true;
+        try {
+          await runAction({action: "memory_approve_item", project: group.project, id: p.id, revision: p.revision,
+            operation: idx}, "此条已批准", null, button);
+        } finally {
+          pendingProposalActions.delete(actionKey);
+          approve.disabled = !canApproveAll();
+          reject.disabled = Boolean(pendingDecision) || !p.can_reject;
+        }
+      };
+      controls.append(button);
+      if (!op.can_approve_separately) controls.append(el("span", "与同批次的其他变更有关联", "muted small-text"));
+      if (op.approval_space_needed) controls.append(el("span", "单独写入还差 " + op.approval_space_needed + " 个字符的容量", "muted small-text"));
+      item.append(controls);
+    }
+    const discussion = memoryDiscussion(group.project, p, op, idx, focus, pendingDecision ? null : adopt);
+    if (discussion) item.append(discussion);
+  });
+  const btns = el("div", undefined, "row");
+  const approve = el("button", pendingDecision?.decision === "approve" && pendingDecision.operation == null
+    ? "等待后台批准…" : batch ? "批准全部待审条目" : "批准此修改", "primary");
+  approve.disabled = !canApproveAll();
   if (!p.can_approve) approve.title = label(proposalStateLabels, p.state) + "，不能直接批准";
   approve.onclick = async () => {
-    if (!confirm("确认批准提案 " + p.id + " 并写入项目记忆？")) return;
+    if (approve.disabled || pendingProposalActions.has(actionKey)) return;
+    const affected = batch ? "这份提案剩余的 " + p.operations.length + " 条修改" : "提案 " + p.id;
+    if (!confirm("确认批准" + affected + "并写入" + (p.target === "user" ? "个人" : "项目") + "记忆？"
+      + (overCapacity ? "容量不足时，Hermes 会先生成一份整理稿。" : ""))) return;
     await runAction({action: "memory_approve", project: group.project, id: p.id, revision: p.revision}, "已提交批准决定", null, approve);
   };
   const reject = el("button", pendingDecision?.decision === "reject" ? "等待后台丢弃…" : "丢弃提案", "danger");
   reject.disabled = Boolean(pendingDecision) || !p.can_reject;
   reject.onclick = async () => {
+    if (pendingProposalActions.has(actionKey)) return;
     if (!confirm("确认丢弃提案 " + p.id + "？")) return;
     await runAction({action: "memory_reject", project: group.project, id: p.id, revision: p.revision}, "已丢弃该提案", null, reject);
   };
+  if (capacity) {
+    const estimate = "批准后预计 " + capacity.projected_chars.toLocaleString("zh-CN") + " / "
+      + capacity.limit_chars.toLocaleString("zh-CN") + " 个字符";
+    item.append(el("p", estimate + (overCapacity ? "，还需缩短 " + capacity.shortfall_chars.toLocaleString("zh-CN")
+      + " 个字符。" : "。"), "memory-capacity " + (overCapacity ? "over-limit" : "muted")));
+  }
+  if (p.compaction_draft) {
+    item.append(el("p", "Hermes 已整理记忆，请核对差异后批准。", "muted"));
+  }
+  for (const request of compactions) {
+    const scope = request.operation == null ? "" : "第 " + (request.operation + 1) + " 条 · ";
+    const message = request.state === "queued" ? "Hermes 正在整理记忆…" : request.message;
+    if (message) item.append(el("p", scope + message, "muted small-text"));
+  }
   btns.append(approve, reject);
   item.append(btns);
   return item;
@@ -1124,14 +1279,7 @@ function renderCandidate(group, c, focus) {
   }
   appendDiscussion(item, c.discussion);
   const key = JSON.stringify([group.project, c.name, c.revision]);
-  const input = el("textarea");
-  input.rows = 2;
-  input.maxLength = 2000;
-  input.dataset.opinion = key;
-  input.placeholder = "提问、补充条件，或请 Hermes 给出修订建议";
-  input.value = opinionDrafts.get(key)?.text || "";
-  if (focus.key === key) focus.target = input;
-  input.oninput = () => opinionDrafts.set(key, {text: input.value, id: crypto.randomUUID()});
+  const input = opinionInput(key, focus, "提问、补充条件，或请 Hermes 给出修订建议");
   const btns = el("div", undefined, "row");
   btns.style.marginTop = "10px";
   const submit = async (action, message, button) => {
@@ -1176,13 +1324,16 @@ function renderApprovals(data) {
   const focused = document.activeElement;
   const focus = {key: focused?.dataset?.opinion, target: null};
   const groups = data.groups || [];
-  let pending = 0, rollbacks = 0;
+  let pending = 0, background = 0, rollbacks = 0;
   for (const group of groups) {
-    pending += (group.memory?.proposals?.length || 0) + (group.publication?.candidates?.length || 0);
+    const proposals = group.memory?.proposals || [];
+    const quiet = proposals.filter(p => p.background_only).length;
+    background += quiet;
+    pending += proposals.length - quiet + (group.publication?.candidates?.length || 0);
     rollbacks += group.publication?.rollbacks?.length || 0;
   }
   byId("approvals-summary").textContent = groups.length
-    ? "待审 " + pending + " 项 · 可撤回 " + rollbacks + " 项 · 涉及 " + groups.length + " 个项目。所有决定均校验当前显示版本，需确认后提交。"
+    ? "待你审批 " + pending + " 项" + (background ? " · 后台整理 " + background + " 份" : "") + " · 可撤回 " + rollbacks + " 项 · 涉及 " + groups.length + " 个项目"
     : "所有决定均校验当前显示版本（revision），需明确确认后提交。";
   scheduleReplyRefresh(data);
   if (!groups.length) {
@@ -1220,13 +1371,20 @@ function renderApprovals(data) {
     header.append(titleBox, actions);
     card.append(header);
 
-    if (proposals.length) {
-      card.append(el("h3", "记忆待审（" + proposals.length + "）", "section-title"));
-      for (const p of proposals) card.append(renderMemoryProposal(group, memory, p));
+    const manual = proposals.filter(p => !p.background_only);
+    const quiet = proposals.filter(p => p.background_only);
+    if (manual.length) {
+      card.append(el("h3", "记忆待审（" + manual.length + "）", "section-title"));
+      for (const p of manual) card.append(renderMemoryProposal(group, memory, p, focus));
     }
     if (candidates.length) {
       card.append(el("h3", "通用技能待审（" + candidates.length + "）", "section-title"));
       for (const c of candidates) card.append(renderCandidate(group, c, focus));
+    }
+    if (quiet.length) {
+      const panel = disclosure(JSON.stringify(["background-memory", group.project]), "后台整理（" + quiet.length + "）");
+      for (const p of quiet) panel.append(renderMemoryProposal(group, memory, p, focus));
+      card.append(panel);
     }
     if (!proposals.length && !candidates.length) card.append(el("p", "该项目当前没有待审的记忆或共享候选。", "muted small-text"));
 
@@ -1256,8 +1414,14 @@ function renderApprovals(data) {
     if (recentMem.length || recentPub.length) {
       const det = disclosure("decisions:" + group.project, "最近处理记录（记忆 " + recentMem.length + " · 共享 " + recentPub.length + "）");
       for (const d of recentMem) {
-        const action = d.automatic ? "自动丢弃过期提案" : label(decisionLabels, d.decision);
+        const decision = d.operation == null ? label(decisionLabels, d.decision) : "批准第 " + (d.operation + 1) + " 条";
+        const action = d.automatic ? (d.housekeeping_summary || "自动丢弃过期提案") : decision;
         det.append(el("p", formatTime(d.at) + " · 记忆 " + d.pending_id + " · " + action + " → " + label(decisionStateLabels, d.state), "muted small-text"));
+        if (d.discussion?.length) {
+          const thread = disclosure("memory-history:" + group.project + ":" + d.id, "查看讨论");
+          appendDiscussion(thread, d.discussion, true);
+          det.append(thread);
+        }
       }
       for (const d of recentPub) {
         det.append(el("p", formatTime(d.at) + " · 共享 " + d.name + "（" + shortId(d.version) + "）→ " + label(decisionStateLabels, d.state) + (d.reason ? " · " + d.reason : ""), "muted small-text"));
@@ -1708,9 +1872,18 @@ async function waitForMemoryDecisions(project, requestIds) {
 
 async function runAction(payload, successMessage, saved, trigger) {
   if (trigger) trigger.disabled = true;
-  const memory = payload.action.startsWith("memory_");
+  const memory = ["memory_approve", "memory_approve_item", "memory_reject", "memory_prune"].includes(payload.action);
+  const adopting = payload.action === "memory_adopt";
   try {
     let res = await apiPost(payload);
+    if (adopting) {
+      if (res.state !== "revised") throw new Error("待审条目的更新尚未确认，请刷新后核对。");
+      const refreshed = await loadPanel({force: true});
+      if (refreshed) saved(res);
+      const message = res.compaction ? "改写已进入待审，Hermes 正在整理记忆。" : successMessage;
+      showToast(refreshed ? message : "待审条目已更新，刷新后查看新差异。", refreshed ? "ok" : "warn");
+      return true;
+    }
     if (memory && memoryDecisionPending.has(res.state)) {
       showToast("决定已提交，等待后台处理。");
       const ids = res.request_ids || (res.request_id ? [res.request_id] : []);
@@ -1730,6 +1903,10 @@ async function runAction(payload, successMessage, saved, trigger) {
     }
     if (memory) {
       await refreshActive({force: true});
+      if (res.compaction) {
+        showToast(res.compaction.state === "ready" ? "已有整理稿等待确认。" : "容量不足，Hermes 正在整理记忆。");
+        return true;
+      }
       if (payload.action === "memory_prune" && Array.isArray(res.removed)) {
         const skipped = res.skipped?.length || 0;
         showToast("已清理 " + res.removed.length + " 项提案。" + (skipped ? "另有 " + skipped + " 项未清理。" : ""), skipped ? "warn" : "ok");
@@ -1740,8 +1917,14 @@ async function runAction(payload, successMessage, saved, trigger) {
         showToast(res.reason || res.error || label(decisionStateLabels, res.state), "err");
         return false;
       }
-      showToast(successMessage, "ok");
+      const remainder = payload.action === "memory_approve_item" && res.remaining_count != null
+        ? "，另有 " + res.remaining_count + " 条继续待审。" : "";
+      showToast(successMessage + remainder, "ok");
       return true;
+    }
+    if (payload.action === "memory_comment" && res.state !== "comment_saved") {
+      showToast("意见尚未确认，请核对后重试。", "err");
+      return false;
     }
     if (saved) saved();
     showToast(successMessage + (res.state && res.state !== "comment_saved" ? "（状态：" + res.state + "）" : ""), "ok");
@@ -1750,6 +1933,7 @@ async function runAction(payload, successMessage, saved, trigger) {
   } catch (err) {
     showToast(err.message || "提交失败", "err");
     if (memory) await refreshActive({force: true});
+    if (adopting) await loadPanel({force: true});
     return false;
   } finally {
     if (trigger) trigger.disabled = false;

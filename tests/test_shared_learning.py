@@ -213,6 +213,7 @@ class SharedNativeStoreTests(unittest.TestCase):
         api.read.return_value = {"memories": {}, "skills": []}
         self.bridge = Bridge(config, api)
         self.addCleanup(self.bridge.store.close)
+        self.addCleanup(self.bridge.memory_compactions.close)
         self.bridge.ready.set()
 
     def view(self, project):
@@ -269,6 +270,435 @@ class SharedNativeStoreTests(unittest.TestCase):
         remaining = read(self.bridge, self.bridge.store, "pending", self.b, {"subsystem": "memory"})["records"]
         self.assertEqual(len(remaining), 1)
         self.assertNotIn("short status", self.view(self.b)["memories"]["USER.md"])
+
+    def test_memory_discussion_survives_decision_and_uses_only_the_selected_change(self):
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import native_scope
+        from tools import write_approval as native
+
+        bridge = self.bridge
+        self.addCleanup(bridge.memory_responder.close)
+        offer = {"action": "batch", "target": "memory", "operations": [
+            {"action": "add", "content": "Project builds locally."},
+            {"action": "add", "content": "Use the portrait test fixture."},
+        ]}
+        with native_scope(bridge.settings, self.a):
+            proposal = native.stage_write(native.MEMORY, offer, summary="Fixture proposal", origin="background_review")
+        def listing(project=self.a):
+            return bridge.rpc("pending_reviews", {"cwd": project, "include_discussion": True})
+
+        card, = listing()["proposals"]
+        self.assertTrue(all(op["can_comment"] for op in card["operations"]))
+        request = {"cwd": self.a, "id": proposal["id"], "revision": card["revision"], "operation": 1,
+                   "comment": "这条能具体一点吗？", "request_id": "question-1"}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                   side_effect=[{"answer": "可以说明具体尺寸。"}, {"answer": "建议写明测试宽度。"}]) as model:
+            initial = bridge.rpc("memory_review_comment", request)
+            bridge.memory_responder.future.result(timeout=5)
+            self.assertEqual(bridge.rpc("memory_review_comment", request)["message_id"], initial["message_id"])
+            with self.assertRaisesRegex(ValueError, "同一请求"):
+                bridge.rpc("memory_review_comment", {**request, "comment": "不同的内容"})
+            for wrong in ({"cwd": self.b}, {"revision": "0" * 64}, {"operation": 2}):
+                with self.assertRaises(ValueError):
+                    bridge.rpc("memory_review_comment", {**request, **wrong})
+            bridge.rpc("memory_review_comment", {**request, "comment": "应该补哪项？", "request_id": "question-2"})
+            bridge.memory_responder.future.result(timeout=5)
+        self.assertEqual(model.call_count, 2)
+        envelope = model.call_args.args[1]
+        self.assertEqual(envelope["change"], {"action": "add", "before": "", "after": offer["operations"][1]["content"]})
+        self.assertEqual(envelope["conversation"], [{"operator": request["comment"], "answer": "可以说明具体尺寸。"}])
+        self.assertNotIn("MEMORY.md", self.view(self.a)["memories"])
+        self.assertEqual(listing()["decisions"], [])
+        self.assertEqual(listing(self.b)["proposals"], [])
+        discussion = listing()["proposals"][0]["discussion"]
+        self.assertEqual([(item["operation"], item["state"]) for item in discussion], [(1, "answered"), (1, "answered")])
+
+        decision = {key: request[key] for key in ("cwd", "id", "revision")}
+        bridge.rpc("shared_approval_decision", {**decision, "decision": "approve", "wait": False})
+        drain(bridge)
+        final = listing()
+        self.assertEqual(final["proposals"], [])
+        self.assertEqual(final["decisions"][0]["discussion"], discussion)
+        self.assertIn("Use the portrait test fixture.", self.view(self.a)["memories"]["MEMORY.md"])
+
+    def stage_item_batch(self, project, operations):
+        from contextlib import nullcontext
+        from hermes_codex_learning.shared_storage import native_scope
+        from tools import write_approval as native
+
+        scope = native_scope(self.bridge.settings, project) if self.bridge.settings.uses_scoped_storage else nullcontext()
+        with scope:
+            item = native.stage_write(native.MEMORY, {"action": "batch", "target": "memory", "operations": operations},
+                                      summary="fixture", origin="background_review")
+        self.bridge.store.notice({"id": "fixture:" + item["id"], "kind": "review.finished", "project": project,
+                                  "staged": [{"tool": "memory", "result": {"pending_id": item["id"]}}]})
+        return item
+
+    def test_approve_one_memory_item_leaves_the_remaining_diffs_and_discussions_pending(self):
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path
+
+        bridge, project = self.bridge, self.a
+        old = "旧规则等待复核。"
+        selected, other = "首页顶栏使用固定宽度。", "其他预览条件等待复核。"
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text(old)
+        item = self.stage_item_batch(project, [{"action": "remove", "matched_entry": old, "old_text": old},
+                                               {"action": "add", "content": selected}, {"action": "add", "content": other}])
+        revision = digest(item)
+        for index, comment in enumerate(("删除项意见", "顶栏意见", "其他事项意见")):
+            with bridge.store.db:
+                bridge.store.db.execute("INSERT INTO memory_feedback(id,project,proposal,revision,operation,comment,state,due,created) "
+                                        "VALUES (?,?,?,?,?,?,'answered',0,0)",
+                                        (digest(comment), project, item["id"], revision, index, comment))
+        request = {"cwd": project, "id": item["id"], "revision": revision, "operation": 1, "decision": "approve", "wait": False}
+        queued = bridge.rpc("shared_approval_decision", request)
+        self.assertEqual(queued["state"], "queued")
+        self.assertEqual(path.read_text(), old)
+        drain(bridge)
+        applied = bridge.rpc("shared_approval_decision", request)
+        self.assertEqual(applied["state"], "approved")
+        self.assertEqual(applied["request_id"], queued["request_id"])
+        self.assertEqual(applied["remaining_count"], 2)
+        self.assertEqual(path.read_text(), old + "\n§\n" + selected)
+        view = bridge.rpc("pending_reviews", {"cwd": project, "include_discussion": True})
+        current, = view["proposals"]
+        self.assertEqual(current["id"], item["id"])
+        self.assertEqual(current["revision"], applied["remaining_revision"])
+        self.assertNotEqual(current["revision"], revision)
+        self.assertEqual([(row["action"], row["before"], row["after"]) for row in current["operations"]],
+                         [("remove", old, ""), ("add", "", other)])
+        self.assertEqual([(d["operation"], d["comment"]) for d in current["discussion"]],
+                         [(0, "删除项意见"), (1, "其他事项意见")])
+        self.assertEqual([entry["comment"] for entry in view["decisions"][0]["discussion"]], ["顶栏意见"])
+        for action in ("approve", "reject"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                bridge.rpc("shared_approval_decision", {"cwd": project, "id": item["id"], "revision": revision,
+                                                        "decision": action, "wait": False})
+
+    def test_single_approval_checks_dependencies_and_recovers_after_the_memory_write(self):
+        from hermes_codex_learning.shared_learning import drain, recover
+        from hermes_codex_learning.shared_storage import memory_path
+
+        bridge, project = self.bridge, self.a
+        before, first, after = "预览宽 360 px。", "预览宽 390 px。", "预览宽 390 CSS px。"
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text(before)
+        item = self.stage_item_batch(project, [
+            {"action": "patch", "old_text": before, "matched_entry": before, "content": first},
+            {"action": "patch", "old_text": first, "matched_entry": first, "content": after},
+        ])
+        params = {"cwd": project, "id": item["id"], "revision": digest(item), "decision": "approve", "wait": False}
+        proposal, = bridge.rpc("pending_reviews", {"cwd": project})["proposals"]
+        self.assertEqual([op["can_approve_separately"] for op in proposal["operations"]], [True, False])
+        with self.assertRaisesRegex(ValueError, "关联"):
+            bridge.rpc("shared_approval_decision", {**params, "operation": 1})
+        call = bridge.rpc("shared_approval_decision", {**params, "operation": 0})
+        with patch("hermes_codex_learning.memory_partial.replace_pending", side_effect=OSError("fixture write interruption")):
+            drain(bridge)
+        self.assertEqual(path.read_text(), first)
+        self.assertEqual(receipt(bridge.store, project, call["request_id"])["state"], "uncertain")
+        with self.assertRaisesRegex(ValueError, "待核对"):
+            bridge.rpc("shared_approval_decision", params)
+        with patch("tools.memory_tool.apply_memory_pending") as replay:
+            recover(bridge)
+            replay.assert_not_called()
+        self.assertEqual(path.read_text(), first)
+        final = receipt(bridge.store, project, call["request_id"])
+        self.assertEqual(final["state"], "applied")
+        remainder, = bridge.rpc("pending_reviews", {"cwd": project})["proposals"]
+        self.assertEqual(remainder["revision"], final["result"]["remaining_revision"])
+        remaining, = remainder["operations"]
+        self.assertEqual((remaining["before"], remaining["after"]), (first, after))
+        close_out = bridge.rpc("shared_approval_decision", {**params, "revision": remainder["revision"]})
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, close_out["request_id"])["state"], "applied")
+        self.assertEqual(path.read_text(), after)
+
+    def test_single_approval_prepares_room_without_changing_the_original_batch(self):
+        from hermes_codex_learning.approvals import memory_limits
+        from hermes_codex_learning.knowledge import ENTRY_DELIMITER
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path
+
+        bridge, project = self.bridge, self.a
+        limit = memory_limits()["memory"]
+        old, added = "Keep this entry until its own decision.", "B" * 68
+        filler = "A" * (limit - 21 - len(old) - len(ENTRY_DELIMITER))
+        before = ENTRY_DELIMITER.join([old, filler])
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text(before)
+        item = self.stage_item_batch(project, [{"action": "remove", "matched_entry": old, "old_text": old},
+                                               {"action": "add", "content": added}])
+        (card,) = bridge.rpc("pending_reviews", {"cwd": project})["proposals"]
+        self.assertTrue(card["operations"][0]["can_approve_separately"])
+        self.assertEqual(card["operations"][1]["approval_space_needed"], 50)
+        params = {"cwd": project, "id": item["id"], "revision": card["revision"], "operation": 1,
+                  "decision": "approve", "wait": False}
+        shorter = "Keep the test fixture local."
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                   return_value={"edits": [{"sources": [1], "text": shorter}]}) as model:
+            result = bridge.rpc("shared_approval_decision", params)
+            self.assertEqual(result["state"], "compaction_queued")
+            self.assertEqual(path.read_text(), before)
+            self.assertEqual(bridge.store.db.execute("SELECT count(*) FROM shared_writes").fetchone()[0], 0)
+            bridge.memory_compactions.future.result(timeout=5)
+            repeated = bridge.rpc("shared_approval_decision", params)
+            self.assertEqual(repeated["compaction"]["id"], result["compaction"]["id"])
+            self.assertEqual(repeated["compaction"]["state"], "ready")
+        self.assertEqual(model.call_count, 1)
+        self.assertTrue(model.called, [tuple(row) for row in bridge.store.db.execute("SELECT state,message FROM memory_compactions")])
+        model_input = model.call_args.args[1]
+        self.assertEqual(model_input["hard_limit"], limit - 71)
+        self.assertEqual([entry["protected"] for entry in model_input["entries"]], [True, False])
+        self.assertNotIn(added, json.dumps(model_input))
+        current = {p["id"]: p for p in bridge.rpc("pending_reviews", {"cwd": project})["proposals"]}
+        self.assertEqual(current[card["id"]]["revision"], card["revision"])
+        draft = current[result["compaction"]["id"][:8]]
+        self.assertEqual(draft["compaction_draft"], {"source_id": card["id"], "operation": 1})
+        self.assertEqual(path.read_text(), before)
+        bridge.rpc("shared_approval_decision", {"cwd": project, "id": draft["id"], "revision": draft["revision"],
+                                               "decision": "approve", "wait": False})
+        drain(bridge)
+        self.assertEqual(path.read_text(), ENTRY_DELIMITER.join([old, shorter]))
+        bridge.rpc("shared_approval_decision", params)
+        drain(bridge)
+        self.assertEqual(path.read_text(), ENTRY_DELIMITER.join([old, shorter, added]))
+        (remaining,) = bridge.rpc("pending_reviews", {"cwd": project})["proposals"]
+        self.assertEqual([(op["action"], op["before"]) for op in remaining["operations"]], [("remove", old)])
+
+    def test_batch_capacity_preflight_and_retry_after_memory_shrinks(self):
+        from hermes_codex_learning.approvals import memory_limits
+        from hermes_codex_learning.knowledge import ENTRY_DELIMITER
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path
+
+        bridge, project = self.bridge, self.a
+        limit = memory_limits()["memory"]
+        first, second, added = "A" * 50, "B" * 60, "D" * 68
+        remainder = "C" * (limit - 8 - len(ENTRY_DELIMITER.join([first, second, ""])))
+        before = ENTRY_DELIMITER.join([first, second, remainder])
+        shortened = before[:-30]
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text(before)
+        item = self.stage_item_batch(project, [
+            {"action": "patch", "matched_entry": first, "old_text": first, "content": first[:-30]},
+            {"action": "patch", "matched_entry": second, "old_text": second, "content": second[:-12]},
+            {"action": "add", "content": added},
+        ])
+        (proposal,) = bridge.rpc("pending_reviews", {"cwd": project})["proposals"]
+        expected = {"used_chars": limit - 8, "projected_chars": limit + 21, "limit_chars": limit, "shortfall_chars": 21}
+        self.assertEqual(proposal["approval_capacity"], expected)
+        self.assertTrue(proposal["operations"][0]["can_approve_separately"])
+        params = {"cwd": project, "id": item["id"], "revision": proposal["revision"], "decision": "approve", "wait": False}
+        with patch.object(bridge.memory_compactions, "wake"):
+            compaction = bridge.rpc("shared_approval_decision", params)["compaction"]
+        self.assertEqual(compaction["state"], "queued")
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(bridge.store.db.execute("SELECT count(*) FROM shared_writes").fetchone()[0], 0)
+
+        path.write_text(shortened)
+        queued = bridge.rpc("shared_approval_decision", params)
+        self.assertEqual(queued["state"], "queued")
+        path.write_text(before)
+        drain(bridge)
+        failed = receipt(bridge.store, project, queued["request_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["result"]["reason"], "memory_capacity_exceeded")
+        self.assertEqual(failed["result"]["approval_capacity"], expected)
+        self.assertEqual(failed["result"]["compaction"], compaction)
+        self.assertEqual(path.read_text(), before)
+
+        path.write_text(shortened)
+        retried = bridge.rpc("shared_approval_decision", params)
+        self.assertEqual((retried["state"], retried["request_id"]), ("queued", queued["request_id"]))
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, queued["request_id"])["state"], "applied")
+        self.assertEqual(path.read_text(), ENTRY_DELIMITER.join([first[:-30], second[:-12], remainder[:-30], added]))
+
+    def test_adopted_over_budget_rewrite_becomes_a_new_draft_for_explicit_approval(self):
+        from hermes_codex_learning.approvals import memory_limits
+        from hermes_codex_learning.knowledge import ENTRY_DELIMITER
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path
+
+        bridge, project = self.bridge, self.a
+        bridge.resume.set()
+        self.addCleanup(bridge.memory_responder.close)
+        limit = memory_limits()["memory"]
+        old, draft = "Use the local preview.", "Use the local preview with the sidebar open."
+        rewrite = "Use the local preview with the sidebar open at 390 CSS pixels. " + "A" * 200
+        compressed = "In the 390 CSS px preview, keep the sidebar open."
+        protected = "Keep the original scope."
+        filler = "B" * (limit - 50 - len(ENTRY_DELIMITER.join([old, protected, ""])))
+        before = ENTRY_DELIMITER.join([old, protected, filler])
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text(before)
+        item = self.stage_item_batch(project, [{"action": "replace", "matched_entry": old, "old_text": old, "content": draft}])
+        sibling = self.stage_item_batch(project, [{"action": "remove", "matched_entry": protected, "old_text": protected}])
+        unrelated = self.stage_item_batch(self.b, [{"action": "add", "content": "Unrelated workshop detail."}])
+        params = {"cwd": project, "id": item["id"], "revision": digest(item), "operation": 0}
+        compaction_calls = []
+
+        def model(_, request):
+            if request["mode"] == "memory_discussion":
+                return {"answer": "请明确宽度。", "suggested_entry": rewrite}
+            self.assertEqual(request["entries"][0]["text"], rewrite)
+            self.assertTrue(request["entries"][1]["protected"])
+            self.assertNotIn("Unrelated workshop", json.dumps(request))
+            self.assertLess(request["target_chars"], limit)
+            compaction_calls.append(request)
+            if len(compaction_calls) == 1:
+                return {"edits": [{"sources": [0], "text": rewrite[:-10]}]}
+            self.assertGreater(request["previous_chars"], limit)
+            return {"edits": [{"sources": [0], "text": compressed}, {"sources": [2], "text": "Keep fixture runs local."}]}
+
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=model) as model_calls:
+            response = bridge.rpc("memory_review_comment", {**params, "comment": "请明确预览宽度。"})
+            bridge.memory_responder.future.result(timeout=5)
+            adoption = bridge.rpc("memory_review_adopt", {**params, "message_id": response["message_id"]})
+            self.assertEqual(adoption["compaction"]["state"], "queued")
+            bridge.memory_compactions.future.result(timeout=5)
+        self.assertEqual(model_calls.call_count, 3)
+        self.assertEqual(path.read_text(), before)
+        view = bridge.rpc("pending_reviews", {"cwd": project, "include_discussion": True})
+        current = {p["id"]: p for p in view["proposals"]}
+        proposal = current[item["id"]]
+        self.assertNotEqual(proposal["revision"], adoption["revision"])
+        self.assertEqual(proposal["compaction_draft"]["source_id"], item["id"])
+        self.assertEqual(proposal["approval_capacity"]["shortfall_chars"], 0)
+        self.assertEqual([(op["before"], op["after"]) for op in proposal["operations"]],
+                         [(old, compressed), (filler, "Keep fixture runs local.")])
+        self.assertTrue(proposal["discussion"][0]["adopted"])
+        self.assertEqual(current[sibling["id"]]["revision"], digest(sibling))
+        self.assertNotIn(unrelated["id"], current)
+        decision = {"cwd": project, "id": item["id"], "decision": "approve", "wait": False}
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bridge.rpc("shared_approval_decision", {**decision, "revision": adoption["revision"]})
+        result = bridge.rpc("shared_approval_decision", {**decision, "revision": proposal["revision"]})
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "applied")
+        self.assertEqual(path.read_text(), ENTRY_DELIMITER.join([compressed, protected, "Keep fixture runs local."]))
+
+    def test_recover_unwritten_single_approval_retries_only_after_verifying_original_memory(self):
+        from hermes_codex_learning.shared_learning import drain, recover
+        from hermes_codex_learning.shared_storage import memory_path
+        from tools.memory_tool import MemoryStore
+
+        bridge, project = self.bridge, self.a
+        path = memory_path(bridge.settings, project, "memory")
+        path.parent.mkdir(parents=True)
+        path.write_text("Existing memory.")
+        item = self.stage_item_batch(project, [{"action": "add", "content": "Chosen draft."},
+                                               {"action": "add", "content": "Pending draft."}])
+        result = bridge.rpc("shared_approval_decision", {"cwd": project, "id": item["id"], "revision": digest(item),
+                                                         "decision": "approve", "operation": 0, "wait": False})
+        with patch.object(MemoryStore, "_write_file", side_effect=OSError("interruption before write")):
+            drain(bridge)
+        self.assertEqual(path.read_text(), "Existing memory.")
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "uncertain")
+        recover(bridge)
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "queued")
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "applied")
+        self.assertEqual(path.read_text().split("\n§\n"), ["Existing memory.", "Chosen draft."])
+
+    def test_single_approval_in_the_legacy_store_keeps_project_origin_and_remaining_rows(self):
+        from dataclasses import replace
+        from hermes_codex_learning.shared_learning import drain
+
+        bridge, project = self.bridge, self.a
+        bridge.settings = replace(bridge.settings, shared_profile=None, shared_client_id=None, scoped_storage=False)
+        path = bridge.settings.home / "memories/MEMORY.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("Independent legacy memory.")
+        item = self.stage_item_batch(project, [{"action": "add", "content": "First candidate."},
+                                               {"action": "add", "content": "Second candidate."}])
+        params = {"cwd": project, "id": item["id"], "revision": digest(item), "decision": "approve", "operation": 1, "wait": False}
+        result = bridge.rpc("shared_approval_decision", params)
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "applied")
+        self.assertIn("Second candidate.", path.read_text())
+        self.assertNotIn("First candidate.", path.read_text())
+        display = bridge.rpc("pending_reviews", {"cwd": project})
+        self.assertEqual([op["after"] for op in display["proposals"][0]["operations"]], ["First candidate."])
+        self.assertEqual(display["decisions"][0]["operation"], 1)
+        origins = bridge.store.get("approved-memory-origins")
+        self.assertEqual(origins[digest(["MEMORY.md", "Second candidate."])]["project"], project)
+
+    def test_adopting_one_memory_rewrite_requires_approval_of_the_new_revision(self):
+        from hermes_codex_learning.shared_learning import drain
+        from hermes_codex_learning.shared_storage import memory_path, native_scope
+        from tools import write_approval as native
+
+        bridge = self.bridge
+        self.addCleanup(bridge.memory_responder.close)
+        project = self.a
+        original, draft, rewrite = "Use the local preview.", "Use the 390 px preview.", "Use a 390 CSS px viewport."
+        state, _ = self.write(project, "memory", {"action": "add", "content": original}, digest([]))
+        self.assertEqual(state, "applied")
+        path = memory_path(bridge.settings, project, "memory")
+        before = path.read_bytes()
+        other = {"action": "add", "content": "Record fixture timings."}
+        patch_op = {"action": "patch", "matched_entry": original, "old_text": original, "content": draft}
+        def stage(operations):
+            with native_scope(bridge.settings, project):
+                return native.stage_write(native.MEMORY, {"action": "batch", "target": "memory", "operations": operations},
+                                          summary="fixture", origin="background_review")["id"]
+
+        def proposal(identifier):
+            return bridge.rpc("pending_reviews", {"cwd": project, "id": identifier, "include_discussion": True})["proposals"][0]
+
+        def suggest(card):
+            target = {"cwd": project, "id": card["id"], "revision": card["revision"], "operation": 0}
+            with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                       return_value={"answer": "建议保留宽度。", "suggested_entry": rewrite}):
+                response = bridge.rpc("memory_review_comment", {**target, "comment": "请给出完整的新措辞。"})
+                bridge.memory_responder.future.result(timeout=5)
+            return {**target, "message_id": response["message_id"]}
+
+        chained = {"action": "patch", "matched_entry": draft, "old_text": "preview", "content": "test preview"}
+        dependent = stage([patch_op, chained])
+        blocked = suggest(proposal(dependent))
+        with self.assertRaisesRegex(ValueError, "同批次"):
+            bridge.rpc("memory_review_adopt", blocked)
+        self.assertEqual(proposal(dependent)["revision"], blocked["revision"])
+        self.assertFalse(proposal(dependent)["discussion"][0]["adopted"])
+
+        identifier = stage([patch_op, other])
+        card = proposal(identifier)
+        request = suggest(card)
+        for tampered in ({"cwd": self.b}, {"operation": 1}, {"revision": "0" * 64}, {"id": dependent}):
+            with self.assertRaises(ValueError):
+                bridge.rpc("memory_review_adopt", {**request, **tampered})
+        accepted = bridge.rpc("memory_review_adopt", request)
+        updated = proposal(identifier)
+        self.assertEqual(accepted, bridge.rpc("memory_review_adopt", request))
+        self.assertEqual(updated["revision"], accepted["revision"])
+        self.assertNotEqual(updated["revision"], card["revision"])
+        self.assertEqual(updated["operations"][0]["before"], original)
+        self.assertEqual(updated["operations"][0]["after"], rewrite)
+        self.assertEqual(updated["operations"][1], card["operations"][1])
+        self.assertTrue(updated["discussion"][0]["adopted"])
+        self.assertFalse(updated["discussion"][0].get("can_adopt"))
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(bridge.store.db.execute("SELECT count(*) FROM shared_writes").fetchone()[0], 0)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bridge.rpc("shared_approval_decision", {"cwd": project, "id": identifier, "revision": card["revision"],
+                                                    "decision": "approve", "wait": False})
+        result = bridge.rpc("shared_approval_decision", {"cwd": project, "id": identifier, "revision": updated["revision"],
+                                                         "decision": "approve", "wait": False})
+        drain(bridge)
+        self.assertEqual(receipt(bridge.store, project, result["request_id"])["state"], "applied")
+        self.assertIn(rewrite, path.read_text())
+        self.assertNotIn(draft, path.read_text())
+        final = bridge.rpc("pending_reviews", {"cwd": project, "include_discussion": True})
+        self.assertTrue(final["decisions"][0]["discussion"][0]["adopted"])
 
     def test_owner_automatically_discards_stale_project_proposals_only(self):
         from dataclasses import replace

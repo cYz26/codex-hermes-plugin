@@ -46,7 +46,8 @@ const view = {project:'/fixture', counts:{pending:1}, review_revision:'b'.repeat
   id:'11111111', revision:'a'.repeat(64), state:'pending', reason:'fixture', can_approve:true, can_reject:true,
   operations:[{action:'patch', before:[...contextLines, '每 30 分钟检查 👩🏽‍💻', '同时保留本行'].join('\n'),
     after:[...contextLines, '每 60 分钟检查 👨🏻‍💻', '同时保留本行'].join('\n')}]
-}]};
+}, {id:'22222222', revision:'e'.repeat(64), state:'pending', background_only:true,
+    housekeeping:{state:'deferred', reason:'保留原文的草稿'}, operations:[]}]};
 const sharing = {candidates:[{name:'portable', version:'version-1', revision:'c'.repeat(64), sources:['/fixture'],
   previous_version:'version-0', resources:[{path:'SKILL.md',change:'changed'}, {path:'references/example.md',change:'added'},
     {path:'references/old.md',change:'removed'}, {path:'references/missing.md',change:'changed'}]}], decisions:[]};
@@ -77,6 +78,9 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
   assert(document.getElementById('refresh-status').textContent.includes('最近更新'));
   assert(calls.every(call => call.method !== 'POST'));
   const proposals = document.getElementById('proposals');
+  assert(document.getElementById('counts').textContent.includes('待你审批 1 项 · 后台整理 1 份'));
+  assert(!text(proposals).includes('22222222') && text(document.getElementById('background-cards')).includes('22222222'));
+  assert(!document.getElementById('background-proposals').open && !document.getElementById('background-proposals').hidden);
   const marks = flatten(proposals).filter(item => item.tag === 'mark').map(text);
   assert.deepStrictEqual(marks, ['30', '👩🏽‍💻', '60', '👨🏻‍💻']);
   const folded = byClass(proposals, 'diff-context')[0];

@@ -143,6 +143,8 @@ def notice_presentation(event: dict) -> dict | None:
         title = "⚠️ 全局待审批" if shared else "⚠️ 项目待审批"
         count = len(event.get("pending_entities", []))
         body = name if shared and name else (f"{count} 项提案待处理" if count else "有提案待处理")
+        if event.get("approval_subject") == "project_memory" and event.get("decision_reason"):
+            body = brief(event["decision_reason"], 150)
         instruction = ("请核对待审版本的文件差异。" if shared else "请核对项目审批页中的修改。"
                        if event.get("project_approval") else "打开明细查看原生待审入口。")
         sections = [section("待审批", body + "\n" + instruction)]
