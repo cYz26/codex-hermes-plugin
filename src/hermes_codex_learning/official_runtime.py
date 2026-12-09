@@ -173,8 +173,9 @@ def guarded_native_update(source: Path, before: str, tag: str, commit: str, reci
             selected_commit = commit
             if kwargs.get("forward_only") and git_cmd is not None:
                 head = source_releases._head_containing(git_cmd, cwd, commit, source_releases.OFFICIAL_REPOSITORY)
-                if head is not None and head != commit:
-                    selected_commit, ahead = head, True
+                head_sha = head[0] if isinstance(head, tuple) else head
+                if head_sha is not None and head_sha != commit:
+                    selected_commit, ahead = head_sha, True
             target = source_releases.SourceTarget(
                 "stable", "stable", source_releases.OFFICIAL_REPOSITORY,
                 commit=selected_commit, version=tag.removeprefix("v"), ahead=ahead,
@@ -207,9 +208,10 @@ raise SystemExit(guarded_native_update(Path(sys.argv[2]), *sys.argv[3:6], json.l
     env.pop("HERMES_RUNTIME_DIR", None)  # The official installation owns its own tool store.
     if "GIT_CONFIG_COUNT" not in env:
         env.update(
-            GIT_CONFIG_COUNT="2",
+            GIT_CONFIG_COUNT="3",
             GIT_CONFIG_KEY_0="http.version", GIT_CONFIG_VALUE_0="HTTP/1.1",
             GIT_CONFIG_KEY_1="credential.helper", GIT_CONFIG_VALUE_1="",
+            GIT_CONFIG_KEY_2="protocol.version", GIT_CONFIG_VALUE_2="0",
         )
     with log.open("ab") as output:
         process = subprocess.run([binding["python"], "-I", "-B", "-c", program, str(root / "src"),

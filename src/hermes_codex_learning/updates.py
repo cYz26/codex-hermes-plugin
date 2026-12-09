@@ -216,8 +216,8 @@ def fetch_release(settings: Settings) -> dict:
 def ls_remote_tag_commit(remote: str, tag: str, *, env: dict | None = None, cwd: Path | None = None) -> str:
     version(tag)
     run_env = {**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0"}
-    argv = ["git", "-c", "http.version=HTTP/1.1", "-c", "credential.helper=", "ls-remote", "--tags",
-            remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"]
+    argv = ["git", "-c", "protocol.version=0", "-c", "http.version=HTTP/1.1", "-c", "credential.helper=",
+            "ls-remote", "--tags", remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"]
     last_error = None
     for attempt in range(3):
         try:
@@ -507,6 +507,7 @@ class Updater:
                     ref = recipe["base_commit"] if cache.exists() else "refs/tags/" + tag
                 command("git-init", ["git", "init", source])
                 fetch_argv = ["git", "-c", "http.version=HTTP/1.1", "-c", "credential.helper=",
+                              *(["-c", "protocol.version=0"] if fetch_from == UPSTREAM else []),
                               "-C", source, "fetch", "--depth=1", fetch_from, ref]
                 for attempt in range(3 if fetch_from == UPSTREAM else 1):
                     try:

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .store import atomic_json
-from .updates import UpdateError, file_hash, git
+from .updates import UPSTREAM, UpdateError, file_hash, git
 
 
 def resolve_site_manifest(manifest_path: Path, recipe: dict) -> tuple[dict, Path, str]:
@@ -68,6 +68,10 @@ def prepare_site(updater, recipe: dict, record: dict, interpreter: Path, command
     source = folder / "site-source"
     command("site-clone", ["git", "clone", "--quiet", "--no-hardlinks", record["source"], source])
     command("site-checkout", ["git", "-C", source, "reset", "--hard", recipe["base_commit"]])
+    upstream = recipe.get("upstream") or UPSTREAM
+    git(source, "remote", "set-url", "origin", upstream)
+    if isinstance(recipe.get("tag"), str) and recipe["tag"]:
+        git(source, "tag", "-f", recipe["tag"], recipe["base_commit"])
     command("site-patch", ["git", "-C", source, "apply", "--index", patch])
     for protected in ("scripts/run_tests.sh","scripts/run_tests_parallel.py"):
         original = subprocess.check_output(["git","-C",str(source),"show",recipe["base_commit"]+":"+protected])

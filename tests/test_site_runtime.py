@@ -82,3 +82,61 @@ class SiteRuntimeTests(unittest.TestCase):
         result = subprocess.run(command, cwd=self.root, env=env, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"version": "new", "args": args})
+
+    def test_prepare_site_sets_official_origin_and_release_tag(self):
+        import hashlib
+        from hermes_codex_learning.site_updates import prepare_site, validate_site
+
+        candidate_dir = self.root / "candidate"
+        base_repo = candidate_dir / "source"
+        base_repo.mkdir(parents=True)
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        def run_git(repo, *args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], env=git_env, text=True).strip()
+
+        run_git(base_repo, "init")
+        (base_repo / "scripts").mkdir()
+        (base_repo / "scripts/run_tests.sh").write_text("#!/bin/sh\nexit 0\n")
+        (base_repo / "scripts/run_tests_parallel.py").write_text("pass\n")
+        (base_repo / "app.py").write_text("value = 1\n")
+        run_git(base_repo, "add", "-A")
+        run_git(base_repo, "commit", "-m", "base")
+        base_commit = run_git(base_repo, "rev-parse", "HEAD")
+
+        (base_repo / "tests").mkdir()
+        test_file = base_repo / "tests/test_site.py"
+        test_file.write_text("assert True\n")
+        (base_repo / "app.py").write_text("value = 2\n")
+        run_git(base_repo, "add", "-A")
+        patch_text = run_git(base_repo, "diff", "--cached") + "\n"
+        test_hash = hashlib.sha256(test_file.read_bytes()).hexdigest()
+        run_git(base_repo, "reset", "--hard", base_commit)
+        test_file.unlink(missing_ok=True)
+
+        site_dir = self.root / "site-migration"
+        release_dir = site_dir / "releases/v1.0.0"
+        release_dir.mkdir(parents=True)
+        patch_path = release_dir / "site.patch"
+        patch_path.write_text(patch_text)
+        manifest_path = site_dir / "migration.json"
+        manifest_path.write_text(json.dumps({"state": "prepared", "source_tree": "abc"}))
+        (release_dir / "migration.json").write_text(json.dumps({
+            "state": "prepared", "source_tree": "abc", "base_commit": base_commit,
+            "patch_path": str(patch_path),
+            "patch_sha256": hashlib.sha256(patch_path.read_bytes()).hexdigest(),
+            "tests": {"tests/test_site.py": test_hash},
+        }))
+
+        updater = types.SimpleNamespace(settings=types.SimpleNamespace(site_manifest=manifest_path))
+        recipe = {"tag": "v1.0.0", "base_commit": base_commit,
+                  "upstream": "https://github.com/NousResearch/hermes-agent.git"}
+        record = {"source": str(base_repo)}
+        def command(_name, argv, cwd=candidate_dir, timeout=120):
+            subprocess.check_call(argv, cwd=cwd, env=git_env)
+        prepare_site(updater, recipe, record, Path(sys.executable), command)
+        site_source = candidate_dir / "site-source"
+        self.assertEqual(run_git(site_source, "remote", "get-url", "origin"),
+                         "https://github.com/NousResearch/hermes-agent.git")
+        self.assertEqual(run_git(site_source, "tag", "--points-at", "HEAD"), "v1.0.0")
+        validate_site(record)
