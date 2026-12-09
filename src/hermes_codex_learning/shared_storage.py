@@ -174,6 +174,8 @@ def _skill_filters(bridge, project, *, store=None):
     published = store.get("publications-v1", {})
     retired = {r[0] for r in store.db.execute("SELECT name FROM shared_skill_removals")}
     known = {item["name"] for item in bridge.api.read(kind="context").get("skills", [])}
+    from .native_projection import list_readonly_view_skills
+    external_readonly = list_readonly_view_skills(settings) if settings.hermes_native_home is not None else set()
     created = set()
     from .enterprise import MODE, boundary, is_trusted_local
     trusted_local = is_trusted_local(settings.data_policy)
@@ -220,7 +222,7 @@ def _skill_filters(bridge, project, *, store=None):
         if not isinstance(name, str) or not name.strip():
             return False
         key = Path(name).name
-        return key not in retired and (own(key) or key in created or key in published)
+        return key not in retired and (own(key) or key in created or key in published or key in external_readonly)
 
     def load_skill(name, file_path=None):
         if not isinstance(name, str) or not name.strip():
@@ -230,6 +232,8 @@ def _skill_filters(bridge, project, *, store=None):
             return {"success": False, "error": "Skill is unavailable in this workspace"}
         if own(key) or key in created or shared_editable(key):
             return None  # Native review may see its current working copy and record read-before-write marks.
+        if key in external_readonly and key not in published:
+            return None  # Read-only external view (0444/0555); can_edit already refuses any write.
         if key not in published:
             return {"success": False, "error": "Skill is unavailable in this workspace"}
         from .skill_reads import load
@@ -322,6 +326,31 @@ def migrate(bridge, *, dry_run=True):
     return plan
 
 
+def read_hermes_native_memories(settings) -> dict[str, str]:
+    """Read-only excerpt of Line A (~/.hermes/memories/{USER.md,MEMORY.md}) for Codex recall."""
+    hermes_home = getattr(settings, "hermes_native_home", None)
+    if hermes_home is None:
+        return {}
+    mem_dir = hermes_home / "memories"
+    if not mem_dir.is_dir() or mem_dir.is_symlink():
+        return {}
+    from .store import redact
+    out: dict[str, str] = {}
+    for filename in ("USER.md", "MEMORY.md"):
+        fp = mem_dir / filename
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        try:
+            raw = fp.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        if raw:
+            cleaned = redact(raw)
+            if isinstance(cleaned, str) and cleaned.strip():
+                out[filename] = cleaned.strip()[:4000]
+    return out
+
+
 def scoped_context(settings, store, snapshot, project, query):
     from .enterprise import scope_view
     snapshot = scope_view(snapshot, settings.data_policy)
@@ -334,6 +363,9 @@ def scoped_context(settings, store, snapshot, project, query):
     value["recommended_skills"] = [name for name in value["recommended_skills"] if allowed(name)]
     value["trigger_matched_skills"] = [name for name in value["trigger_matched_skills"] if allowed(name)]
     value.update(memory_view(settings, store, project))
+    native_memories = read_hermes_native_memories(settings)
+    if native_memories:
+        value["hermes_native_memories"] = native_memories
     value["version"] = digest({key: val for key, val in value.items() if key != "version"})
     value["summary"] = "\n".join(value["memories"].values())[:340]
     return value

@@ -34,6 +34,22 @@ def catalog_root(settings: Settings) -> Path:
     return export_root(settings) / "catalog"
 
 
+def external_snapshots_root(settings: Settings) -> Path:
+    return export_root(settings) / "external-snapshots"
+
+
+def readonly_agents_view_root(settings: Settings) -> Path:
+    return export_root(settings) / "readonly-agents-view"
+
+
+def list_readonly_view_skills(settings: Settings) -> set[str]:
+    view = readonly_agents_view_root(settings)
+    if not view.is_dir() or view.is_symlink():
+        return set()
+    return {entry.name for entry in view.iterdir()
+            if not entry.name.startswith(".") and (entry.is_dir() or entry.is_symlink())}
+
+
 def _swap_symlink(link_path: Path, target: Path | str) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     temp = link_path.with_name(f".{link_path.name}.{uuid.uuid4().hex}.tmp")
@@ -194,6 +210,220 @@ def _is_managed_symlink(entry: Path, settings: Settings) -> bool:
         return False
 
 
+def _is_managed_external_symlink(entry: Path, settings: Settings) -> bool:
+    if not entry.is_symlink():
+        return False
+    try:
+        target = entry.resolve()
+        return target.parent == external_snapshots_root(settings).resolve() and bool(_VERSION_RE.fullmatch(target.name))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _collect_tree_files(source_root: Path) -> dict[str, str]:
+    resolved = source_root.resolve()
+    files: dict[str, str] = {}
+    for current, dirs, names in os.walk(resolved, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in {".git", "__pycache__", "node_modules"})
+        cur = Path(current)
+        for fname in sorted(names):
+            fp = cur / fname
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            rel = fp.relative_to(resolved).as_posix()
+            files[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return files
+
+
+def _tree_stat_signature(source_root: Path) -> list:
+    resolved = source_root.resolve()
+    sig = []
+    for current, dirs, names in os.walk(resolved, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in {".git", "__pycache__", "node_modules"})
+        cur = Path(current)
+        for fname in sorted(names):
+            fp = cur / fname
+            if fp.is_symlink():
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if os.path.isfile(fp):
+                sig.append([fp.relative_to(resolved).as_posix(), st.st_mtime_ns, st.st_size])
+    return sig
+
+
+def _bundled_skill_names(skills_root: Path) -> set[str]:
+    manifest = skills_root / ".bundled_manifest"
+    if not manifest.is_file() or manifest.is_symlink():
+        return set()
+    names: set[str] = set()
+    for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            names.add(stripped.split(":", 1)[0].strip())
+    return names
+
+
+def _discover_hermes_native_skills(hermes_home: Path, *, exclude: set[str]) -> dict[str, Path]:
+    skills_root = hermes_home / "skills"
+    if not skills_root.is_dir() or skills_root.is_symlink():
+        return {}
+    bundled = _bundled_skill_names(skills_root)
+    usage_path = skills_root / ".usage.json"
+    usage = {}
+    if usage_path.is_file() and not usage_path.is_symlink():
+        try:
+            loaded = json.loads(usage_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                usage = loaded
+        except (OSError, ValueError):
+            usage = {}
+    discovered: dict[str, Path] = {}
+    skip_dirs = {".archive", ".curator_backups", ".hub", ".locks", "node_modules", ".git"}
+    for current, dirs, names in os.walk(skills_root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(current) / d).is_symlink())
+        if "SKILL.md" not in names:
+            continue
+        skill_dir = Path(current)
+        if skill_dir == skills_root:
+            continue
+        name = skill_dir.name
+        dirs[:] = []
+        if not _SKILL_NAME.fullmatch(name) or name in exclude or name in bundled:
+            continue
+        rel = skill_dir.relative_to(skills_root).as_posix()
+        rec = usage.get(name) if isinstance(usage.get(name), dict) else usage.get(rel)
+        created_by = rec.get("created_by") if isinstance(rec, dict) else None
+        if created_by not in {"agent", "learn"}:
+            continue
+        discovered[name] = skill_dir
+    return discovered
+
+
+def _sync_hermes_native_skills(settings: Settings, *, reserved: set[str], dry_run: bool) -> dict:
+    hermes_home = settings.hermes_native_home
+    if hermes_home is None or not hermes_home.is_dir():
+        return {"enabled": False, "projected": [], "versions": {}}
+    discovered = _discover_hermes_native_skills(hermes_home, exclude=reserved)
+    ext_snaps = external_snapshots_root(settings)
+    versions: dict[str, str] = {}
+    materialized: dict[str, Path] = {}
+    for name, src_dir in sorted(discovered.items()):
+        files = _collect_tree_files(src_dir)
+        if "SKILL.md" not in files:
+            continue
+        ver = "hermes-" + digest({"name": name, "files": files})[:32]
+        versions[name] = ver
+        if not dry_run:
+            materialized[name] = materialize_snapshot(ext_snaps, ver, src_dir, files)
+    projected_targets = [d for d in (settings.codex_skills_dir, settings.claude_skills_dir) if d is not None]
+    shadowed: dict[str, str] = {}
+    removed: list[str] = []
+    for skills_dir in projected_targets:
+        if skills_dir.is_symlink() or (skills_dir.exists() and not skills_dir.is_dir()):
+            continue
+        for name, snap in sorted(materialized.items()):
+            entry = skills_dir / name
+            if (entry.exists() or entry.is_symlink()) and not _is_managed_external_symlink(entry, settings):
+                shadowed[name] = "unmanaged_host_entry"
+                continue
+            if not dry_run:
+                if not entry.is_symlink() or Path(os.readlink(entry)) != snap.resolve():
+                    _swap_symlink(entry, snap.resolve())
+        if skills_dir.is_dir():
+            for entry in sorted(skills_dir.iterdir()):
+                if entry.name not in versions and _is_managed_external_symlink(entry, settings):
+                    if not dry_run:
+                        entry.unlink(missing_ok=True)
+                    removed.append(entry.name)
+    return {"enabled": True, "source_home": str(hermes_home), "projected": sorted(versions),
+            "versions": versions, "shadowed": shadowed, "removed": sorted(set(removed))}
+
+
+def _sync_readonly_agents_view(settings: Settings, *, keep_external_versions: set[str], dry_run: bool) -> dict:
+    agents_dir = settings.codex_skills_dir
+    view_dir = readonly_agents_view_root(settings)
+    ext_snaps = external_snapshots_root(settings)
+    if agents_dir is None or not agents_dir.is_dir() or agents_dir.is_symlink():
+        return {"enabled": False, "directory": str(view_dir), "skills": []}
+    cache_path = export_root(settings) / "external-fingerprints.json"
+    prev_cache = {}
+    if cache_path.is_file() and not cache_path.is_symlink():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_cache = loaded
+        except (OSError, ValueError):
+            prev_cache = {}
+    new_cache: dict[str, dict] = {}
+    links: dict[str, Path] = {}
+    used_ext_versions = set(keep_external_versions)
+    snaps_resolved = snapshots_root(settings).resolve()
+    ext_resolved = ext_snaps.resolve()
+    for entry in sorted(agents_dir.iterdir()):
+        name = entry.name
+        if name.startswith(".") or not _SKILL_NAME.fullmatch(name):
+            continue
+        if entry.is_symlink():
+            try:
+                resolved = entry.resolve(strict=True)
+            except OSError:
+                continue
+            if not (resolved / "SKILL.md").is_file():
+                continue
+            if resolved.is_relative_to(snaps_resolved) or resolved.is_relative_to(ext_resolved):
+                links[name] = resolved
+                if resolved.is_relative_to(ext_resolved):
+                    used_ext_versions.add(resolved.name)
+                continue
+            src_dir = resolved
+        elif entry.is_dir() and (entry / "SKILL.md").is_file():
+            src_dir = entry
+        else:
+            continue
+        sig = _tree_stat_signature(src_dir)
+        cached = prev_cache.get(name)
+        if (isinstance(cached, dict) and cached.get("sig") == sig
+                and isinstance(cached.get("version"), str)
+                and (ext_snaps / cached["version"] / "SKILL.md").is_file()):
+            ver = cached["version"]
+            snap = (ext_snaps / ver).resolve()
+            new_cache[name] = cached
+        else:
+            files = _collect_tree_files(src_dir)
+            if "SKILL.md" not in files:
+                continue
+            ver = "ext-" + digest({"name": name, "files": files})[:32]
+            snap = (ext_snaps / ver).resolve()
+            if not dry_run:
+                snap = materialize_snapshot(ext_snaps, ver, src_dir, files).resolve()
+            new_cache[name] = {"sig": sig, "version": ver}
+        used_ext_versions.add(ver)
+        links[name] = snap
+    if not dry_run:
+        view_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        for existing in sorted(view_dir.iterdir()):
+            if existing.name not in links:
+                if existing.is_symlink():
+                    existing.unlink(missing_ok=True)
+                elif existing.is_dir():
+                    _remove_readonly_tree(existing)
+        for name, target in sorted(links.items()):
+            link = view_dir / name
+            if not link.is_symlink() or Path(os.readlink(link)) != target:
+                _swap_symlink(link, target)
+        if ext_snaps.is_dir() and not ext_snaps.is_symlink():
+            for child in sorted(ext_snaps.iterdir()):
+                if child.name.startswith("."):
+                    continue
+                if child.name not in used_ext_versions:
+                    _remove_readonly_tree(child)
+        atomic_json(cache_path, new_cache)
+    return {"enabled": True, "directory": str(view_dir), "skills": sorted(links), "count": len(links)}
+
+
 def _host_projection(settings: Settings, skills_dir: Path, eligible: dict, *, dry_run: bool) -> dict:
     result = {"directory": str(skills_dir), "projected_skills": [], "shadowed": {}, "removed": []}
     if skills_dir.is_symlink() or (skills_dir.exists() and not skills_dir.is_dir()):
@@ -284,6 +514,12 @@ def sync_published_skills(settings: Settings, store, *, dry_run: bool = False) -
             _swap_symlink(cat / name, Path("..") / "snapshots" / snap.name)
 
     summary = _projection_summary(settings, enabled, eligible, dry_run=False)
+    if settings.hermes_native_home is not None:
+        hermes_native = _sync_hermes_native_skills(settings, reserved=set(eligible), dry_run=False)
+        readonly_view = _sync_readonly_agents_view(
+            settings, keep_external_versions=set(hermes_native.get("versions", {}).values()), dry_run=False)
+        summary["hermes_native_skills"] = hermes_native
+        summary["readonly_agents_view"] = readonly_view
     active_versions = set(summary["versions"].values())
     if snaps.is_dir() and not snaps.is_symlink():
         for child in sorted(snaps.iterdir()):

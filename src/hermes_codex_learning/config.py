@@ -61,6 +61,7 @@ class Settings:
     raw_event_retention_days: float = 7
     session_context_limit: int = 256
     claude_skills_dir: Path | None = None
+    hermes_native_home: Path | None = None
     automatic_review_interval_seconds: float = 120
     codex_skill_hints: bool | None = None
     notification_digest_enabled: bool = True
@@ -130,6 +131,12 @@ class Settings:
             codex, claude = self.codex_skills_dir.resolve(), self.claude_skills_dir.resolve()
             if codex.is_relative_to(claude) or claude.is_relative_to(codex):
                 raise ValueError("Codex and Claude skills directories must be distinct")
+        if self.hermes_native_home is not None:
+            if not isinstance(self.hermes_native_home, Path) or not self.hermes_native_home.is_absolute():
+                raise ValueError("projection.hermes_native_home must be an absolute path")
+            target, owner = self.hermes_native_home.resolve(), self.home.resolve()
+            if target == owner or target.is_relative_to(owner) or owner.is_relative_to(target):
+                raise ValueError("projection.hermes_native_home must be distinct from learning home")
         interval = self.automatic_review_interval_seconds
         if type(interval) not in (int, float) or not 0 <= interval <= 86400:
             raise ValueError("learning.automatic_review_interval_seconds must be between 0 and 86400")
@@ -317,6 +324,8 @@ class Settings:
             raw_event_retention_days=float(data.get("retention", {}).get("raw_event_days", 7)),
             session_context_limit=int(data.get("hook", {}).get("session_context_limit", 256)),
             claude_skills_dir=Path(projection["claude_skills_dir"]).expanduser() if projection.get("claude_skills_dir") else None,
+            hermes_native_home=(Path(projection["hermes_native_home"]).expanduser()
+                                if projection.get("hermes_native_home") else None),
             automatic_review_interval_seconds=data.get("learning", {}).get("automatic_review_interval_seconds", 120),
             notification_digest_enabled=notification_digest.get("enabled", True),
             weekly_library_review=data.get("learning", {}).get("weekly_library_review", False),
