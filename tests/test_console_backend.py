@@ -187,7 +187,8 @@ class ConsoleBackendTests(unittest.TestCase):
                             actual = console.turns(settings, read_store, project=project, limit=limit)["turns"]
                         finally:
                             console.summarize_progress = original
-                        self.assertEqual(actual, list(reversed(expected)), (project, limit))
+                        stripped = [{k: v for k, v in item.items() if k != "context"} for item in actual]
+                        self.assertEqual(stripped, list(reversed(expected)), (project, limit))
             finally:
                 read_store.close()
 
@@ -283,6 +284,160 @@ class ConsoleBackendTests(unittest.TestCase):
                 open_in_list = [r for r in ov["retries"] if r["state"] == "blocked"]
                 self.assertEqual(len(open_in_list), 19)
                 self.assertEqual(open_in_list[-1]["attempt_id"], "open-att-18")
+            finally:
+                read_store.close()
+
+    def test_turns_context_extracts_task_wrappers_reviews_and_respects_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tmp = Path(temporary).resolve()
+            settings, proj_a, _ = self._make_env(tmp)
+            store = Store(settings.state)
+            now = time.time()
+            try:
+                # Turn 1: Files-mentioned wrapper + secret scrubbing, reviewed in intent-1
+                store.capture({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "chat-a",
+                    "turn_id": "turn-1",
+                    "bridge_project": str(proj_a),
+                    "bridge_host": "host-1",
+                    "bridge_executor": "Codex App",
+                })
+                # Turn 2: Response annotation wrapper + sidechat relation, reviewed in intent-2 (2-turn batch)
+                store.capture({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "chat-a",
+                    "turn_id": "turn-2",
+                    "bridge_project": str(proj_a),
+                    "bridge_host": "host-1",
+                    "bridge_executor": "Codex App",
+                })
+                # Turn 3: Pending unconsumed UserPromptSubmit with Selected text wrapper
+                store.capture({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "chat-b",
+                    "turn_id": "turn-3",
+                    "bridge_project": str(proj_a),
+                    "bridge_host": "host-1",
+                    "bridge_executor": "Codex App",
+                    "prompt": "\n# Selected text:\n\n## Selection 1\nMCP 端口连接中断\n\n## My request:\n排查下这个连接问题\n",
+                })
+                # Turn 4: workflow-v1 metadata-only turn
+                store.capture({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "chat-c",
+                    "turn_id": "turn-4",
+                    "bridge_project": str(proj_a),
+                    "bridge_host": "host-1",
+                    "bridge_executor": "Codex App",
+                    "bridge_evidence_mode": "workflow-v1",
+                })
+
+                key1 = digest(["chat-a", "turn-1"])
+                key2 = digest(["chat-a", "turn-2"])
+                key4 = digest(["chat-c", "turn-4"])
+                with store.db:
+                    store.db.execute(
+                        "INSERT INTO turns(id, payload, revision, observed_revision, stopped, activity) VALUES (?,?,?,?,?,?)",
+                        (key1, json.dumps({
+                            "source": {"host": "host-1", "project": str(proj_a), "chat": "chat-a", "turn": "turn-1", "executor": "Codex App"},
+                            "user": "\n# Files mentioned by the user:\n\n## snap.png: /tmp/snap.png\n\n## My request:\n核对配置，令牌 Bearer secret-turn-1 应脱敏",
+                            "assistant": ":codex-annotation{index=\"1\"} 已完成核对。",
+                            "tools": {"t1": {"name": "Bash"}, "t2": {"name": "Bash"}},
+                            "status": "completed", "_ended_by": "Stop", "_evidence_mode": "semantic-v2", "coverage": [],
+                        }), "r1", "r1", now - 20, now - 20),
+                    )
+                    store.db.execute(
+                        "INSERT INTO turns(id, payload, revision, observed_revision, stopped, activity) VALUES (?,?,?,?,?,?)",
+                        (key2, json.dumps({
+                            "source": {"host": "host-1", "project": str(proj_a), "chat": "chat-a", "turn": "turn-2", "executor": "Codex App"},
+                            "user": "\n# Response annotations:\n<response-annotations>[]</response-annotations>",
+                            "assistant": "已按批注调整配置。",
+                            "tools": {"t3": {"name": "Bash"}},
+                            "host_context": {
+                                "relation": {"status": "verified", "kind": "sidechat", "parent_chat": "chat-parent"},
+                                "selections": [{"comment": "好的 处理下", "text": "建议调整主复盘推理档位为 high"}],
+                            },
+                            "status": "completed", "_ended_by": "Stop", "_evidence_mode": "semantic-v2", "coverage": [],
+                        }), "r2", "r2", now - 10, now - 10),
+                    )
+                    store.db.execute(
+                        "INSERT INTO turns(id, payload, revision, observed_revision, stopped, activity) VALUES (?,?,?,?,?,?)",
+                        (key4, json.dumps({
+                            "source": {"host": "host-1", "project": str(proj_a), "chat": "chat-c", "turn": "turn-4", "executor": "Codex App"},
+                            "user": "Observed workflow metadata only; task content and command output were withheld.",
+                            "assistant": "",
+                            "tools": {},
+                            "status": "completed", "_ended_by": "Stop", "_evidence_mode": "workflow-v1", "coverage": [],
+                        }), "r4", "r4", now - 5, now - 5),
+                    )
+
+                store.set("observation-receipt:" + key1, {"handle": "h-a", "revision": 1})
+                store.set("observation-receipt:" + key2, {"handle": "h-a", "revision": 2})
+                store.set("review-progress:h-a", {"state": "completed", "intent": "intent-2", "revision": 2, "reason": "native_threshold"})
+                store.set("review-input:intent-1", {"turns": [{"source": {"chat": "chat-a", "turn": "turn-1"}}], "parent_context": []})
+                store.set("review-input:intent-2", {
+                    "turns": [{"source": {"chat": "chat-a", "turn": "turn-1"}}, {"source": {"chat": "chat-a", "turn": "turn-2"}}],
+                    "parent_context": [{"source": {"chat": "chat-parent", "turn": "p1"}}],
+                })
+                store.notice({
+                    "id": "rev-1:result", "intent_id": "intent-1", "kind": "review.finished",
+                    "project": str(proj_a), "source_chat": "chat-a", "reason": "native_threshold",
+                    "run_status": "completed", "applied_entities": ["skill:first-skill"],
+                    "review_summary": "首轮复盘摘要 Bearer secret-rev-1",
+                })
+                store.notice({
+                    "id": "rev-2:result", "intent_id": "intent-2", "kind": "review.finished",
+                    "project": str(proj_a), "source_chat": "chat-a", "reason": "user_correction",
+                    "run_status": "completed", "applied_entities": ["skill:second-skill"],
+                    "review_summary": "第二轮复盘摘要",
+                })
+            finally:
+                store.close()
+
+            read_store = ReadStore(settings.state)
+            try:
+                by_turn = {item["source"]["turn"]: item for item in console.turns(settings, read_store, limit=10)["turns"]}
+                ctx1 = by_turn["turn-1"]["context"]
+                self.assertEqual(ctx1["body_status"], "available")
+                self.assertIn("核对配置", ctx1["task"])
+                self.assertNotIn("secret-turn-1", ctx1["task"])
+                self.assertNotIn("codex-annotation", ctx1["assistant"])
+                self.assertEqual(ctx1["tool_count"], 2)
+                # Turn 1 must match its own earliest completed review (intent-1), not intent-2.
+                self.assertEqual(ctx1["review"]["intent_id"], "intent-1")
+                self.assertIn("首轮复盘摘要", ctx1["review"]["summary"])
+                self.assertNotIn("secret-rev-1", ctx1["review"]["summary"])
+                self.assertEqual(ctx1["review"]["batch_turns"], 1)
+                self.assertEqual(ctx1["review"]["applied_entities"], ["skill:first-skill"])
+
+                ctx2 = by_turn["turn-2"]["context"]
+                self.assertEqual(ctx2["task"], "批注：好的 处理下")
+                self.assertIn("推理档位为 high", ctx2["quote"])
+                self.assertEqual(ctx2["relation"], {"kind": "sidechat", "parent_chat": "chat-parent"})
+                self.assertEqual(ctx2["review"]["intent_id"], "intent-2")
+                self.assertEqual(ctx2["review"]["summary"], "第二轮复盘摘要")
+                self.assertEqual(ctx2["review"]["batch_turns"], 2)
+                self.assertEqual(ctx2["review"]["parent_turns"], 1)
+
+                ctx3 = by_turn["turn-3"]["context"]
+                self.assertEqual(ctx3["task"], "排查下这个连接问题")
+                self.assertEqual(ctx3["quote"], "MCP 端口连接中断")
+
+                ctx4 = by_turn["turn-4"]["context"]
+                self.assertEqual(ctx4["body_status"], "workflow_only")
+                self.assertIsNone(ctx4["task"])
+
+                # Inactive enterprise boundary must withhold all turn & review bodies.
+                ent_settings = Settings(
+                    home=settings.home, project=proj_a, source=settings.source, python=settings.python,
+                    capture_scope="global", checked_publication=True, data_policy={"mode": "trusted_enterprise"},
+                )
+                ent_by_turn = {item["source"]["turn"]: item for item in console.turns(ent_settings, read_store, limit=10)["turns"]}
+                self.assertEqual(ent_by_turn["turn-1"]["context"]["body_status"], "enterprise_withheld")
+                self.assertIsNone(ent_by_turn["turn-1"]["context"]["task"])
+                self.assertIsNone(ent_by_turn["turn-1"]["context"]["assistant"])
+                self.assertIsNone(ent_by_turn["turn-1"]["context"]["review"]["summary"])
             finally:
                 read_store.close()
 
