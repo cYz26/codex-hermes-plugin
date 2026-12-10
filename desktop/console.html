@@ -139,10 +139,24 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); font-size: 13
 .turn-hook-status { margin-top: 4px; font-weight: 400; }
 .turn-recall-names { overflow-wrap: anywhere; }
 .turn-recall-names + .pill { margin-top: 4px; }
+.turn-source-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.turn-source-head .pill { font-size: 11px; padding: 1px 7px; }
+.turn-ctx-block { margin-top: 5px; display: flex; flex-direction: column; gap: 4px; }
+.turn-ctx-row { display: flex; align-items: baseline; gap: 6px; line-height: 1.5; }
+.turn-ctx-tag { flex: none; font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 5px; background: var(--surface-alt); color: var(--muted); border: 1px solid var(--border); }
+.turn-ctx-tag.review { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.turn-ctx-text { min-width: 0; overflow-wrap: anywhere; }
+.turn-ctx-quote { font-size: 12px; color: var(--muted); border-left: 2px solid var(--border); padding-left: 7px; line-height: 1.45; overflow-wrap: anywhere; }
+.turn-ctx-meta { font-size: 12px; color: var(--muted); }
+.turn-ctx-details { margin-top: 4px; }
+.turn-ctx-details summary { font-size: 12px; }
+.turn-ctx-panel { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: var(--surface-alt); border: 1px solid var(--border); font-size: 12.5px; line-height: 1.55; display: flex; flex-direction: column; gap: 6px; }
+.turn-ctx-panel-label { font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 1px; }
+.turn-ids { margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .table tr:last-child td { border-bottom: 0; }
 .table td.actions-cell { text-align: right; }
 .actions { display: inline-flex; gap: 6px; flex-wrap: nowrap; }
-.table.wide { min-width: 820px; }
+.table.wide { min-width: 900px; }
 
 /* Approvals */
 .rollback-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 9px 0; border-top: 1px solid var(--border); }
@@ -664,6 +678,17 @@ const turnReviewLabels = {
   completed: "已复盘", awaiting_review: "等待复盘", not_observed: "未进入复盘", not_requested: "未请求复盘",
   queued: "排队中", running: "复盘中", failed: "复盘失败", blocked: "已阻塞",
 };
+const dialogueSignalLabels = {
+  user_correction: "用户纠偏",
+  standing_preference: "长期偏好",
+  user_followup: "继续追问",
+};
+const relationLabels = {sidechat: "分支对话", fork: "分支对话"};
+const turnBodyStatusLabels = {
+  enterprise_withheld: "当前企业数据边界未激活，已隐藏任务与复盘正文",
+  retired: "正文已按保留策略归档",
+  workflow_only: "仅保留流程元数据（未保留任务正文）",
+};
 const updateStateLabels = {current: "已是最新", available: "有可用更新", applied: "已更新", failed: "更新失败", paused: "已暂停"};
 
 function retryTone(value) {
@@ -969,10 +994,10 @@ function renderTurns(turns, codexSkillHints) {
   const wrap = el("div", undefined, "table-wrap");
   const table = el("table", undefined, "table wide");
   const colgroup = el("colgroup");
-  for (const width of ["20%", "18%", "20%", "18%", "24%"]) { const col = el("col"); col.style.width = width; colgroup.append(col); }
+  for (const width of ["15%", "37%", "15%", "17%", "16%"]) { const col = el("col"); col.style.width = width; colgroup.append(col); }
   const thead = el("thead");
   const tr = el("tr");
-  ["时间 / 项目", "来源", "采集与消费", "复盘进度"].forEach(h => tr.append(el("th", h)));
+  ["时间 / 项目", "来源与上下文", "采集与消费", "复盘进度"].forEach(h => tr.append(el("th", h)));
   const recallHeader = el("th", "召回与应用");
   if (codexSkillHints === false) {
     recallHeader.append(el("div", "Hook 技能提示已关闭", "turn-hook-status"));
@@ -982,14 +1007,80 @@ function renderTurns(turns, codexSkillHints) {
   const tbody = el("tbody");
   for (const t of turns) {
     const row = el("tr");
+    const ctx = t.context || {};
+    const revCtx = ctx.review || null;
     const c1 = el("td");
     c1.append(el("div", (t.source?.project || "").split("/").pop() || "全局"), el("div", formatTime(t.capture?.first_at), "muted small-text"));
     const c2 = el("td");
-    const chatId = el("div", "对话 ", "muted small-text");
+    const sourceHead = el("div", undefined, "turn-source-head");
+    sourceHead.append(el("strong", t.source?.executor || "Codex App"));
+    if (ctx.relation?.kind) {
+      const relPill = el("span", label(relationLabels, ctx.relation.kind), "pill accent");
+      if (ctx.relation.parent_chat) relPill.title = "源自对话 " + ctx.relation.parent_chat;
+      sourceHead.append(relPill);
+    }
+    for (const sig of t.dialogue_signal || []) {
+      if (sig === "user_correction" || sig === "standing_preference") {
+        sourceHead.append(el("span", label(dialogueSignalLabels, sig), "pill " + (sig === "user_correction" ? "warn" : "accent")));
+      }
+    }
+    if (ctx.tool_count > 0) {
+      sourceHead.append(el("span", ctx.tool_count + " 次工具", "muted small-text"));
+    }
+    c2.append(sourceHead);
+
+    const ctxBlock = el("div", undefined, "turn-ctx-block");
+    const appendCtxRow = (tagText, bodyText, tagClass = "", textClass = "turn-ctx-text") => {
+      const line = el("div", undefined, "turn-ctx-row");
+      line.append(el("span", tagText, "turn-ctx-tag" + (tagClass ? " " + tagClass : "")), el("span", bodyText, textClass));
+      ctxBlock.append(line);
+    };
+    if (ctx.body_status && ctx.body_status !== "available") {
+      ctxBlock.append(el("div", label(turnBodyStatusLabels, ctx.body_status), "turn-ctx-meta"));
+    } else {
+      if (ctx.task) appendCtxRow("任务", ctx.task);
+      if (ctx.quote) ctxBlock.append(el("div", "引用：" + ctx.quote, "turn-ctx-quote"));
+      if (revCtx?.summary) appendCtxRow("复盘", revCtx.summary, "review");
+      else if (revCtx?.error) appendCtxRow("复盘", "失败：" + revCtx.error);
+      else if (revCtx?.no_change) appendCtxRow("复盘", "本轮复盘无新增知识变更", "review", "turn-ctx-meta");
+      else if (ctx.assistant) appendCtxRow("回复", ctx.assistant, "", "turn-ctx-text muted");
+    }
+    const metaParts = [];
+    if (revCtx?.batch_turns > 1) metaParts.push("同批 " + revCtx.batch_turns + " 回合");
+    if (revCtx?.parent_turns > 0) metaParts.push("含 " + revCtx.parent_turns + " 条父上下文");
+    if (revCtx?.applied_entities?.length) metaParts.push("更新 " + revCtx.applied_entities.join("、"));
+    if (revCtx?.staged_entities?.length) metaParts.push("待审 " + revCtx.staged_entities.join("、"));
+    if (metaParts.length) ctxBlock.append(el("div", metaParts.join(" · "), "turn-ctx-meta"));
+    if (ctxBlock.children.length) c2.append(ctxBlock);
+
+    const hasMoreContext = ctx.body_status === "available" && Boolean(
+      ctx.task_full || revCtx?.summary_full || (revCtx?.summary && ctx.assistant) || (ctx.assistant_full && !revCtx?.summary)
+    );
+    if (hasMoreContext) {
+      const key = "turn-ctx:" + (t.source?.chat || "") + ":" + (t.source?.turn || "");
+      const details = disclosure(key, "展开完整上下文", "turn-ctx-details");
+      const panel = el("div", undefined, "turn-ctx-panel");
+      const appendSection = (heading, text) => {
+        if (!text) return;
+        const sec = el("div");
+        sec.append(el("div", heading, "turn-ctx-panel-label"), el("div", text, "turn-ctx-text"));
+        panel.append(sec);
+      };
+      appendSection("任务原文", ctx.task_full || ctx.task);
+      appendSection("引用片段", ctx.quote);
+      appendSection("回复摘要", ctx.assistant_full || ctx.assistant);
+      appendSection("复盘结论", revCtx?.summary_full || revCtx?.summary);
+      details.append(panel);
+      c2.append(details);
+    }
+
+    const ids = el("div", undefined, "turn-ids muted small-text");
+    const chatId = el("span", "对话 ");
     chatId.append(idLabel(t.source?.chat));
-    const turnId = el("div", "回合 ", "muted small-text");
+    const turnId = el("span", "回合 ");
     turnId.append(idLabel(t.source?.turn));
-    c2.append(el("div", t.source?.executor || "Codex App"), chatId, turnId);
+    ids.append(chatId, el("span", "·"), turnId);
+    c2.append(ids);
     const c3 = el("td");
     const consumed = t.consumption?.state === "consumed";
     c3.append(el("span", (consumed ? "已消费" : "待消费") + " · " + (t.capture?.events || 0) + " 事件", "pill " + (consumed ? "ok" : "warn")));
@@ -1000,6 +1091,8 @@ function renderTurns(turns, codexSkillHints) {
     const revTone = revState === "completed" ? "ok" : (revState === "failed" || revState === "blocked") ? "err" : revState === "not_observed" ? "" : "accent";
     c4.append(el("span", label(turnReviewLabels, revState), "pill " + revTone));
     if (t.review?.writes) c4.append(el("div", "生效 " + (t.review.writes.applied || 0) + " · 待审 " + (t.review.writes.staged || 0), "muted small-text"));
+    const revReason = revCtx?.reason || t.review?.reason;
+    if (revReason) c4.append(el("div", label(reasonLabels, revReason), "muted small-text"));
     const c5 = el("td");
     const recalledSkills = new Set((t.recall?.mcp_recommendations ?? []).flatMap(result =>
       (result.skills ?? []).map(skill => skill.name)

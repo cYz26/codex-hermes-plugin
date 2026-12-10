@@ -128,6 +128,50 @@ const knowledge = {
   recent_applications: [],
 };
 const digest = {date: '2026-12-03', available: [{date: '2026-12-03', preview: '复盘 10 轮'}], content: '# 日报\n\n- 复盘 10 轮。'};
+const turns = {
+  turns: [
+    {
+      source: {project: '/proj-a', executor: 'Codex App', chat: '01a25e00-1111-2222', turn: '01a25e03-3333-4444'},
+      capture: {events: 12, first_at: 1700000000},
+      consumption: {state: 'consumed', pending_events: 0, backlog_seconds: 0},
+      execution: {turn_status: 'completed'},
+      dialogue_signal: ['user_correction'],
+      review: {state: 'completed', reason: 'native_threshold', writes: {applied: 1, staged: 0}},
+      recall: {mcp_recommendations: [], body_deliveries: [], application_evidence: []},
+      context: {
+        body_status: 'available',
+        task: '<img onerror=alert(1)>核对复盘档位配置',
+        task_full: '<img onerror=alert(1)>核对复盘档位配置并检查所有备选模型可用性',
+        quote: '主复盘档位调整为 high',
+        assistant: '已切换为 high 并完成服务重启。',
+        tool_count: 8,
+        relation: {kind: 'sidechat', parent_chat: '01a22bda-parent'},
+        review: {
+          reason: 'native_threshold',
+          summary: '已更新运行时配置核查技能，补充档位回读步骤。',
+          summary_full: '已更新运行时配置核查技能，补充档位回读步骤与备选探针校验。',
+          batch_turns: 2,
+          parent_turns: 1,
+          applied_entities: ['skill:runtime-check'],
+          staged_entities: [],
+          no_change: false,
+        },
+      },
+    },
+    {
+      source: {project: '/proj-a', executor: 'Codex App', chat: '01a25e05-5555-6666', turn: '01a25e05-7777-8888'},
+      capture: {events: 3, first_at: 1700000100},
+      consumption: {state: 'consumed', pending_events: 0, backlog_seconds: 0},
+      execution: {turn_status: 'completed'},
+      dialogue_signal: [],
+      review: {state: 'awaiting_review'},
+      recall: {mcp_recommendations: [], body_deliveries: [], application_evidence: []},
+      context: {body_status: 'workflow_only', task: null, assistant: null, tool_count: 0, review: null},
+    },
+  ],
+  total_returned: 2,
+  codex_skill_hints: true,
+};
 const rejectRequest = 'c'.repeat(64);
 let rejectState = 'queued';
 
@@ -152,6 +196,7 @@ const context = {
     }
     if (path.startsWith('/api/overview')) return {ok: true, json: async () => overview};
     if (path.startsWith('/api/timeline')) return {ok: true, json: async () => timeline};
+    if (path.startsWith('/api/turns')) return {ok: true, json: async () => turns};
     if (path.startsWith('/api/approvals')) return {ok: true, json: async () => approvals};
     if (path.startsWith('/api/knowledge')) {
       const project = new URL(path, 'http://127.0.0.1:18765').searchParams.get('project');
@@ -173,6 +218,25 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(fullText(tlBox).includes('<script>alert(1)</script>已学习新规则'));
   assert(!flatten(tlBox).some(n => n.tag === 'script'));
   assert.strictEqual(document.getElementById('tab-approvals-badge').textContent, '1');
+
+  // Switch to live turns subview and verify task/review context rendering & XSS safety
+  subviews[1].onclick(); await tick(); await tick();
+  const turnsBox = document.getElementById('turns-list');
+  const turnsText = fullText(turnsBox);
+  assert(turnsText.includes('来源与上下文'));
+  assert(turnsText.includes('<img onerror=alert(1)>核对复盘档位配置'));
+  assert(!flatten(turnsBox).some(n => n.tag === 'img'));
+  assert(turnsText.includes('分支对话'));
+  assert(turnsText.includes('用户纠偏'));
+  assert(turnsText.includes('8 次工具'));
+  assert(turnsText.includes('主复盘档位调整为 high'));
+  assert(turnsText.includes('已更新运行时配置核查技能'));
+  assert(turnsText.includes('同批 2 回合'));
+  assert(turnsText.includes('含 1 条父上下文'));
+  assert(turnsText.includes('更新 skill:runtime-check'));
+  assert(turnsText.includes('展开完整上下文'));
+  assert(turnsText.includes('仅保留流程元数据'));
+  subviews[0].onclick(); await tick(); await tick();
   assert.match(document.getElementById('worker-badge').textContent, /后台在线/);
   const captureBadge = document.getElementById('capture-badge');
   assert.strictEqual(captureBadge.textContent, '采集中断 · Hooks 待授权');

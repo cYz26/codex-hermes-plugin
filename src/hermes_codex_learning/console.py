@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .approvals import ID_PATTERN, pending_proposal_id
 from .config import Settings
+from .evidence import selections as extract_prompt_selections
 from .notices import entities
 from .notify import update_notice_state
 from .progress import summarize as summarize_progress
@@ -29,7 +30,7 @@ from .publication_review import (
 )
 from .review_retries import ReviewRetryQueue
 from .review_summary import summary_text
-from .store import ReadStore, redact
+from .store import ReadStore, digest as stable_digest, redact
 
 DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIMELINE_KINDS = {
@@ -40,6 +41,15 @@ TIMELINE_KINDS = {
     "update": ("update.notice",),
     "recall": ("skill.loaded",),
 }
+_TURN_TASK_PREVIEW = 110
+_TURN_TASK_FULL = 600
+_TURN_QUOTE_PREVIEW = 100
+_TURN_REPLY_PREVIEW = 120
+_TURN_REVIEW_PREVIEW = 140
+_TURN_REVIEW_FULL = 600
+_ANNOTATION_MARKER_RE = re.compile(r":codex-annotation\{[^}]*\}\s*")
+_SELECTED_TEXT_RE = re.compile(r"(?:^|\n)## Selection \d+\s*\n(.*?)(?=\n## (?:Selection \d+|My request:)|\Z)", re.S)
+_FILES_MENTIONED_RE = re.compile(r"^## ([^:\n]+):\s*", re.M)
 
 
 def _scrub_value(settings: Settings, value):
@@ -605,6 +615,261 @@ def timeline(
     }
 
 
+def _clean_excerpt(settings: Settings, text: str | None, *, max_chars: int, strip_annotations: bool = False) -> str | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    cleaned = text[:4000]
+    if strip_annotations:
+        cleaned = _ANNOTATION_MARKER_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    cleaned = _scrub_value(settings, cleaned)
+    if not isinstance(cleaned, str) or not cleaned.strip():
+        return None
+    cleaned = cleaned.strip()
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rstrip() + "…"
+    return cleaned
+
+
+def _extract_task_and_quote(
+    settings: Settings,
+    raw_prompt: str,
+    host_context: dict | None,
+) -> tuple[str | None, str | None, str | None]:
+    if not isinstance(raw_prompt, str) or not raw_prompt.strip():
+        return None, None, None
+    request_text = ""
+    quote_raw = ""
+    if "## My request:" in raw_prompt:
+        before, after = raw_prompt.split("## My request:", 1)
+        request_text = after.strip()
+        if "# Selected text:" in before:
+            match = _SELECTED_TEXT_RE.search(before)
+            if match:
+                quote_raw = match.group(1).strip()
+        elif "# Response annotations:" in before:
+            annotations = (host_context or {}).get("selections") or extract_prompt_selections(raw_prompt)
+            if isinstance(annotations, list):
+                quoted = [a.get("text", "").strip() for a in annotations if isinstance(a, dict) and (a.get("text") or "").strip()]
+                if quoted:
+                    quote_raw = quoted[0]
+                if not request_text:
+                    comments = [a.get("comment", "").strip() for a in annotations if isinstance(a, dict) and (a.get("comment") or "").strip()]
+                    if comments:
+                        request_text = "批注：" + "；".join(comments[:2])
+        elif "# Files mentioned by the user:" in before and not request_text:
+            names = [name.strip() for name in _FILES_MENTIONED_RE.findall(before) if name.strip()]
+            if names:
+                request_text = "附带文件：" + "、".join(names[:3])
+    elif "# Response annotations:" in raw_prompt:
+        annotations = (host_context or {}).get("selections") or extract_prompt_selections(raw_prompt)
+        comments = [a.get("comment", "").strip() for a in annotations if isinstance(a, dict) and (a.get("comment") or "").strip()]
+        quoted = [a.get("text", "").strip() for a in annotations if isinstance(a, dict) and (a.get("text") or "").strip()]
+        request_text = ("批注：" + "；".join(comments[:2])) if comments else "针对回复片段的批注"
+        quote_raw = quoted[0] if quoted else ""
+    elif "# Selected text:" in raw_prompt:
+        match = _SELECTED_TEXT_RE.search(raw_prompt)
+        if match:
+            quote_raw = match.group(1).strip()
+    else:
+        request_text = raw_prompt
+
+    task_preview = _clean_excerpt(settings, request_text, max_chars=_TURN_TASK_PREVIEW)
+    task_full = _clean_excerpt(settings, request_text, max_chars=_TURN_TASK_FULL)
+    if task_full == task_preview:
+        task_full = None
+    quote_preview = _clean_excerpt(settings, quote_raw, max_chars=_TURN_QUOTE_PREVIEW)
+    return task_preview, task_full, quote_preview
+
+
+def _enrich_turns_context(settings: Settings, store: ReadStore, items: list[dict]) -> None:
+    if not items:
+        return
+    bodies_allowed = _enterprise_bodies_allowed(settings)
+    page_chats = sorted({item["source"]["chat"] for item in items if isinstance(item.get("source", {}).get("chat"), str)})
+    page_intents = sorted({
+        item["review"]["intent"]
+        for item in items
+        if item.get("review", {}).get("covers_native_revision") and isinstance(item.get("review", {}).get("intent"), str)
+    })
+
+    notices_by_intent: dict[str, dict] = {}
+    ordered_intents: list[str] = []
+    if page_chats or page_intents:
+        clauses, args = [], []
+        if page_chats:
+            clauses.append(f"json_extract(payload,'$.source_chat') IN ({','.join('?' * len(page_chats))})")
+            args.extend(page_chats)
+        if page_intents:
+            clauses.append(f"json_extract(payload,'$.intent_id') IN ({','.join('?' * len(page_intents))})")
+            args.extend(page_intents)
+        rows = store.db.execute(
+            "SELECT payload FROM notices WHERE json_extract(payload,'$.kind')='review.finished' "
+            f"AND ({' OR '.join(clauses)}) ORDER BY seq ASC",
+            args,
+        ).fetchall()
+        for row in rows:
+            try:
+                notice = json.loads(row["payload"])
+            except ValueError:
+                continue
+            intent_id = notice.get("intent_id")
+            if isinstance(intent_id, str) and intent_id:
+                if intent_id not in notices_by_intent:
+                    ordered_intents.append(intent_id)
+                notices_by_intent[intent_id] = notice
+
+    all_intents = sorted(set(notices_by_intent) | set(page_intents))
+    inputs_by_intent: dict[str, dict] = {}
+    if all_intents:
+        keys = ["review-input:" + intent_id for intent_id in all_intents]
+        for key, raw in store.db.execute(
+            f"SELECT key, value FROM meta WHERE key IN ({','.join('?' * len(keys))})",
+            keys,
+        ):
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                inputs_by_intent[key.removeprefix("review-input:")] = value
+
+    # Match each turn to the earliest completed review that covered it (falling back
+    # to the latest non-completed review if no completed review exists for that turn).
+    completed_intent_for_turn: dict[tuple[str, str], str] = {}
+    fallback_intent_for_turn: dict[tuple[str, str], str] = {}
+    for intent_id in ordered_intents:
+        notice = notices_by_intent[intent_id]
+        review_input = inputs_by_intent.get(intent_id)
+        if not isinstance(review_input, dict):
+            continue
+        is_completed = notice.get("run_status") == "completed"
+        for entry in review_input.get("turns") or []:
+            src = entry.get("source") if isinstance(entry, dict) else None
+            if not isinstance(src, dict):
+                continue
+            pair = (src.get("chat"), src.get("turn"))
+            if not all(isinstance(part, str) and part for part in pair):
+                continue
+            if is_completed:
+                completed_intent_for_turn.setdefault(pair, intent_id)
+            else:
+                fallback_intent_for_turn[pair] = intent_id
+
+    for item in items:
+        src = item.get("source") or {}
+        chat, turn, project, host = src.get("chat"), src.get("turn"), src.get("project"), src.get("host")
+        turn_payload = None
+        if isinstance(chat, str) and isinstance(turn, str):
+            key = stable_digest([chat, turn])
+            row = store.db.execute(
+                "SELECT payload FROM turns WHERE id=? AND json_extract(payload,'$.source.host') IS ? "
+                "AND json_extract(payload,'$.source.project') IS ?",
+                (key, host, project),
+            ).fetchone()
+            if row:
+                try:
+                    turn_payload = json.loads(row["payload"])
+                except ValueError:
+                    turn_payload = None
+
+        gaps = set((item.get("coverage") or {}).get("gaps") or [])
+        turn_status = (item.get("execution") or {}).get("turn_status")
+        if not bodies_allowed:
+            body_status = "enterprise_withheld"
+        elif turn_status == "retired" or "body_retired_after_30_days" in gaps:
+            body_status = "retired"
+        elif not (item.get("capture") or {}).get("body_retained") or (
+            isinstance(turn_payload, dict) and turn_payload.get("_evidence_mode") == "workflow-v1"
+        ):
+            body_status = "workflow_only"
+        else:
+            body_status = "available"
+
+        tool_count = len(turn_payload.get("tools") or {}) if isinstance(turn_payload, dict) else 0
+        relation = None
+        if isinstance(turn_payload, dict):
+            rel = (turn_payload.get("host_context") or {}).get("relation")
+            if isinstance(rel, dict) and rel.get("status") == "verified" and isinstance(rel.get("kind"), str):
+                relation = {"kind": rel["kind"], "parent_chat": rel.get("parent_chat")}
+
+        task = task_full = quote = assistant = assistant_full = None
+        if body_status == "available":
+            raw_user = (turn_payload.get("user") or "") if isinstance(turn_payload, dict) else ""
+            if not raw_user and isinstance(chat, str) and isinstance(turn, str):
+                ev_row = store.db.execute(
+                    "SELECT json_extract(payload,'$.prompt') FROM events "
+                    "WHERE json_extract(payload,'$.session_id')=? AND json_extract(payload,'$.turn_id')=? "
+                    "AND json_extract(payload,'$.bridge_project') IS ? "
+                    "AND json_extract(payload,'$.hook_event_name')='UserPromptSubmit' "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (chat, turn, project),
+                ).fetchone()
+                if ev_row and isinstance(ev_row[0], str):
+                    raw_user = ev_row[0]
+            host_ctx = turn_payload.get("host_context") if isinstance(turn_payload, dict) else None
+            task, task_full, quote = _extract_task_and_quote(settings, raw_user, host_ctx)
+            raw_assistant = (turn_payload.get("assistant") or "") if isinstance(turn_payload, dict) else ""
+            assistant = _clean_excerpt(settings, raw_assistant, max_chars=_TURN_REPLY_PREVIEW, strip_annotations=True)
+            assistant_full = _clean_excerpt(settings, raw_assistant, max_chars=_TURN_TASK_FULL, strip_annotations=True)
+            if assistant_full == assistant:
+                assistant_full = None
+
+        rev = item.get("review") or {}
+        pair = (chat, turn)
+        matched_intent = None
+        if rev.get("covers_native_revision"):
+            matched_intent = (
+                completed_intent_for_turn.get(pair)
+                or fallback_intent_for_turn.get(pair)
+                or (rev.get("intent") if isinstance(rev.get("intent"), str) else None)
+            )
+        notice = notices_by_intent.get(matched_intent) if matched_intent else None
+        review_input = inputs_by_intent.get(matched_intent) if matched_intent else None
+        review_ctx = None
+        if matched_intent or rev.get("reason"):
+            raw_summary = summary_text(notice.get("review_summary")) if (notice and bodies_allowed) else None
+            rev_summary = _clean_excerpt(settings, raw_summary, max_chars=_TURN_REVIEW_PREVIEW) if raw_summary else None
+            rev_summary_full = _clean_excerpt(settings, raw_summary, max_chars=_TURN_REVIEW_FULL) if raw_summary else None
+            if rev_summary_full == rev_summary:
+                rev_summary_full = None
+            applied = notice.get("applied_entities") if notice else None
+            if applied is None and notice:
+                applied = entities(notice.get("applied") or [])
+            applied = sorted(set(applied or []))
+            staged = entities(notice.get("staged") or []) if notice else []
+            batch_turns = len(review_input.get("turns") or []) if isinstance(review_input, dict) else None
+            parent_turns = len(review_input.get("parent_context") or []) if isinstance(review_input, dict) else 0
+            review_ctx = {
+                "intent_id": matched_intent,
+                "reason": (notice.get("reason") if notice else None) or rev.get("reason"),
+                "summary": rev_summary,
+                "summary_full": rev_summary_full,
+                "batch_turns": batch_turns,
+                "parent_turns": parent_turns,
+                "applied_entities": applied,
+                "staged_entities": staged,
+                "no_change": bool(notice.get("no_change")) if notice else None,
+                "error": _clean_excerpt(settings, notice.get("error"), max_chars=200) if (notice and notice.get("error")) else None,
+            }
+
+        context = {
+            "body_status": body_status,
+            "task": task,
+            "task_full": task_full,
+            "quote": quote,
+            "assistant": assistant,
+            "assistant_full": assistant_full,
+            "tool_count": tool_count,
+            "review": review_ctx,
+        }
+        if relation is not None:
+            context["relation"] = relation
+        item["context"] = context
+
+
 def turns(settings: Settings, store: ReadStore, *, project: str | None = None, limit: int = 25) -> dict:
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Turns limit must be an integer between 1 and 100")
@@ -635,6 +900,7 @@ def turns(settings: Settings, store: ReadStore, *, project: str | None = None, l
     summary = summarize_progress(store, project=selected_project, limit=limit, after_cursor=after_cursor,
                                  turn_keys=[(chat, turn) for _, chat, turn in found])
     recent = list(reversed(summary["turns"]))
+    _enrich_turns_context(settings, store, recent)
     return {"turns": recent, "total_returned": len(recent), "project": selected_project}
 
 
