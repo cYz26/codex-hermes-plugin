@@ -5,24 +5,10 @@ from contextvars import ContextVar
 
 GUIDANCE = """
 
-For this automatic review, save a change only when the evidence supports a durable,
-reusable lesson or a clear user correction that applies to future work. Routine
-completion, ordinary followups and already documented practices are insufficient.
-Check the current skill and the relevant references before deciding. If the
-body already covers a correction that the user had to repeat, check whether
-the catalog description makes it discoverable from the ordinary task. Repair
-just the description of the existing editable skill if that is the gap.
-If both already cover the lesson or nothing durable emerged, finish without a write.
-When authoring or revising a reusable method, start its
-description with a short "Use when …" or "适用于…" clause in the user's task
-language. Describe the ordinary task that needs the lesson even when the user
-does not repeat the correction. Describe the method and its technical limits.
-Keep project conventions and individual defaults out of shared descriptions and resources.
-Replace redundant rules in place. Keep SKILL.md focused on triggers and steps used
-on most tasks. Put optional detail in existing topical references or add a linked
-reference when the topic needs one. Create a skill only for an uncovered class of work.
-If a native size check refuses a write, compact the existing material or use a topical
-reference. Preserve any existing behavior, prerequisites and working reference links.
+For discovery by external executors, describe the ordinary task in a short "Use when …" or
+"适用于…" clause in its task language. If a repeated correction is already covered, check
+discoverability before adding text. Avoid duplicate coverage of routine completions and
+documented practices. Respect the native authoring budgets and preserve working references.
 """
 
 _ACTIVE = ContextVar("automatic_skill_growth", default=False)

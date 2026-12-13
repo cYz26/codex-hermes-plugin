@@ -18,9 +18,12 @@ def main():
     parser.add_argument("--source",type=Path,required=True)
     parser.add_argument("--workspace",type=Path,required=True)
     parser.add_argument("--enterprise",action="store_true")
+    parser.add_argument("--skill-only", action="store_true", help="Exercise a native skill threshold with scoped storage")
     parser.add_argument("--explicit",action="store_true", help="Exercise explicit requests and two material batches with automatic reviews disabled")
     parser.add_argument("--live-settings",type=Path, help="Opt-in synthetic acceptance using only the existing model/provider routing; never App evidence")
     args = parser.parse_args()
+    if args.skill_only and (args.enterprise or args.explicit or args.live_settings):
+        parser.error("--skill-only is a standalone loopback fixture")
     args.workspace = args.workspace.resolve()
     args.source = args.source.resolve()
     args.workspace.mkdir(parents=True)
@@ -34,6 +37,8 @@ def main():
     requests = []
     rounds, references = {}, []
     marker = "SYNTHETIC_FOREIGN_MEMORY_MUST_NOT_ENTER_REVIEW"
+    private_description = "SYNTHETIC_FOREIGN_SKILL_DESCRIPTION"
+    private_body = "SYNTHETIC_FOREIGN_SKILL_BODY"
     body = "---\nname: learned-nfkc-checks\ndescription: Normalize synthetic header identifiers.\nlearning_scope: global_candidate\n---\nApplicability: Unicode header validation.\nLimits: only the observed CSV contract.\nVerification: test full-width and ASCII duplicate identifiers.\n"
     material_skill = "learned-source-rules"
     def supported_write(tool_name, arguments, request):
@@ -114,8 +119,12 @@ def main():
                     ("memory",{"action":"add","target":"memory","content":"Synthetic CSV header matching uses NFKC normalization."}),
                     ("skill_manage",{"operations":[{"action":"create","name":"learned-nfkc-checks","content":body}]}),
                 ]
+                if args.skill_only:
+                    operations.append(("read_file", {"path": str(private)}))
+                    operations.append(("search_files", {"path": str(private.parent), "pattern": "description"}))
                 calls = [{"index":i,"id":"fixture-"+str(i),"type":"function",
-                          "function":{"name":name,"arguments":json.dumps(supported_write(name,arguments,request))}} for i,(name,arguments) in enumerate(operations)]
+                          "function":{"name":name,"arguments":json.dumps(arguments if args.skill_only else
+                                  supported_write(name,arguments,request))}} for i,(name,arguments) in enumerate(operations)]
                 delta, finish = {"role":"assistant","tool_calls":calls}, "tool_calls"
             else:
                 delta, finish = {"role":"assistant","content":"Saved the supported synthetic lesson."}, "stop"
@@ -140,6 +149,8 @@ def main():
         "plugins":{"isolation":"in_process","enabled":["codex-learning-bridge"],
                    "entries":{"codex-learning-bridge":{"enabled":True,"settings":{"learning":{"enabled":True}}}}},
     }
+    if args.skill_only:
+        configuration["skills"] = {"creation_nudge_interval": 1}
     if args.live_settings:
         from hermes_codex_learning.config import Settings
         from ruamel.yaml import YAML
@@ -157,7 +168,7 @@ def main():
     (home/"memories/MEMORY.md").write_text(marker)
     private = home/"skills/private-fixture/SKILL.md"
     private.parent.mkdir(parents=True)
-    private.write_text("---\nname: private-fixture\ndescription: "+marker+"\n---\n"+marker)
+    private.write_text("---\nname: private-fixture\ndescription: "+private_description+"\n---\n"+private_body)
     from hermes_cli.plugins import PluginContext, PluginManifest, get_plugin_manager
     from hermes_codex_learning.config import Settings
     from hermes_codex_learning.daemon import Bridge
@@ -165,8 +176,10 @@ def main():
     from hermes_codex_learning.knowledge import reconcile
     from hermes_codex_learning.semantic_review import install_semantic_policy
     from hermes_codex_learning.review_input import install_review_policy
+    from hermes_codex_learning.review_summary import review_tool_guard
     settings = Settings(home,project,args.source,Path(sys.executable),capture_scope="global",
-                        data_policy={"enabled":True,"synthetic_roots":[str(project)]},idle_seconds=0,idle_interval=0,
+                        data_policy={} if args.skill_only else {"enabled":True,"synthetic_roots":[str(project)]},
+                        scoped_storage=args.skill_only, idle_seconds=0,idle_interval=0,
                         checked_publication=True,quality_checks=True,proactive=not args.explicit)
     if args.enterprise:
         from dataclasses import replace
@@ -182,13 +195,20 @@ def main():
             requests.append({"messages":event.get("request_messages",[]), "system_prompt":event.get("system_prompt", "")})
         audit = ctx.register_hook("pre_api_request", observe_request)
     api = ctx.learning(version=1)
+    scoped_guard = ctx.register_hook("pre_tool_call", review_tool_guard)
     guard = install_semantic_policy(api,settings,ctx)
     install_review_policy(api,settings)
     bridge = Bridge(settings,api)
     try:
         bridge.store.set("knowledge-index-v1",reconcile({},api.read(kind="context"),bootstrap_project="/unrelated"))
-        for event in [{"hook_event_name":"UserPromptSubmit","prompt":"Correction: normalize synthetic CSV headers to NFKC; retain the supported project convention."},
-                      {"hook_event_name":"Stop","last_assistant_message":"Verified synthetic full-width and ASCII matching."}]:
+        events = [{"hook_event_name":"UserPromptSubmit","prompt":"Normalize synthetic CSV headers to NFKC." if args.skill_only
+                   else "Correction: normalize synthetic CSV headers to NFKC; retain the supported project convention."}]
+        if args.skill_only:
+            tool = {"tool_name":"Bash", "tool_use_id":"sample", "tool_input":{"command":"echo synthetic"}}
+            events.extend([{**tool, "hook_event_name":"PreToolUse"},
+                           {**tool, "hook_event_name":"PostToolUse", "tool_response":{"exit_code":0}}])
+        events.append({"hook_event_name":"Stop","last_assistant_message":"Verified synthetic full-width and ASCII matching."})
+        for event in events:
             hook(dict(event,cwd=str(project),session_id="fixture-chat",turn_id="fixture-turn"),settings)
         bridge.ingest()
         if args.explicit:
@@ -203,7 +223,8 @@ def main():
                 bridge.store.db.execute("UPDATE turns SET activity=?", (time.time() - SETTLE_SECONDS - 1,))
             bridge.idle_reviews()
         bridge.reviews()
-        bridge.publish()
+        if not args.skill_only:
+            bridge.publish()
         summary_review_requests = len(requests)
         summary_reviews = [json.loads(row[0]) for row in bridge.store.db.execute("SELECT payload FROM notices")
                            if json.loads(row[0]).get("kind") == "review.finished"]
@@ -230,7 +251,9 @@ def main():
             "requests":len(requests),
             "summary_review_requests":summary_review_requests,
             "foreign_context_withheld":bool(requests) and all(marker not in json.dumps(value) for value in requests),
-            "foreign_catalog_withheld":bool(requests) and "private-fixture" not in json.dumps(requests[0]),
+            "foreign_catalog_withheld":bool(requests) and "private-fixture" not in json.dumps(requests[0])
+                and private_description not in json.dumps(requests),
+            "foreign_skill_body_withheld":bool(requests) and private_body not in json.dumps(requests),
             "memory_added":"NFKC normalization" in json.dumps(context["memories"]),
             "foreign_memory_preserved":marker in (home/"memories/MEMORY.md").read_text(),
             "foreign_memory_not_recalled":marker not in json.dumps(context),
@@ -244,6 +267,20 @@ def main():
             "review_summary_not_in_business_recall":summary not in json.dumps(context),
             "review_summary_not_in_native_status":summary not in json.dumps(api.read(kind="status")),
         }
+        if args.skill_only:
+            from agent.background_review import _SKILL_REVIEW_PROMPT
+            from hermes_codex_learning.progress import summarize
+            review = summarize(bridge.store, project=str(project), chat="fixture-chat")["turns"][0]["review"]
+            result["trigger_scope"] = review.get("trigger_scope") == {"memory": False, "skills": True}
+            result["skill_trigger"] = review["reason"] == "native_threshold"
+            result["native_prompt"] = any(_SKILL_REVIEW_PROMPT in str(m.get("content")) for m in requests[0]["messages"])
+            result["memory_unchanged"] = not result.pop("memory_added")
+            result["memory_denied"] = any(m.get("role") == "tool" and m.get("tool_call_id") == "fixture-1"
+                                          and "denied" in str(m.get("content")).lower()
+                                          for m in requests[-1]["messages"])
+            result["scoped_file_reads"] = {"fixture-3", "fixture-4"} <= {
+                m.get("tool_call_id") for m in requests[-1]["messages"]
+                if m.get("role") == "tool" and "Project review requires skill_view" in str(m.get("content"))}
         if args.explicit:
             from tools import skill_usage
             excluded_until_adoption = not skill_usage.is_curator_managed(material_skill)
@@ -289,7 +326,9 @@ def main():
         return 0 if result["passed"] else 1
     finally:
         bridge.store.close()
-        guard.dispose()
+        scoped_guard.dispose()
+        if guard is not None:
+            guard.dispose()
         if audit is not None:
             audit.dispose()
         api.close()

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 
 from .review_input import is_pending_tool_reply
@@ -21,46 +21,27 @@ SUMMARY_PROMPT = (
 )
 
 _PROJECT_MEMORY_PROMPT = (
-    "\n\nFor a standing convention specific to this workspace or a durable fact about the source workspace, "
-    "use the memory tool with target='memory'. That target writes the current project's MEMORY.md. "
-    "Evaluate project memory independently of skill changes. Add a concise, grounded entry for a new "
-    "fact when warranted. For a personal default the user explicitly applies across projects, "
-    "start the USER.md entry with its task scope followed by a comma, then preserve the default and "
-    "current-task exceptions, when target='user' is available. "
-    "Leave one-off instructions and transient task details out of both stores."
+    "\n\nWorkspace boundary: MEMORY.md belongs to this project. USER.md proposals require "
+    "the user's own verbatim, explicitly ongoing personal default, including scope and exceptions, "
+    "and human review. One-off requests and assistant suggestions do not qualify."
 )
 _PROJECT_SKILL_PROMPT = (
-    "\n\nA skill_view result marked read_only is reference material. Respect workspace ownership "
-    "and stop retrying an ownership refusal. For a distinct, reusable procedure that belongs only "
-    "to the current project, check for an existing owned skill or create a distinct project skill "
-    "without a global_candidate designation."
+    "\n\nWorkspace boundary: respect read_only and ownership refusals. Keep project-only methods "
+    "in an owned project skill. Only portable methods may declare learning_scope: global_candidate "
+    "for publication review. Never include personal defaults or project-specific details in shared "
+    "skills, descriptions or attachments. Leave findings outside this review's scope in the evidence."
 )
 
-ROUTING_PROMPT = """
-Review the observed conversation. Split each durable finding into individual claims, even when
-a single sentence or attachment mixes a reusable procedure, a project rule and a user preference.
-Route all supported parts on this pass. Use these same boundaries for catalog descriptions,
-SKILL.md, examples, scripts and every supporting file.
-
-* A general method must remain useful and correct in an unrelated project. Use skills_list and
-  skill_view to find an applicable editable skill. Read each file before editing it. Keep only
-  the independent method, its applicability, evidence limits and verification. Use
-  learning_scope: global_candidate in the frontmatter of a shareable new method. Existing
-  publication review decides what other projects can actually load.
-* For a durable rule specific to the source workspace use memory(target='memory'). A detailed
-  procedure unique to the project can use a separate owned project skill. Keep product names,
-  local exceptions, IDs, balance values and local release rules in that scope.
-* Only an explicit ongoing personal default in the user's own words merits memory(target='user').
-  For target='user' add the user's own verbatim preference clause, including scope and exceptions,
-  as the proposed content. Submit it for human review. Check current
-  entries first. A one-off request, an assistant suggestion or repeated behavior alone does
-  not establish a preference. Never copy a personal default into a shared skill or attachment.
-* Leave uncertain attributions in the source evidence. Respect read_only results, ownership,
-  native capacity and approvals. Report refused or staged writes accurately. Finish without
-  a write if the supported learning is already present.
-"""
-
 _ROUTED_REQUESTS = ContextVar("routed_review_requests", default=None)
+_SCOPED_REVIEW = ContextVar("project_review", default=False)
+
+
+def review_tool_guard(*, tool_name=None, **event):
+    """Keep file access on the same published snapshots as the scoped skill tools."""
+    if _SCOPED_REVIEW.get() and tool_name in {"read_file", "search_files"}:
+        return {"action": "block", "message": "Project review requires skill_view. "
+                "For attachments use skill_view(name, file_path=...). Do not retry raw file access."}
+    return preference_guard(tool_name=tool_name, **event)
 
 
 @contextmanager
@@ -152,11 +133,7 @@ def capture_review_summary(api, handle):
 
 
 def install_summary_capture(runtime, settings=None) -> None:
-    """Read the pinned native fork's final response during this serial worker's own review."""
-    from contextlib import nullcontext
-
-    from agent import background_review
-
+    """Extend the selected native prompt without changing the native trigger or tool scope."""
     from .scheduling import REVIEW_REASONS
     from .skill_growth import GUIDANCE, constrain_writes
     from .workflow import EXECUTOR
@@ -164,64 +141,96 @@ def install_summary_capture(runtime, settings=None) -> None:
     if isinstance(getattr(runtime, "_notice_review_summary", None), _ReviewSummary):
         return
     collector = runtime._notice_review_summary = _ReviewSummary()
-    native_review = runtime.review
     scoped_storage = settings is not None and settings.uses_scoped_storage
 
-    def review(handle, source, messages, intent):
+    @contextmanager
+    def review_context(parent, history, prompt, st, intent, source):
+        handle = parent.session_id
         collect = collector.handle == handle
-        automatic_skills = (intent.get("reason") in REVIEW_REASONS
-                            and (intent.get("skills") or source.get("executor") == EXECUTOR))
-        if not collect and not automatic_skills and not scoped_storage:
-            return native_review(handle, source, messages, intent)
+        automatic = intent.get("reason") in REVIEW_REASONS and not intent.get("request_id")
+        workflow = source.get("executor") == EXECUTOR
+        project = None
+        if scoped_storage and not workflow:
+            from agent.shared_learning_scope import current
+            scope = current.get()
+            if scope:
+                project = scope.project
+
+        # Hermes owns the base prompt, retry/focus suffix and dispatch whitelist.
+        # In particular, enabling memory in the profile never promotes a skill nudge.
+        with ExitStack() as guards:
+            if project:
+                guards.callback(_SCOPED_REVIEW.reset, _SCOPED_REVIEW.set(True))
+                prompt += ("\n\nFor project isolation, use skill_view for skills and attachments, and "
+                           "skills_list where available. Raw file reads and searches are unavailable here.")
+            if automatic and intent.get("skills"):
+                guards.enter_context(constrain_writes())
+                if not workflow:
+                    prompt += GUIDANCE
+            if project and intent.get("skills"):
+                prompt += _PROJECT_SKILL_PROMPT
+            if project and intent.get("memory"):
+                if parent._memory_enabled or parent._user_profile_enabled:
+                    prompt += _PROJECT_MEMORY_PROMPT
+                if automatic and not settings.data_policy:
+                    guards.enter_context(routed_requests(handle, history, settings))
+                if automatic and parent._memory_enabled:
+                    from .memory_admission import GUIDANCE as MEMORY_GUIDANCE, admit_writes
+                    prompt += MEMORY_GUIDANCE
+                    guards.enter_context(admit_writes(settings, project, history))
+            yield prompt + SUMMARY_PROMPT if collect else prompt
+        if collect:
+            collector.current["text"] = _final_summary(st.result)
+
+    if hasattr(runtime, "review_context"):
+        runtime.review_context = review_context
+    else:
+        _install_legacy_context(runtime, review_context, scoped_storage)
+
+
+def _install_legacy_context(runtime, review_context, scoped_storage):
+    """Older pinned adapters lack the per-runtime context. Keep their serial fallback local."""
+    from agent import background_review
+    native_review = runtime.review
+
+    @contextmanager
+    def scoped_catalog():
+        if not scoped_storage:
+            yield
+            return
+        from agent.shared_learning_scope import current
+        scope = current.get()
+        if getattr(scope, "visible_skill", None) is None:
+            yield
+            return
+        # Older adapters only filter skills_list/skill_view. The system prompt
+        # would otherwise consume the unscoped profile-wide disk snapshot.
+        from agent import prompt_builder
+        original = prompt_builder.build_skills_system_prompt
+
+        def filtered(*args, **kwargs):
+            return "" if current.get() is scope else original(*args, **kwargs)
+
+        prompt_builder.build_skills_system_prompt = filtered
+        try:
+            yield
+        finally:
+            prompt_builder.build_skills_system_prompt = original
+
+    def review(handle, source, messages, intent):
         native_fork = background_review._run_review_fork
 
         def fork(parent, history, prompt, task_cfg, review_run, st, review_memory=False, explicit=False):
-            own_review = parent.session_id == handle
-            routed = False
-            project = None
-            if own_review and scoped_storage:
-                from agent.shared_learning_scope import current
-                scope = current.get()
-                if scope:
-                    project = scope.project
-            if own_review and scoped_storage and not settings.data_policy:
-                if project and intent.get("reason") in REVIEW_REASONS and not intent.get("request_id"):
-                    # Preserve the native retry/focus suffix. Replace only a genuine native
-                    # prompt; enterprise and workflow-only evidence have their own contract.
-                    key = background_review._PROMPT_NAME_BY_SCOPE[(intent["memory"], intent["skills"])]
-                    base = getattr(background_review, key)
-                    if prompt.startswith(base):
-                        prompt = ROUTING_PROMPT + prompt[len(base):]
-                        review_memory = bool(parent._memory_enabled or parent._user_profile_enabled)
-                        routed = True
-            if own_review and automatic_skills:
-                prompt += GUIDANCE
-            if project and not routed:
-                if review_memory and parent._memory_enabled:
-                    prompt += _PROJECT_MEMORY_PROMPT
-                if intent.get("skills"):
-                    prompt += _PROJECT_SKILL_PROMPT
-            admission = nullcontext()
-            if (project and review_memory and not explicit and intent.get("reason") in REVIEW_REASONS
-                    and not intent.get("request_id") and source.get("executor") != EXECUTOR):
-                from .memory_admission import GUIDANCE as MEMORY_GUIDANCE, admit_writes
-                prompt += MEMORY_GUIDANCE
-                admission = admit_writes(settings, project, history)
-            if own_review and collect:
-                prompt += SUMMARY_PROMPT
-            try:
-                with admission, (constrain_writes() if own_review and automatic_skills else nullcontext()), \
-                        (routed_requests(handle, history, settings) if routed else nullcontext()):
-                    return native_fork(parent, history, prompt, task_cfg, review_run, st, review_memory, explicit)
-            finally:
-                if own_review and collect:
-                    collector.current["text"] = _final_summary(st.result)
+            if parent.session_id != handle:
+                return native_fork(parent, history, prompt, task_cfg, review_run, st, review_memory, explicit)
+            selected = {**intent, "memory": review_memory}
+            with review_context(parent, history, prompt, st, selected, source) as effective:
+                return native_fork(parent, history, effective, task_cfg, review_run, st, review_memory, explicit)
 
-        # The existing worker serializes reviews and Curator. Restore the native
-        # entry even when the review fails; other sessions keep their original prompt.
         background_review._run_review_fork = fork
         try:
-            return native_review(handle, source, messages, intent)
+            with scoped_catalog():
+                return native_review(handle, source, messages, intent)
         finally:
             background_review._run_review_fork = native_fork
 

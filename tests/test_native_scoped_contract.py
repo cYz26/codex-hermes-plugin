@@ -8,6 +8,19 @@ from pathlib import Path
 
 
 class NativeScopedContractTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("HERMES_LEARNING_NATIVE_SOURCE"), "Requires the scoped native runtime")
+    def test_skill_threshold_preserves_native_prompt_and_denies_memory_at_dispatch(self):
+        root = Path(__file__).resolve().parents[1]
+        source = Path(os.environ["HERMES_LEARNING_NATIVE_SOURCE"])
+        if not (source / "agent/shared_learning_scope.py").is_file():
+            self.skipTest("This historical adapter predates scoped storage")
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run([sys.executable, "-I", "-B", str(root / "probes/scoped_contract.py"),
+                "--source", str(source), "--workspace", str(Path(temporary) / "skill-only"), "--skill-only"],
+                capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-2500:])
+            self.assertTrue(json.loads(result.stdout.strip().splitlines()[-1])["passed"])
+
     @unittest.skipUnless(os.environ.get('HERMES_LEARNING_NATIVE_SOURCE'), 'Runs in the verified native candidate gate')
     def test_native_curator_merge_publish_recall_and_restore(self):
         root = Path(__file__).resolve().parents[1]

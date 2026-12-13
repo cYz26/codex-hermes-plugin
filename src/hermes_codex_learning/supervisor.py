@@ -26,6 +26,7 @@ DERIVED_KEYS = ("knowledge-index-v1", "publications-v1", "publication-decisions"
                "native-lifecycle-cursor", "native-lifecycle-status", "archived-skill-origins",
                "native-skill-aliases", "lifecycle-withheld", "native-candidate-intents",
                "native-curator-checkpoint", "native-curator-interrupted", "native-curator-status",
+               "native-curator-pending",
                "artifact-retired-at")
 
 

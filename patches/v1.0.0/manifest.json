@@ -2,19 +2,20 @@
   "upstream": "https://github.com/NousResearch/hermes-agent.git",
   "tag": "v1.0.0",
   "base_commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
-  "patch_sha256": "46359b7a6fb5a42a3ee95a50b1d4173a5f9d1d2d40d3eca24478188b00aeff10",
+  "patch_sha256": "bc099050e5f44203e7bafdda760cbe3981cde86662ead16da23d39ccdbf88312",
   "replay_matches_working_source": true,
   "files": {
     "agent/background_review.py": "d2489829cbbbe20b087983f8e65142c172821e5cc1d86851f44a575e1ea6a9fd",
-    "agent/codex_runtime.py": "0fbc2d2df3837902f5ad4639daf2323555388eb574a5d7e8266f560583ee316e",
+    "agent/curator.py": "9fafa78e497410411885cd0ae3c48513878f22e4a0562b4ceb777c82544cdea4",
     "agent/learning_api.py": "0ab0b488a268e14b83385c8e4c5af410337db8034bb31ef1f66aeb9c8699ccf8",
     "agent/learning_artifacts.py": "b7d6d3a95fa4310fadb78bd45dfb58e89b08d27d651678c52f437d25f4ac51f7",
-    "agent/learning_maintenance.py": "0a2ade7b4b5d55d1771fa2aea8022c8bff77329bb4f6eb19a4045ba490bee41a",
-    "agent/learning_policy.py": "261d9e0ea1d5e09dc36687b931f8a8982fd95a911c5d32c11a7d674c8d6e67be",
+    "agent/learning_maintenance.py": "2b9b73e51ee73091ea4b304d31127bc11a8883eb0e8f7c41d57884d5ca92b8e5",
+    "agent/learning_policy.py": "11005422e2ece73ff2fd75509f546a27bb1eb21f6ab4192ae3c9c3b0270ea346",
     "agent/learning_results.py": "b7f72d16f0244e827b3953601a8293a7c27a1c44c17bef6f04b5647eeb0131a9",
-    "agent/learning_runtime.py": "95511173511e7b8b851515bc90e6eeebc4c8f4b3ca4a3d0469cc4962f2dfc39a",
+    "agent/learning_runtime.py": "c8a93729a2f7a3a72a7fb90db6aedc127c8fcb76a849729fa20fbd538d95f52b",
     "agent/learning_service.py": "08b5d671da89dd8d61bc2013a1a5304d103f59a4a18ad521dab05d358a489d74",
-    "agent/shared_learning_scope.py": "bbaf9397c2edb33c21327f6a58d9e2e9b47b10641f54d0dee38c0b4574c2fc23",
+    "agent/prompt_builder.py": "0e1324384cdcaed61c97b4f11900da99469bfe83dee3feef141ccd39da9c6684",
+    "agent/shared_learning_scope.py": "a32bec9c430528132c29d03684218c7ffbe26120887607076e9eb3f0bb49fd06",
     "approval/write_approval.py": "246ff96b82ebc6c1b4cda7f01abca3435abd6d6bdcb0f1045313a4b8b5bca3a4",
     "hermes_cli/plugin_isolation.py": "5e3ec3af32f746b614bfa8f9c60a54d6bcf1f6b8f38639fee5ae453922fdee54",
     "hermes_cli/plugins_capability_ctx.py": "0fc7ddbe61f01542191bc534da757e2f04908db1e58eb2626ca1df71d4eeb2ed",
@@ -28,17 +29,17 @@
     "tools/memory_tool.py": "24d03abab8a9922aac442eec26bdaefbb72c758ca4b0366e4c0f45792a38049f",
     "tools/memory_tool_store.py": "312a26d766bf4961bac69c368b3bcd599de1e1777ae5aea3867fc22dc53f8c93",
     "tools/skill_manager_tool.py": "154f3fe409ce938a3b5564da328df7bfc3af460c30fdf848428e512adce0a178",
-    "tools/skills_tool.py": "e0f6513c0553dadafa577405f275355304abc89ccc41e1de1b0339c695da50e3"
+    "tools/skills_tool.py": "f828ab240f7ca6cbea754ba5bcd4169856646a7069c4a98bd46d34b529d63917"
   },
   "previous_custom_inputs": [],
   "source_committed": false,
   "patch_file": "native-learning-api-v1.patch",
   "mechanism_review": {
     "classification": "compatible",
-    "reason": "Learning API v1 mechanisms (background review triggers/execution, Curator, idle schedule, memory/skill tools, plugin capability/isolation, and persistence assembly) and the resolve_source_target-v1 native updater contract remain compatible in v1.0.0. Upstream changes in the learning surface are additive (type annotations, defensive guards, on_tool_start observer hook, parked MCP revival, root signature memoization, and additive SourceTarget.ahead_proven). The v0.23.6 Learning API v1 patch replays cleanly onto v1.0.0 while preserving all 6 injected Learning API contract tests byte-for-byte.",
+    "reason": "Learning API v1 mechanisms (background review triggers/execution, Curator, idle schedule, memory/skill tools, plugin capability/isolation, and persistence assembly) and the resolve_source_target-v1 native updater contract remain compatible in v1.0.0. Upstream changes in the learning surface are additive (type annotations, defensive guards, on_tool_start observer hook, parked MCP revival, root signature memoization, and additive SourceTarget.ahead_proven). The observation adapter uses upstream skill_review_due, leaves codex_runtime.py untouched, and supplies an optional per-runtime review context without changing the native intent. Curator filters consolidation candidates and protects pending replacements from automatic archival in the active shared scope. Scoped review prompts bypass the profile-wide skill index and use a filtered names-only skills_list to prevent unpublished metadata from entering reviews. All six injected Learning API contract tests retain their original hashes.",
     "from_commit": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
     "to_commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
-    "source_tree": "6442a063d18f94da0dd7bd7c99335f5b0e22e72f"
+    "source_tree": "361ce750c2b66760c3963cf4d1fe53b5f6e39258"
   },
   "additional_native_tests": [
     "tests/agent/test_learning_cloud_contracts.py",
@@ -48,7 +49,11 @@
     "tests/agent/test_memory_provider_egress.py",
     "tests/agent/test_skills_index_format.py",
     "tests/gateway/test_background_idle_compaction.py",
-    "tests/hermes_cli/test_plugin_home_moved.py"
+    "tests/hermes_cli/test_plugin_home_moved.py",
+    "tests/agent/test_review_signals.py",
+    "tests/agent/test_skills_index_delta.py",
+    "tests/agent/test_bot_profile_prompt_isolation.py",
+    "tests/agent/test_prompt_builder.py"
   ],
   "native_updater": {
     "protocol": "resolve_source_target-v1",

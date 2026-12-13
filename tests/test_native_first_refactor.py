@@ -358,13 +358,15 @@ class NativeFirstRefactorTests(unittest.TestCase):
             "learned-private": {"projects": [str(self.project)]},
         }})
         store.set("publications-v1", {
-            "learned-shared": {"check": {"allowed": True, "audience": "enterprise", "boundary_id": active_id}},
+            "learned-shared": {"check": {"allowed": True, "audience": "enterprise", "boundary_id": active_id},
+                               "artifact": {"version": "published-1"},
+                               "catalog_entry": {"name": "learned-shared", "version": "entry-1"}},
         })
         bridge = SimpleNamespace(
             settings=settings,
             store=store,
             api=SimpleNamespace(read=lambda kind="context", **kw: {"skills": [
-                {"name": "learned-shared"}, {"name": "learned-private"},
+                {"name": "learned-shared", "version": "entry-1"}, {"name": "learned-private"},
             ]}),
         )
         can_edit, visible, load_skill = _skill_filters(bridge, str(project_b))

@@ -11,12 +11,18 @@ from unittest.mock import patch
 
 from hermes_codex_learning import library_review as weekly, routing_audit as audit
 from hermes_codex_learning.config import Settings
-from hermes_codex_learning.review_summary import ROUTING_PROMPT, install_summary_capture, preference_guard
+from hermes_codex_learning.review_summary import install_summary_capture, review_tool_guard
 from hermes_codex_learning.store import Store, atomic_json, digest
 
 
 class AutoRoutingTests(unittest.TestCase):
-    def test_scoped_automatic_fork_routes_skill_or_memory_nudges_and_preserves_manual_scope(self):
+    def test_scoped_reviews_preserve_native_prompt_and_trigger_on_older_runtimes(self):
+        self.exercise_review_scope(instance_hook=False)
+
+    def test_runtime_hook_preserves_native_scope_without_replacing_the_global_fork(self):
+        self.exercise_review_scope(instance_hook=True)
+
+    def exercise_review_scope(self, *, instance_hook):
         calls = []
         scope = SimpleNamespace(project="/source")
         modules = {
@@ -26,8 +32,11 @@ class AutoRoutingTests(unittest.TestCase):
         }
         text = "以后我所有游戏默认分阶段处理音频，除非我本次明确要求。"
         def fork(parent, history, prompt, cfg, run, st, memory, explicit):
+            for tool in ("read_file", "search_files"):
+                self.assertEqual(review_tool_guard(tool_name=tool)["action"], "block")
+            self.assertIsNone(review_tool_guard(tool_name="skill_view"))
             def decide(claim):
-                return preference_guard(session_id="handle", tool_name="memory",
+                return review_tool_guard(session_id="handle", tool_name="memory",
                                         args={"action": "add", "target": "user", "content": claim})
             calls.append((prompt, memory, decide(text), decide("这次先不用音频。"), decide("助手推测的偏好。")))
         bg = SimpleNamespace(_run_review_fork=fork, _PROMPT_NAME_BY_SCOPE={(False, True): "S", (True, False): "M",
@@ -36,27 +45,44 @@ class AutoRoutingTests(unittest.TestCase):
         parent = SimpleNamespace(session_id="handle", _memory_enabled=True, _user_profile_enabled=True)
         def review(handle, source, history, intent):
             base = getattr(bg, bg._PROMPT_NAME_BY_SCOPE[(intent["memory"], intent["skills"])])
-            bg._run_review_fork(parent, history, base + "\nretry evidence", {}, None, SimpleNamespace(),
-                                intent["memory"], False)
+            state = SimpleNamespace(result=None)
+            prompt = base + "\nretry evidence"
+            if instance_hook:
+                self.assertIs(bg._run_review_fork, fork)
+                self.assertTrue(callable(runtime.review_context))
+                context = runtime.review_context(parent, history, prompt, state, intent, source)
+            else:
+                context = nullcontext(prompt)
+            with context as effective:
+                bg._run_review_fork(parent, history, effective, {}, None, state, intent["memory"], False)
         runtime = SimpleNamespace(review=review)
+        if instance_hook:
+            runtime.review_context = None
         with patch.dict(sys.modules, modules), \
-                patch("hermes_codex_learning.memory_admission.admit_writes", return_value=nullcontext()), \
+                patch("hermes_codex_learning.memory_admission.admit_writes", return_value=nullcontext()) as admit, \
                 patch.object(audit, "confirmed_preference",
                 side_effect=lambda settings, claim, messages: claim == text):
             install_summary_capture(runtime, SimpleNamespace(uses_scoped_storage=True, data_policy={}))
             for mem, skills, reason in [(False, True, "native_threshold"), (True, False, "idle_flush"),
-                                        (True, True, "retry"), (False, True, "user_request")]:
+                                        (True, True, "retry"), (False, True, "user_request"),
+                                        (False, True, "retry")]:
                 runtime.review("handle", {}, [{"role": "user", "content": text + "这次先不用音频。"}],
                                {"reason": reason, "memory": mem, "skills": skills})
-        for prompt, mem, valid, once, invented in calls[:3]:
-            self.assertIn(ROUTING_PROMPT, prompt)
-            self.assertNotIn(bg.S, prompt)
-            self.assertIn("retry evidence", prompt)
-            self.assertTrue(mem)
+        self.assertIs(bg._run_review_fork, fork)
+        self.assertEqual(admit.call_count, 2)
+        for (prompt, mem, *_), base, expected in zip(calls, (bg.S, bg.M, bg.B, bg.S, bg.S),
+                                                     (False, True, True, False, False), strict=True):
+            self.assertTrue(prompt.startswith(base + "\nretry evidence"), prompt)
+            self.assertEqual(mem, expected)
+            self.assertNotIn("Route all supported parts", prompt)
+            if not mem:
+                self.assertNotIn("memory(target=", prompt)
+                self.assertNotIn("Project memory records", prompt)
+        self.assertIsNone(review_tool_guard(tool_name="read_file"))
+        for prompt, mem, valid, once, invented in calls[1:3]:
+            self.assertIn("Project memory records", prompt)
             self.assertIsNone(valid)
             self.assertEqual((once["action"], invented["action"]), ("block", "block"))
-        self.assertNotIn(ROUTING_PROMPT, calls[3][0])
-        self.assertFalse(calls[3][1])
 
     def test_personal_proposal_requires_the_users_full_preference_in_context(self):
         message = "For this project use blue. I prefer short reports, except for incident reviews."

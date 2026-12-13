@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from contextvars import ContextVar
@@ -10,6 +11,29 @@ from contextvars import ContextVar
 from .store import dumps
 
 _CURATION_SCOPE = ContextVar('native_curation_scope', default=None)
+
+
+def _allowed_change(scope, owned, action, name, target):
+    if not isinstance(name, str) or not name or Path(name).name != name or ':' in name:
+        return False
+    if action == 'create' and name not in scope['present']:
+        owned.add(name)
+    if name not in owned or (target and (not isinstance(target, str) or target not in owned)):
+        return False
+    archives = scope.get('archives', {})
+    # A denied proposal is not a deferred command. The original stays intact
+    # until a subsequent native review requests the verified forwarding pair.
+    if action == 'delete':
+        if target and archives.get(name) == target:
+            return True
+        if name in scope.get('inputs', ()) and target and target != name:
+            scope['pending'][name] = target
+        return False
+    if name in archives or name in archives.values():
+        return False  # Do not change either side of a verified pair mid-run.
+    if action == 'remove_file' and name in scope['present']:
+        return False
+    return True
 
 
 def curation_tool_guard(*, tool_name, args, **kwargs):
@@ -20,9 +44,9 @@ def curation_tool_guard(*, tool_name, args, **kwargs):
     if not isinstance(args, dict):
         return denied
     if tool_name == 'skill_view':
-        return None if args.get('name') in scope['owned'] else denied
+        return None if isinstance(args.get('name'), str) and args['name'] in scope['owned'] else denied
     if tool_name == 'skills_list':
-        return None if scope['present'] <= scope['owned'] else denied
+        return None if 'archives' in scope or scope['present'] <= scope['owned'] else denied
     if tool_name != 'skill_manage':
         return denied
     operations = args.get('operations', [args])
@@ -30,13 +54,13 @@ def curation_tool_guard(*, tool_name, args, **kwargs):
         return denied
     owned = set(scope['owned'])
     for op in operations:
-        if not isinstance(op, dict) or not isinstance(op.get('name'), str):
+        if not isinstance(op, dict):
             return denied
-        if op.get('action') == 'create' and op['name'] not in scope['present']:
-            owned.add(op['name'])
-        if op['name'] not in owned:
-            return denied
-        if op.get('absorbed_into') and op['absorbed_into'] not in owned:
+        if not _allowed_change(scope, owned, op.get('action'), op.get('name') or args.get('name'),
+                               op.get('absorbed_into')):
+            if op.get('action') == 'delete':
+                return {'action': 'block', 'message': 'Keep the original until the merged version is published '
+                        'and the old name and resources resolve to it. Do not retry in this pass.'}
             return denied
     scope['owned'] = owned
     return None
@@ -62,11 +86,13 @@ def synchronize(bridge):
     blocked = store.get('lifecycle-withheld', {})
     attestations = store.get('semantic-skill-attestations', {})
     publications = store.get('publications-v1', {})
+    pending = store.get('native-curator-pending', {})
     cache = store.get('artifact-read-cache', {})
     for event in page.get('events', []):
         name, action = event['skill'], event['action']
         target = event.get('absorbed_into')
         if action in {'archive', 'delete'}:
+            pending.pop(name, None)
             if name in skills:
                 archived[name] = {'origin': dict(skills[name]), 'attestation': attestations.get(name, {}),
                                   'version': cache.get(name, publications.get(name, {})).get('artifact', {}).get('version')}
@@ -91,6 +117,7 @@ def synchronize(bridge):
                         attestations[target] = {'boundary_id': boundaries.pop(), 'native_event': event['id']}
                 aliases[name] = target
         elif action == 'restore':
+            pending.pop(name, None)
             if name in archived:
                 skills[name] = dict(archived[name]['origin'])
                 if archived[name].get('attestation'):
@@ -100,6 +127,7 @@ def synchronize(bridge):
             aliases.pop(name, None)
     values = {'knowledge-index-v1': index, 'archived-skill-origins': archived,
               'native-skill-aliases': aliases, 'lifecycle-withheld': blocked,
+              'native-curator-pending': pending,
               'publication-aliases': published_aliases,
               'semantic-skill-attestations': attestations,
               'native-lifecycle-cursor': page.get('cursor', cursor),
@@ -165,58 +193,194 @@ def curator_inputs(status):
             and not skill_usage.get_record(name).get('pinned')}
 
 
+def _archive_ready(settings, old, original, target, published, *, preview=False):
+    """Exercise an existing or proposed alias through the consumer's publication reader."""
+    from .skill_reads import load
+    artifact = published['artifact']
+    for path, checksum in artifact['files'].items():
+        item = load(settings, old, None, path, artifact_version=artifact['version'], issue_delivery=False,
+                    _preview_target=target if preview else None)
+        if item['name'] != target or item['scope'] != 'global' or item['content_hash'] != checksum:
+            return False
+    # A rewritten overview is expected. Previous resource paths must still
+    # resolve to the original bytes, including references used by older clients.
+    return 'SKILL.md' in artifact['files'] and all(
+        path == 'SKILL.md' or artifact['files'].get(path) == checksum
+        for path, checksum in original['files'].items())
+
+
+def _curator_plan(bridge, status):
+    """Only an approved, current publication can enter the global model pass."""
+    from .enterprise import boundary, is_trusted_local
+    from .native_reads import skill
+    store = bridge.store
+    published = store.get('publications-v1', {})
+    aliases = store.get('publication-aliases', {})
+    pending = store.get('native-curator-pending', {})
+    blocked = store.get('lifecycle-withheld', {})
+    origins = store.get('knowledge-index-v1', {}).get('skills', {})
+    before = {s['name']: s['version'] for s in bridge.api.read(kind='context').get('skills', [])}
+    scope = {'owned': set(), 'inputs': set(), 'present': set(before) | set(aliases) | set(origins),
+             'source_versions': {}, 'before': before, 'shareable': True, 'archives': {}, 'pending': {}}
+    if not bridge.settings.checked_publication:
+        return scope, 'curator_checked_publication_required'
+    candidates = curator_inputs(status) & set(before)
+    excluded = {row[0] for row in store.db.execute('SELECT name FROM shared_skill_removals')}
+    withheld = set(map(tuple, store.db.execute('SELECT name,version FROM withheld_versions')))
+    scope['present'].update(excluded)
+    candidates -= excluded | set(blocked)
+    policy = bridge.settings.data_policy
+    approved = boundary(policy)
+    audience = 'local' if is_trusted_local(policy) else 'enterprise' if approved else 'public'
+    proofs = store.get('semantic-skill-attestations', {})
+    for name in sorted(candidates & published.keys()):
+        record = published[name]
+        check = record.get('check', {})
+        if (not check.get('allowed') or not record.get('sources') or name in aliases
+                or set(record['sources']) != set(origins.get(name, {}).get('projects', []))
+                or check.get('audience', 'public') != audience
+                or check.get('boundary_id') != (approved or {}).get('id')
+                or (proofs.get(name, {}).get('boundary_id') and not approved)):
+            continue
+        try:
+            current = skill(bridge.api, name=name)
+        except (ValueError, OSError):
+            continue
+        version = current['version']
+        if version == record['artifact']['version'] and (name, version) not in withheld:
+            scope['source_versions'][name] = version
+    # Do not archive either end of an ambiguous chain or cycle in the same pass.
+    pending_targets = {pair['target'] for pair in pending.values()}
+    for name in sorted((candidates & pending.keys()) - pending_targets):
+        pair = pending[name]
+        target = aliases.get(name, pair.get('target'))
+        if (not target or target in pending or target != pair.get('target') or target not in scope['source_versions']
+                or scope['source_versions'][target] != pair.get('target_version')):
+            continue
+        # Normally the durable alias is only created AFTER the confirmed
+        # absorbed_into event. Preview it only for a current source and a
+        # published Curator output that actually inherited that input.
+        preview = name not in aliases
+        if preview and (name not in scope['source_versions']
+                        or name not in origins.get(target, {}).get('native_curator_inputs', [])):
+            continue
+        try:
+            current = skill(bridge.api, name=name)
+            if (current['version'] == pair['source_version'] and (name, current['version']) not in withheld
+                    and _archive_ready(bridge.settings, name, current, target, published[target], preview=preview)):
+                scope['archives'][name] = target
+                scope['source_versions'][name] = current['version']
+        except (ValueError, RuntimeError, OSError):
+            continue
+    reason = curation_admission(bridge, sorted(scope['source_versions']))
+    if reason:
+        scope['archives'].clear()
+        scope['source_versions'].clear()
+    scope['inputs'] = set(scope['source_versions'])
+    scope['owned'] = set(scope['inputs'])
+    return scope, reason or (None if scope['inputs'] else 'curator_no_current_publications')
+
+
+@contextmanager
+def _native_curator_scope(bridge, scope, protected):
+    from .shared_storage import native_scope
+    from agent.shared_learning_scope import current
+
+    def visible(name):
+        return isinstance(name, str) and name in scope['owned']
+
+    def can_edit(action, name, target):
+        return 'archives' in scope and _allowed_change(scope, scope['owned'], action, name, target)
+
+    def read(name, file_path=None):
+        return None if visible(name) else {'success': False, 'error': 'Not in this Curator pass'}
+
+    with native_scope(bridge.settings, None, (can_edit, visible, read)):
+        current.get().curator_protected = frozenset(protected)
+        yield
+
+
+def _legacy_prune(bridge, host_idle):
+    """Older native versions cannot narrow the LLM catalogue. Keep native pruning."""
+    from agent import curator
+    from hermes_cli.plugins_loader import _plugin_home_scope
+    service = bridge.api._service
+    with _plugin_home_scope(bridge.settings.home), service.lock:
+        last = service.db.execute('SELECT MAX(activity) FROM scopes').fetchone()[0]
+        idle = min(host_idle, max(0, time.time() - (last or time.time())))
+        run = None
+        if (curator.should_run_now() and idle >= curator.get_min_idle_hours() * 3600 and curator._claim_run()):
+            try:
+                run = curator.run_curator_review(synchronous=True, trigger='scheduled', consolidate=False)
+            finally:
+                curator._release_run_claim()
+        return {'curator': run, 'idle_seconds': idle, 'reason': 'curator_scope_upgrade_required'}
+
+
+def _may_consolidate(status, host_idle):
+    """Avoid snapshotting the entire library between native idle intervals."""
+    if host_idle < status.get('min_idle_hours', 0) * 3600:
+        return False
+    try:
+        last = datetime.fromisoformat(status['last_run_at'])
+    except (TypeError, ValueError, KeyError):
+        return False  # Native maintenance seeds the first run.
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return time.time() - last.timestamp() >= status['interval_hours'] * 3600
+
+
 def maintenance(bridge, **kwargs):
     # Snapshot the native ledger cursor before any native writer runs.
     page = synchronize(bridge)
     if (page and page.get('has_more')) or bridge.store.get('native-lifecycle-status', {}).get('state') == 'history_gap':
         return {'curator': None, 'reason': 'native_lifecycle_reconciliation_required'}
-    scope = None
-    if bridge.native_capabilities.get('skill_lifecycle'):
-        status = bridge.api.read(kind='curator_status')
-        bridge.store.set('native-curator-status', status)
-        last = status.get('last_run_at')
-        due = (last and datetime.now(timezone.utc).timestamp() - datetime.fromisoformat(last).timestamp()
-               >= status['interval_hours'] * 3600)
-        if status.get('enabled') and status.get('consolidate') and not status.get('paused') and due:
-            inputs = curator_inputs(status)
-            reason = curation_admission(bridge, sorted(inputs))
-            if reason:
-                bridge.store.set('native-curator-status', {**status, 'deferred_reason': reason})
-                return {'curator': None, 'reason': reason}
-            if bridge.settings.data_policy:
-                scope = {'owned': set(inputs), 'inputs': inputs,
-                         'present': {s['name'] for s in bridge.api.read(kind='context').get('skills', [])}}
-                scope['before'] = {s['name']: s['version'] for s in bridge.api.read(kind='context').get('skills', [])}
-                from .native_reads import skill
-                published = bridge.store.get('publications-v1', {})
-                scope['source_versions'] = {name: skill(bridge.api, name=name)['version'] for name in scope['inputs']}
-                scope['shareable'] = bool(scope['inputs']) and all(
-                    published.get(name, {}).get('artifact', {}).get('version') == version
-                    and published[name].get('check', {}).get('allowed')
-                    for name, version in scope['source_versions'].items())
+    scope, reason, legacy, status = None, None, False, {}
+    pending = bridge.store.get('native-curator-pending', {})
     bridge.store.set('state', 'maintaining')
     bridge.store.set('loop-progress', {'phase':'maintaining', 'scope':'native_library', 'updated_at':time.time()})
     if bridge.native_capabilities.get('skill_lifecycle'):
+        status = bridge.api.read(kind='curator_status')
+        bridge.store.set('native-curator-status', status)
         if hasattr(bridge, 'latest_activity'):
             activity = bridge.latest_activity()
         else:
             activity = max((row['activity'] for row in bridge.latest_turns()), default=None)
         if activity is not None:
             kwargs['host_idle_seconds'] = max(0, time.time()-activity)
+        if status.get('enabled') and not status.get('paused') and status.get('consolidate'):
+            legacy = not status.get('scoped_consolidation')
+            if legacy:
+                reason = 'curator_scope_upgrade_required'
+            elif _may_consolidate(status, kwargs.get('host_idle_seconds', float('inf'))):
+                scope, reason = _curator_plan(bridge, status)
     token = _CURATION_SCOPE.set(scope)
     if scope:
         bridge.store.set('native-curator-checkpoint', {'before': scope['before'], 'at': time.time()})
     try:
-        result = bridge.api.maintenance(**kwargs)
+        if legacy:
+            result = _legacy_prune(bridge, kwargs.get('host_idle_seconds', float('inf')))
+        elif status.get('scoped_consolidation') and (status.get('consolidate') or pending):
+            # Even when a native interval boundary is crossed during this call,
+            # an unprepared model pass sees no candidates. Native pruning still runs.
+            protected = set(pending) | {pair['target'] for pair in pending.values()}
+            with _native_curator_scope(bridge, scope or {'owned': set()}, protected):
+                result = bridge.api.maintenance(**kwargs)
+        else:
+            result = bridge.api.maintenance(**kwargs)
     finally:
         _CURATION_SCOPE.reset(token)
-    if scope and result.get('curator'):
+    if scope and scope['inputs'] and result.get('curator'):
         inherit_curator_inputs(bridge, scope)
     if scope:
         bridge.store.set('native-curator-checkpoint', None)
     synchronize(bridge)
     if bridge.native_capabilities.get('skill_lifecycle'):
-        bridge.store.set('native-curator-status', bridge.api.read(kind='curator_status'))
+        after = bridge.api.read(kind='curator_status')
+        if reason:
+            after['deferred_reason'] = reason
+        after['pending_archives'] = len(bridge.store.get('native-curator-pending', {}))
+        bridge.store.set('native-curator-status', after)
     return result
 
 
@@ -236,7 +400,16 @@ def inherit_curator_inputs(bridge, scope):
         publications.get(name, {}).get('check', {}).get('boundary_id')) if b}
     blocked = store.get('lifecycle-withheld', {})
     candidates = store.get('native-candidate-intents', {})
-    for item in bridge.api.read(kind='context').get('skills', []):
+    pending = store.get('native-curator-pending', {})
+    catalog = bridge.api.read(kind='context').get('skills', [])
+    versions = {item['name']: item['version'] for item in catalog}
+    for name, target in scope.get('pending', {}).items():
+        if (versions.get(name) == scope['before'].get(name) and target in versions
+                and name in scope['source_versions']):
+            from .native_reads import skill
+            pending[name] = {'target': target, 'source_version': scope['source_versions'][name],
+                             'target_version': skill(bridge.api, name=target)['version']}
+    for item in catalog:
         name = item['name']
         if item['version'] == scope['before'].get(name):
             continue
@@ -256,7 +429,8 @@ def inherit_curator_inputs(bridge, scope):
                                 'sources': scope['source_versions']}
     with store.db:
         for key, value in {'knowledge-index-v1': index, 'semantic-skill-attestations': proofs,
-                           'lifecycle-withheld': blocked, 'native-candidate-intents': candidates}.items():
+                           'lifecycle-withheld': blocked, 'native-candidate-intents': candidates,
+                           'native-curator-pending': pending}.items():
             store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (key, dumps(value)))
 
 

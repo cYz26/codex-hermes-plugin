@@ -20,7 +20,10 @@ class ReviewSummaryTests(unittest.TestCase):
             if fail:
                 raise RuntimeError("Interrupted after a native write")
 
-        background = SimpleNamespace(_review_input_token_budget=lambda *args: None,
+        def native_digest(messages):
+            return messages
+
+        background = SimpleNamespace(_review_input_token_budget=lambda *args: None, _digest_history=native_digest,
                                      load_background_review_settings=lambda: (True, {}), _run_review_fork=fork)
 
         class Runtime:
@@ -28,6 +31,8 @@ class ReviewSummaryTests(unittest.TestCase):
                 return SimpleNamespace(session_id=handle, provider="fixture", model="fixture")
 
             def review(self, handle, source, messages, intent):
+                if background._digest_history is not native_digest:
+                    raise AssertionError("Same-model reviews must not replace Hermes' history digest")
                 state = SimpleNamespace(result=None)
                 parent = self.agent("another-scope" if foreign else handle, source)
                 try:

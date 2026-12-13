@@ -302,7 +302,10 @@ def install_review_policy(api, settings=None) -> None:
                             bounded = [note, *bounded]
                             evidence = {**evidence, "publication_feedback_ids":
                                         [row["id"] for rows in cases.values() for row in rows]}
-                store.set("review-input:" + str(intent.get("id",handle)), {**evidence,"budget":coverage})
+                # Record the native decision separately from actual tool calls and successful writes.
+                trigger_scope = {key: intent[key] for key in ("memory", "skills") if type(intent.get(key)) is bool}
+                store.set("review-input:" + str(intent.get("id",handle)),
+                          {**evidence, "budget": coverage, "trigger_scope": trigger_scope or None})
             finally:
                 store.close()
         if messages and not bounded:
@@ -311,7 +314,8 @@ def install_review_policy(api, settings=None) -> None:
                     "applied": [], "staged": [], "refused": [], "uncertain": [], "usage": None, "no_change": False,
                     "evidence_coverage":coverage}
         from agent import background_review
-        digest_original = background_review._digest_history if hasattr(background_review,"_digest_history") else None
+        # Same-model forks use the snapshot directly. Only cross-model forks digest the replay.
+        digest_original = getattr(background_review, "_digest_history", None) if routed else None
         if digest_original:
             identities = {id(message) for message in bounded}
             def routed_digest(snapshot, *args, **kwargs):

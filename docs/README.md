@@ -1,6 +1,6 @@
 # 文档索引
 
-主分支的外围版本为 **0.11.0**，同时包含本地 macOS 和云端 Linux／SSH 适配。固定原生版本及补丁以 [兼容清单](../patches/compatibility.json) 为准。真实验收记录保留当时的版本和范围。
+当前源码版本为 **0.12.0**，同时包含本地 macOS 和云端 Linux／SSH 适配。固定原生版本及补丁以[兼容清单](../patches/compatibility.json)为准。参阅[原生复盘、技能整理与效果反馈](./NATIVE-FIRST-OPTIMIZATION.zh-CN.md)了解 v1.0.0 适配的启用条件。真实验收记录保留当时的版本和范围。
 
 ## 平台入口
 

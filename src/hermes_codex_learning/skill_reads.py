@@ -56,14 +56,18 @@ def check_requirements(requirements, *, scope):
 
 
 def load(settings, name, project, file_path=None, *, artifact_version=None, requirements_only=False,
-         issue_delivery=True, expose_path=True):
+         issue_delivery=True, expose_path=True, _preview_target=None):
     from .enterprise import boundary, is_trusted_local
     trusted_local = is_trusted_local(settings.data_policy)
     approved=boundary(settings.data_policy)
     active_boundary=approved["id"] if approved else None
     store=ReadStore(settings.state)
     try:
-        name=store.get("publication-aliases",{}).get(name,name)
+        # An uncommitted Curator alias may be tested against the real published
+        # snapshot. It cannot redirect a host read or mint a delivery receipt.
+        if _preview_target is not None and (issue_delivery or project is not None or not artifact_version):
+            raise ValueError("Alias preview requires an exact, read-only publication check")
+        name=store.get("publication-aliases",{}).get(name, _preview_target or name)
         if settings.uses_scoped_storage and store.db.execute(
                 "SELECT 1 FROM shared_skill_removals WHERE name=?", (name,)).fetchone():
             raise PermissionError("The skill was withdrawn")

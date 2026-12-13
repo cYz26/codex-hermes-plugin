@@ -174,7 +174,9 @@ def _skill_filters(bridge, project, *, store=None):
     index = store.get("knowledge-index-v1", {}).get("skills", {})
     published = store.get("publications-v1", {})
     retired = {r[0] for r in store.db.execute("SELECT name FROM shared_skill_removals")}
-    known = {item["name"] for item in bridge.api.read(kind="context").get("skills", [])}
+    known = {item["name"]: item for item in bridge.api.read(kind="context").get("skills", [])}
+    withheld = set(map(tuple, store.db.execute("SELECT name,version FROM withheld_versions")))
+    attestations = store.get("semantic-skill-attestations", {})
     from .native_projection import list_readonly_view_skills
     external_readonly = list_readonly_view_skills(settings) if settings.hermes_native_home is not None else set()
     created = set()
@@ -186,21 +188,31 @@ def _skill_filters(bridge, project, *, store=None):
     def own(name):
         return project is not None and index.get(name, {}).get("projects") == [project]
 
-    def shared_editable(name):
-        if not settings.allow_cross_project_shared_skill_edits:
-            return False
+    def published_here(name):
         pub = published.get(name)
-        if not pub:
+        version = (pub or {}).get("artifact", {}).get("version")
+        if not version or (name, version) in withheld:
             return False
-        if trusted_local:
-            return True
         check = pub.get("check") or {}
-        if check.get("audience") == "enterprise":
-            if not active_boundary or check.get("boundary_id") != active_boundary["id"]:
-                return False
-        elif enterprise_mode and not active_boundary:
+        if not check.get("allowed") or (enterprise_mode and not active_boundary):
             return False
+        required = check.get("boundary_id") or attestations.get(name, {}).get("boundary_id")
+        if not trusted_local and (check.get("audience") == "enterprise" or required):
+            return bool(active_boundary and required == active_boundary["id"])
         return True
+
+    def current_publication(name):
+        if not published_here(name):
+            return False
+        # Older skills_list implementations emit the working description. A
+        # superseded draft must never stand in for the immutable shared copy.
+        approved = published[name].get("catalog_entry", {})
+        item = known.get(name, {})
+        return bool(approved.get("version")) and all(item.get(k) == approved.get(k)
+                                                     for k in ("name", "version", "description"))
+
+    def shared_editable(name):
+        return settings.allow_cross_project_shared_skill_edits and current_publication(name)
 
     def can_edit(action, raw, absorbed):
         if not project or not isinstance(raw, str):
@@ -223,7 +235,8 @@ def _skill_filters(bridge, project, *, store=None):
         if not isinstance(name, str) or not name.strip():
             return False
         key = Path(name).name
-        return key not in retired and (own(key) or key in created or key in published or key in external_readonly)
+        return key not in retired and (own(key) or key in created or current_publication(key)
+                                       or (key in external_readonly and key not in published))
 
     def load_skill(name, file_path=None):
         if not isinstance(name, str) or not name.strip():
@@ -235,7 +248,7 @@ def _skill_filters(bridge, project, *, store=None):
             return None  # Native review may see its current working copy and record read-before-write marks.
         if key in external_readonly and key not in published:
             return None  # Read-only external view (0444/0555); can_edit already refuses any write.
-        if key not in published:
+        if not published_here(key):
             return {"success": False, "error": "Skill is unavailable in this workspace"}
         from .skill_reads import load
         try:

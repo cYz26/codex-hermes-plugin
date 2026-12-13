@@ -184,6 +184,7 @@ def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_curs
             "dialogue_signal":[record[0] for record in store.db.execute("SELECT kind FROM learning_signals WHERE chat=? AND turn=? AND kind IN ('user_followup','user_correction','standing_preference')",(row["chat"],row["turn"]))],
             "execution":execution,
             "review":{"state":review_state,"intent":reviewed.get("intent") if covered else None,
+                      "trigger_scope":reviewed.get("input",{}).get("trigger_scope") if covered else None,
                       "reason":review_reason,"usage":{key:usage[key] for key in
                           ("provider","model","input_tokens","output_tokens","cache_read_tokens","api_calls") if key in usage} if covered else None,
                       "covers_native_revision":covered,"started_at":reviewed.get("started_at") if covered else None,

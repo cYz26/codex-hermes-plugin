@@ -40,6 +40,30 @@ class CrossLineSharingTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_review_catalog_does_not_advertise_a_private_revision_of_a_published_skill(self):
+        name = "shared-checks"
+        self.store.set("knowledge-index-v1", {"skills": {name: {"projects": ["/owner"]}}})
+        approved = {"name": name, "version": "catalog-1", "description": "Shared guidance"}
+        self.store.set("publications-v1", {name: {
+            "check": {"allowed": True}, "artifact": {"version": "v1"}, "catalog_entry": approved,
+        }})
+        entry = dict(approved)
+        bridge = types.SimpleNamespace(settings=self.settings, store=self.store,
+            api=types.SimpleNamespace(read=lambda **_: {"skills": [entry]}))
+        self.assertTrue(_skill_filters(bridge, str(self.project))[1](name))
+        entry.update(version="catalog-2", description="New private material")
+        _, visible, read = _skill_filters(bridge, str(self.project))
+        self.assertFalse(visible(name))
+        self.assertTrue(_skill_filters(bridge, "/owner")[1](name))
+        with patch("hermes_codex_learning.skill_reads.load", return_value={
+                "content": "Shared guidance", "files": {"SKILL.md": "abc"}, "version": "v1"}):
+            self.assertEqual(read(name)["content"], "Shared guidance")
+
+        entry.clear()
+        entry["name"] = name
+        self.store.set("publications-v1", {name: {"check": {"allowed": True}}})
+        self.assertFalse(_skill_filters(bridge, str(self.project))[1](name))
+
     def test_sync_projects_hermes_agent_skills_and_builds_readonly_agents_view(self):
         # 1) An enterprise skill in ~/.agents/skills (writable)
         ent = self.codex_skills / "enterprise-cli"
