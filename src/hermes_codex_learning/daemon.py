@@ -18,7 +18,8 @@ from .config import Settings
 from .delegation import exclude_internal, register_delegation, task_input
 from .knowledge import context_view, memory_entries, reconcile
 from .learning_health import native_policy, record_capacity_refusal, snapshot as learning_health
-from .normalize import CODEX_EXECUTORS, TERMINAL_EVENTS, close_claude_turns, end_without_stop, merge_event, observation
+from .normalize import (CODEX_EXECUTORS, TERMINAL_EVENTS, close_claude_turns, end_without_stop, merge_event,
+                        merge_open_tools, observation)
 from .notify import (
     APPROVAL_REQUIRED, approval_is_pending, approval_notice, macos_notification, message, notification_events,
 )
@@ -28,7 +29,7 @@ from .review_receipt import ReviewWrites, receipt_text
 from .review_summary import capture_review_summary
 from .review_retries import ReviewRetryQueue
 from .store import Store, atomic_json, digest, dumps
-from . import native_reads
+from . import native_reads, turn_index
 
 
 class Bridge:
@@ -36,6 +37,7 @@ class Bridge:
         self.settings, self.api = settings, api
         self.review_writes = review_writes or ReviewWrites()
         self.store = Store(settings.state)
+        turn_index.initialize(self.store.db)
         self.retry_queue = ReviewRetryQueue(settings, self.store)
         from .read_receipts import initialize
         initialize(settings.state)
@@ -43,6 +45,7 @@ class Bridge:
         self.drain = threading.Event()
         self.ready = threading.Event()
         self.resume = threading.Event()
+        self.last_ingest_chat = None
         self.publication_lock = threading.Lock()
         self.publication_guardian = PublicationGuardian()
         from .publication_discussion import DiscussionResponder
@@ -93,19 +96,27 @@ class Bridge:
         drain_deliveries(self.store, self.usage)
         self.store.set("loop-progress",{**self.store.get("loop-progress",{}),"phase":"consuming","updated_at":time.time()})
         started, consumed = time.monotonic(), 0
-        while consumed < 1000 and time.monotonic()-started < 2:
-            rows = self.store.pending()
-            if not rows:
-                break
-            for row in rows:
-                if not self.consume_event(row):
-                    break
-                consumed += 1
-                if consumed >= 1000 or time.monotonic()-started >= 2:
-                    break
-            else:
+        # After a full pass left work behind, amortize maintenance across more
+        # chats. A single large snapshot can itself take over two seconds.
+        budget = 10 if self.store.get("backlog-drain-start") else 2
+        blocked = set()
+        for chat, rows in self.store.pending_batches(self.last_ingest_chat):
+            if chat in blocked:
                 continue
-            break
+            offset = 0
+            while offset < len(rows):
+                self.last_ingest_chat = chat
+                # A configured assessor must still see each individual projection.
+                merged = 0 if self.settings.data_policy else merge_open_tools(self.store, rows, offset)
+                if not merged and not self.consume_event(rows[offset]):
+                    blocked.add(chat)
+                    break
+                offset += merged or 1
+                consumed += merged or 1
+                if consumed >= 1000 or time.monotonic()-started >= budget or self.drain.is_set() or self.stop.is_set():
+                    break
+            if consumed >= 1000 or time.monotonic()-started >= budget or self.drain.is_set() or self.stop.is_set():
+                break
         from .feedback import reconcile as reconcile_feedback
         reconcile_feedback(self.store)
         return consumed
@@ -324,38 +335,40 @@ class Bridge:
         if now - self.store.get("last_input_retry", 0) < 30:
             return
         self.store.set("last_input_retry", now)
+        if not self.store.get("turn-facts-ready"):
+            turn_index.backfill(self.store.db)
         rows = self.store.db.execute("""
-            SELECT t.id,t.payload,t.observed_revision FROM turns t
+            SELECT t.id FROM turn_facts t
             LEFT JOIN meta m ON m.key='input-retry:'||t.id
-            WHERE json_extract(t.payload,'$.status') IN ('completed','interrupted','incomplete')
+            WHERE t.status IN ('completed','interrupted','incomplete')
               AND COALESCE(json_extract(m.value,'$.retry_at'),0)<=?
               AND NOT EXISTS (SELECT 1 FROM meta WHERE key='withheld-turn:'||t.id AND value<>'null')
-              AND NOT EXISTS (SELECT 1 FROM meta WHERE key='excluded-chat:'||json_extract(t.payload,'$.source.chat') AND value<>'null')
+              AND NOT EXISTS (SELECT 1 FROM meta WHERE key='excluded-chat:'||t.chat AND value<>'null')
               AND (
                 EXISTS (SELECT 1 FROM meta WHERE key='background-observation:'||t.id AND value<>'null')
-                OR (json_extract(t.payload,'$.coverage') LIKE '%background_exit_pending%' AND EXISTS (
-                    SELECT 1 FROM json_each(t.payload,'$.tools')
-                    WHERE json_extract(value,'$.background_session.pending_exit_event') IS NOT NULL))
-                OR (t.observed_revision IS NULL
+                OR t.pending_exit
+                OR (t.observed=0
                     AND EXISTS (SELECT 1 FROM events e
-                                WHERE json_extract(e.payload,'$.session_id')=json_extract(t.payload,'$.source.chat')
-                                  AND json_extract(e.payload,'$.turn_id')=json_extract(t.payload,'$.source.turn')
+                                WHERE json_extract(e.payload,'$.session_id')=t.chat
+                                  AND json_extract(e.payload,'$.turn_id')=t.turn
                                   AND json_extract(e.payload,'$.hook_event_name') IN ('Stop','Interrupt','CodexTranscriptComplete'))
-                    AND ((json_extract(t.payload,'$.status') IN ('completed','interrupted')
-                          AND json_extract(t.payload,'$.user')<>'')
-                         OR (COALESCE(json_extract(t.payload,'$.source.executor'),'Codex App') IN ('Codex App','Codex CLI')
+                    AND ((t.status IN ('completed','interrupted')
+                          AND t.has_user)
+                         OR (COALESCE(t.executor,'Codex App') IN ('Codex App','Codex CLI')
                              AND (EXISTS (SELECT 1 FROM events e
-                                          WHERE json_extract(e.payload,'$.session_id')=json_extract(t.payload,'$.source.chat')
-                                            AND json_extract(e.payload,'$.turn_id')=json_extract(t.payload,'$.source.turn')
+                                          WHERE json_extract(e.payload,'$.session_id')=t.chat
+                                            AND json_extract(e.payload,'$.turn_id')=t.turn
                                             AND json_extract(e.payload,'$.transcript_path') IS NOT NULL)
                                   OR EXISTS (SELECT 1 FROM meta d WHERE d.key IN (
-                                      'delegated-input:'||json_extract(t.payload,'$.source.chat'),
-                                      'delegated-turn-input:'||json_extract(t.payload,'$.source.chat')||':'||json_extract(t.payload,'$.source.turn'))))))
+                                      'delegated-input:'||t.chat,
+                                      'delegated-turn-input:'||t.chat||':'||t.turn)))))
                 )
               )
             ORDER BY COALESCE(json_extract(m.value,'$.last_attempt'),0),t.activity,t.id LIMIT 8
         """, (now,)).fetchall()
-        for row in rows:
+        for candidate in rows:
+            row = self.store.db.execute("SELECT id,payload,observed_revision FROM turns WHERE id=?",
+                                        (candidate["id"],)).fetchone()
             data = json.loads(row["payload"])
             prepared = self.store.get("background-observation:" + row["id"])
             event = self.store.db.execute("SELECT id FROM events WHERE json_extract(payload,'$.session_id')=? "
@@ -373,10 +386,10 @@ class Bridge:
                     data = json.loads(updated["payload"])
             elif event:
                 self.observe_turn(data, event["id"], retrying_input=True)
-            current = self.store.db.execute("SELECT observed_revision,payload FROM turns WHERE id=?",(row["id"],)).fetchone()
-            current_tools = json.loads(current["payload"])["tools"].values()
-            waiting_exit = any((tool.get("background_session") or {}).get("pending_exit_event") for tool in current_tools)
-            observed = current["observed_revision"] is not None and not waiting_exit
+            current = self.store.db.execute("SELECT observed,pending_exit FROM turn_facts WHERE id=?",
+                                            (row["id"],)).fetchone()
+            waiting_exit = current["pending_exit"]
+            observed = current["observed"] and not waiting_exit
             previous = self.store.get("input-retry:"+row["id"],{}) or {}
             attempts = previous.get("attempts",0)+1
             self.store.set("input-retry:"+row["id"],None if observed else {"last_attempt":now,"attempts":attempts,
@@ -478,7 +491,10 @@ class Bridge:
                  "intents": [{key: intent[key] for key in ("id", "handle", "revision", "status", "reason")
                               if key in intent} for intent in intents]}
         self.store.set("review-queue", queue)
-        for intent in ordered_intents(self.store, intents):
+        handles = {item["handle"] for item in intents if item.get("status") == "queued"
+                   and item.get("reason") in AUTOMATIC}
+        watermarks = {handle: native_reads.reviewed_revision(self.api, handle) for handle in handles}
+        for intent in ordered_intents(self.store, intents, reviewed=watermarks):
             if self.drain.is_set():
                 break
             if intent["status"] != "queued":
@@ -692,6 +708,14 @@ class Bridge:
     def has_active_turns(self):
         now = time.time()
         cutoff = now - self.settings.active_turn_timeout_seconds
+        if "latest_turns" not in self.__dict__ and self.store.get("turn-facts-ready"):
+            candidates = self.store.db.execute("""
+                SELECT l.chat FROM latest_turns l JOIN turn_facts t ON t.id=l.turn_id
+                WHERE t.activity >= ? AND (t.status='running' OR
+                    (t.status='incomplete' AND t.ended_by IS NULL AND COALESCE(
+                        (SELECT json_extract(payload,'$.assistant') FROM turns WHERE id=t.id),'') = ''))
+            """, (cutoff,))
+            return any(not self.store.get("excluded-chat:" + row[0]) for row in candidates)
         rows = self.latest_turns() if "latest_turns" in self.__dict__ else self.latest_turns(since=cutoff)
         for row in rows:
             activity = row["activity"] if "activity" in row.keys() else None
@@ -712,9 +736,9 @@ class Bridge:
         self._last_stale_turn_reap = now
         cutoff = now - self.settings.active_turn_timeout_seconds
         rows = self.store.db.execute(
-            "SELECT id,payload FROM turns WHERE (stopped IS NULL OR stopped=0) AND activity<? "
-            "AND json_extract(payload,'$.status') IN ('running','incomplete') "
-            "AND json_extract(payload,'$._ended_by') IS NULL ORDER BY activity LIMIT 1000",
+            f"SELECT t.id,t.payload FROM {turn_index.source(self.store)} f JOIN turns t ON t.id=f.id "
+            "WHERE (t.stopped IS NULL OR t.stopped=0) AND f.activity<? "
+            "AND f.status IN ('running','incomplete') AND f.ended_by IS NULL ORDER BY f.activity LIMIT 1000",
             (cutoff,),
         ).fetchall()
         if not rows:
@@ -856,8 +880,13 @@ class Bridge:
             publication_inputs.extend((active_policy, publication_guardian.POLICY_VERSION,
                                        publication_review.REVIEW_HISTORY_VERSION, rollbacks))
         publication_key = digest(publication_inputs)
-        waiting = any(d.get("reason") == publication_guardian.WAITING or d.get("revision_state") in {"queued", "applying"}
-                      or (d.get("retry_at") and d["retry_at"] <= time.time()) for d in old_decisions.values())
+        # poll() invalidates the key on completion. While a review is busy or
+        # settling, leave the full catalog untouched unless another input changed.
+        waiting = any((d.get("reason") == publication_guardian.WAITING
+                       and self.publication_guardian.ready_to_assess(name))
+                      or d.get("revision_state") in {"queued", "applying"}
+                      or (d.get("retry_at") and d["retry_at"] <= time.time())
+                      for name, d in old_decisions.items())
         if self.store.get("publication-context-version") != publication_key or waiting:
             index = context.get("bridge_provenance", {})
             markers = []
@@ -1164,6 +1193,8 @@ class Bridge:
                 self.stop.wait(0.2)
                 continue
             try:
+                if not self.store.get("turn-facts-ready"):
+                    turn_index.backfill(self.store.db)
                 if recover_writes:
                     recover_shared_writes(self)
                     recover_writes = False
@@ -1499,7 +1530,7 @@ class Bridge:
                                                  "knowledge": True, "digest": True},
                         "coverage": {
                             "pending_events":store.db.execute("SELECT COUNT(*) FROM events WHERE delivered IS NULL").fetchone()[0],
-                            "incomplete_turns":store.db.execute("SELECT COUNT(*) FROM turns WHERE json_extract(payload,'$.status')='incomplete'").fetchone()[0],
+                            "incomplete_turns":store.db.execute(f"SELECT COUNT(*) FROM {turn_index.source(store)} WHERE status='incomplete'").fetchone()[0],
                             "high_value_pending":store.db.execute("SELECT COUNT(*) FROM review_priority "
                                 "WHERE requested IS NULL AND reason<>'user_followup'").fetchone()[0],
                             "application_results":{row[0]:row[1] for row in store.db.execute(

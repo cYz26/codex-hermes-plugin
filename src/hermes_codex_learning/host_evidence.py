@@ -324,26 +324,27 @@ def recover_completions(settings, store):
         marker = settings.shared_profile / "shared-learning-client.json"
         if marker.is_file():
             since = max(since, marker.stat().st_mtime)
-    rows = store.db.execute("""
-        SELECT t.id,t.payload,e.payload AS request,m.value AS last_check,
+    from . import turn_index
+    rows = store.db.execute(f"""
+        SELECT t.id,t.chat,t.turn,t.project,t.host,e.payload AS request,m.value AS last_check,
                COALESCE(json_extract(m.value,'$.at'),CAST(m.value AS REAL),0) AS checked_at
-        FROM turns t
-        JOIN events e ON e.id=json_extract(t.payload,'$.evidence_provenance.request_event')
+        FROM {turn_index.source(store)} t
+        JOIN events e ON e.id=t.request_event
         LEFT JOIN meta m ON m.key='codex-completion-check:'||t.id
-        WHERE t.observed_revision IS NULL AND e.created >= ?
+        WHERE t.observed=0 AND e.created >= ?
           AND t.activity <= ? AND checked_at <= ?
-          AND COALESCE(json_extract(t.payload,'$._ended_by'),'') IN ('','stale_timeout')
-          AND json_extract(t.payload,'$.source.executor') IN ('Codex App','Codex CLI')
+          AND COALESCE(t.ended_by,'') IN ('','stale_timeout')
+          AND t.executor IN ('Codex App','Codex CLI')
           AND json_extract(e.payload,'$.hook_event_name') = 'UserPromptSubmit'
           AND json_extract(e.payload,'$.bridge_admission.allowed') IS NOT 0
           AND json_extract(e.payload,'$.transcript_path') IS NOT NULL
-          AND json_extract(t.payload,'$._evidence_mode') IS NOT 'workflow-v1'
+          AND t.mode IS NOT 'workflow-v1'
         ORDER BY checked_at,t.activity LIMIT 6
     """, (since, now-4, now-15)).fetchall()
     for row in rows:
         check = {"at": now}
-        turn, request = json.loads(row["payload"]), json.loads(row["request"])
-        source = turn["source"]
+        request = json.loads(row["request"])
+        source = row
         try:
             if (store.get("withheld-turn:" + row["id"]) or store.get("excluded-chat:" + source["chat"])
                     or settings.project_for(source["project"]) != source["project"]):

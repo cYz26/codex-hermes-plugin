@@ -80,7 +80,7 @@ const overview = {
             codex_capture: {state: 'interrupted', issue: 'authorization', hook_state: 'authorization',
                             trusted_hooks: 0, expected_hooks: 7, checked_at: 1796492400},
             publication_policy: 'autonomous', publication_policy_enabled: true, update: {mode: 'auto', state: 'current', current: 'v0.23.6'}},
-  pipeline: {total_turns: 42, pending_events: 0, incomplete_turns: 1, queued_reviews: 0, applications: {verified: 2}},
+  pipeline: {total_turns: 42, pending_events: 1, incomplete_turns: 1, queued_reviews: 1, uncertain_reviews: 4, applications: {verified: 2}},
   counts: {reviews_7d: 5, reviews_total: 20, applied_changes_7d: 4, applied_changes_total: 15, reviews_failed_7d: 0,
            pending_memory: 1, pending_publication: 0, pending_total: 1, rollbacks: 1, published_skills: 3, open_retries: 2},
   projects: [{path: '/proj-a', name: 'proj-a', review_count: 5, pending_total: 1},
@@ -172,6 +172,21 @@ const turns = {
   total_returned: 2,
   codex_skill_hints: true,
 };
+for (const [status, admission, pending, state] of [
+  ['running', 'awaiting_terminal_evidence', 1, 'not_observed'],
+  ['running', 'awaiting_terminal_evidence', 0, 'not_observed'],
+  ['incomplete', 'awaiting_terminal_evidence', 0, 'not_observed'],
+  ['interrupted', 'awaiting_input', 0, 'not_observed'],
+  ['completed', 'admitted', 0, 'queued'],
+]) {
+  turns.turns.push({
+    ...turns.turns[1], capture: {events: 4751}, admission: {state: admission},
+    consumption: {state: pending ? 'pending' : 'consumed', pending_events: pending},
+    execution: {turn_status: status, terminal_hook: status === 'incomplete' ? 'Stop' : null},
+    review: {state},
+  });
+}
+turns.total_returned = turns.turns.length;
 const rejectRequest = 'c'.repeat(64);
 let rejectState = 'queued';
 let overflowApproval = false;
@@ -241,6 +256,11 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(turnsText.includes('更新 skill:runtime-check'));
   assert(turnsText.includes('展开完整上下文'));
   assert(turnsText.includes('仅保留流程元数据'));
+  for (const phrase of ['待消费 1 条', '共采集 4751 条事件', '等待消费完成', '等待回合结束',
+                        '缺少请求内容', '执行结果待核实', '复盘已排队', '等待触发复盘']) {
+    assert(turnsText.includes(phrase), phrase);
+  }
+  assert(!turnsText.includes('待消费 4751'));
   subviews[0].onclick(); await tick(); await tick();
   assert.match(document.getElementById('worker-badge').textContent, /后台在线/);
   const captureBadge = document.getElementById('capture-badge');

@@ -354,6 +354,13 @@ class PublicationGuardian:
     def close(self):
         self.executor.shutdown(wait=True, cancel_futures=True)
 
+    def ready_to_assess(self, name):
+        """A poll of an unchanged catalog cannot start a second concurrent review."""
+        if self.inflight is not None:
+            return False
+        seen = self.observed.get(name)
+        return seen is None or time.monotonic() - seen[1] >= QUIET_SECONDS
+
     def assess(self, settings, store, active_policy, name, value, origins, published):
         from .publication_review import identity
 
@@ -411,12 +418,10 @@ class PublicationGuardian:
                 if reason:
                     return {"verdict": "ESCALATE", "reason": reason}
             return {**saved, "id": identifier}
-        observed, since = self.observed.get(name, (None, 0))
-        now = time.monotonic()
+        observed, _ = self.observed.get(name, (None, 0))
         if observed != identifier:
-            self.observed[name] = (identifier, now)
-            since = now
-        if self.inflight or now - since < QUIET_SECONDS:
+            self.observed[name] = (identifier, time.monotonic())
+        if not self.ready_to_assess(name):
             return None
         request, reason = prepare(settings, value, baseline, previous, mode)
         if reason:

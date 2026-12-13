@@ -158,6 +158,35 @@ class NativeRetryContracts(unittest.TestCase):
         self.assertEqual({item["id"]: item["status"] for item in self.service.read(kind="status")["intents"]},
                          {self.intent: "queued", newest: "unknown"})
 
+    def test_covered_request_cannot_block_mixed_scopes_behind_an_unknown_attempt(self):
+        unknown = self.newer_threshold(memory=True)
+        self.service.runtime.outcomes = [{"run_status": "unknown", "uncertain": ["unconfirmed write"]},
+                                         *[{"run_status": "completed", "applied": []} for _ in range(3)]]
+        self.service.run_review(self.handle, unknown, attempt_id="unknown")
+
+        def queue(number, memory, skills):
+            self.service.runtime.tick = lambda *a, **kw: {
+                "memory": memory, "skills": skills, "memory_count": 0, "skill_count": 0}
+            return self.service.observe(self.handle, {
+                "source": {**self.source, "turn": f"t-{number}"}, "user": "Check",
+                "assistant": "Observed", "status": "completed", "tools": [],
+            }, event_id=f"e-{number}")["intent"]
+
+        covered = queue(3, True, True)
+        self.service.run_review(self.handle, covered, attempt_id="covered")
+        memory = queue(4, True, False)
+        earlier = queue(5, False, True)
+        skills = queue(6, False, True)
+        bridge = self.bridge(automatic_review_interval_seconds=0)
+        for _ in range(4):
+            bridge.reviews()
+        self.assertEqual([item["id"] for _, item in self.service.runtime.reviews],
+                         [unknown, covered, memory, skills])
+        statuses = {i["id"]: i["status"] for i in self.service.read(kind="status")["intents"]}
+        self.assertEqual(statuses[self.intent], "superseded")
+        self.assertEqual(statuses[earlier], "superseded")
+        self.assertEqual(statuses[unknown], "unknown")
+
     def fail_review(self, *, status="failed", error="HTTP 429: waiting budget exhausted", uncertain=()):
         self.service.runtime.outcomes = [{"run_status": status, "error": error,
                                          "applied": [], "staged": [], "uncertain": list(uncertain)}]

@@ -12,6 +12,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from . import turn_index
 from .approvals import ID_PATTERN, pending_proposal_id
 from .config import Settings
 from .evidence import selections as extract_prompt_selections
@@ -86,7 +87,7 @@ def _authorized_projects(settings: Settings, store: ReadStore) -> list[str]:
         if isinstance(project, str):
             candidates.add(project)
     for (project,) in store.db.execute(
-        "SELECT DISTINCT json_extract(payload,'$.source.project') FROM turns WHERE json_extract(payload,'$.source.project') IS NOT NULL"
+        f"SELECT DISTINCT project FROM {turn_index.source(store)} WHERE project IS NOT NULL"
     ):
         if isinstance(project, str):
             candidates.add(project)
@@ -396,7 +397,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     # "running" turns are actually in progress.
     incomplete_turns, running_turns = store.db.execute(
         "SELECT COALESCE(SUM(status='incomplete'),0), COALESCE(SUM(status='running' AND activity>?),0) "
-        "FROM (SELECT json_extract(payload,'$.status') AS status, activity FROM turns)",
+        f"FROM {turn_index.source(store)}",
         (now - 86400,),
     ).fetchone()
     total_captured_turns = store.db.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
@@ -405,7 +406,8 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         for row in store.db.execute("SELECT json_extract(payload,'$.validation'), COUNT(*) FROM application_evidence GROUP BY 1")
     }
     queue = store.get("review-queue", {})
-    queued_reviews = len([i for i in (queue.get("intents") or []) if i.get("status") not in {"completed", "failed"}])
+    queued_reviews = sum(i.get("status") in {"queued", "running"} for i in queue.get("intents") or [])
+    uncertain_reviews = sum(i.get("status") == "unknown" for i in queue.get("intents") or [])
 
     return {
         "generated_at": now,
@@ -418,6 +420,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "running_turns": running_turns,
             "total_turns": total_captured_turns,
             "queued_reviews": queued_reviews,
+            "uncertain_reviews": uncertain_reviews,
             "reviews_7d": totals_7d["reviews"],
             "applied_7d": totals_7d["applied_changes"],
             "published_skills": len(publications),
@@ -765,19 +768,25 @@ def _enrich_turns_context(settings: Settings, store: ReadStore, items: list[dict
     for item in items:
         src = item.get("source") or {}
         chat, turn, project, host = src.get("chat"), src.get("turn"), src.get("project"), src.get("host")
-        turn_payload = None
+        raw_user = raw_assistant = mode = host_ctx = None
+        tool_count = 0
         if isinstance(chat, str) and isinstance(turn, str):
             key = stable_digest([chat, turn])
+            # The workbench displays the tool count. Keep full tool results
+            # out of Python, including image data from long design sessions.
             row = store.db.execute(
-                "SELECT payload FROM turns WHERE id=? AND json_extract(payload,'$.source.host') IS ? "
-                "AND json_extract(payload,'$.source.project') IS ?",
-                (key, host, project),
+                """SELECT CASE WHEN ? THEN json_extract(payload,'$.user','$.assistant','$._evidence_mode','$.host_context')
+                               ELSE json_array(NULL,NULL,json_extract(payload,'$._evidence_mode'),
+                                      json_object('relation',json_extract(payload,'$.host_context.relation'))) END AS fields,
+                          CASE WHEN json_type(payload,'$.tools') IN ('object','array')
+                               THEN (SELECT COUNT(*) FROM json_each(turns.payload,'$.tools')) ELSE 0 END AS tool_count
+                   FROM turns WHERE id=? AND json_extract(payload,'$.source.host') IS ?
+                     AND json_extract(payload,'$.source.project') IS ?""",
+                (bodies_allowed, key, host, project),
             ).fetchone()
             if row:
-                try:
-                    turn_payload = json.loads(row["payload"])
-                except ValueError:
-                    turn_payload = None
+                raw_user, raw_assistant, mode, host_ctx = json.loads(row["fields"])
+                tool_count = row["tool_count"]
 
         gaps = set((item.get("coverage") or {}).get("gaps") or [])
         turn_status = (item.get("execution") or {}).get("turn_status")
@@ -785,23 +794,19 @@ def _enrich_turns_context(settings: Settings, store: ReadStore, items: list[dict
             body_status = "enterprise_withheld"
         elif turn_status == "retired" or "body_retired_after_30_days" in gaps:
             body_status = "retired"
-        elif not (item.get("capture") or {}).get("body_retained") or (
-            isinstance(turn_payload, dict) and turn_payload.get("_evidence_mode") == "workflow-v1"
-        ):
+        elif not (item.get("capture") or {}).get("body_retained") or mode == "workflow-v1":
             body_status = "workflow_only"
         else:
             body_status = "available"
 
-        tool_count = len(turn_payload.get("tools") or {}) if isinstance(turn_payload, dict) else 0
         relation = None
-        if isinstance(turn_payload, dict):
-            rel = (turn_payload.get("host_context") or {}).get("relation")
+        if isinstance(host_ctx, dict):
+            rel = host_ctx.get("relation")
             if isinstance(rel, dict) and rel.get("status") == "verified" and isinstance(rel.get("kind"), str):
                 relation = {"kind": rel["kind"], "parent_chat": rel.get("parent_chat")}
 
         task = task_full = quote = assistant = assistant_full = None
         if body_status == "available":
-            raw_user = (turn_payload.get("user") or "") if isinstance(turn_payload, dict) else ""
             if not raw_user and isinstance(chat, str) and isinstance(turn, str):
                 ev_row = store.db.execute(
                     "SELECT json_extract(payload,'$.prompt') FROM events "
@@ -813,11 +818,9 @@ def _enrich_turns_context(settings: Settings, store: ReadStore, items: list[dict
                 ).fetchone()
                 if ev_row and isinstance(ev_row[0], str):
                     raw_user = ev_row[0]
-            host_ctx = turn_payload.get("host_context") if isinstance(turn_payload, dict) else None
-            task, task_full, quote = _extract_task_and_quote(settings, raw_user, host_ctx)
-            raw_assistant = (turn_payload.get("assistant") or "") if isinstance(turn_payload, dict) else ""
-            assistant = _clean_excerpt(settings, raw_assistant, max_chars=_TURN_REPLY_PREVIEW, strip_annotations=True)
-            assistant_full = _clean_excerpt(settings, raw_assistant, max_chars=_TURN_TASK_FULL, strip_annotations=True)
+            task, task_full, quote = _extract_task_and_quote(settings, raw_user or "", host_ctx)
+            assistant = _clean_excerpt(settings, raw_assistant or "", max_chars=_TURN_REPLY_PREVIEW, strip_annotations=True)
+            assistant_full = _clean_excerpt(settings, raw_assistant or "", max_chars=_TURN_TASK_FULL, strip_annotations=True)
             if assistant_full == assistant:
                 assistant_full = None
 
@@ -878,32 +881,7 @@ def turns(settings: Settings, store: ReadStore, *, project: str | None = None, l
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("Turns limit must be an integer between 1 and 100")
     selected_project = _project_filter(settings, project)
-    # The chat/turn expression index lists every turn's event range without
-    # parsing bodies. A project/host group starts no later than its turn's last
-    # event, so walking turns by last event finds the exact newest groups.
-    starts = store.db.execute(
-        "SELECT json_extract(payload,'$.session_id') AS chat, json_extract(payload,'$.turn_id') AS turn, "
-        "MAX(rowid) AS last FROM events WHERE json_extract(payload,'$.session_id') IS NOT NULL "
-        "AND json_extract(payload,'$.turn_id') IS NOT NULL GROUP BY chat, turn ORDER BY last DESC"
-    ).fetchall()
-    project_clause = " AND json_extract(payload,'$.bridge_project') = ?" if selected_project is not None else ""
-    found: list[tuple[int, str, str]] = []
-    for row in starts:
-        if len(found) >= limit and found[limit - 1][0] > row["last"]:
-            break
-        args = [row["chat"], row["turn"], *([selected_project] if selected_project is not None else [])]
-        found.extend((group["cursor"], row["chat"], row["turn"]) for group in store.db.execute(
-            "SELECT MIN(rowid) AS cursor FROM events WHERE json_extract(payload,'$.session_id') = ? "
-            "AND json_extract(payload,'$.turn_id') = ?" + project_clause
-            + " GROUP BY json_extract(payload,'$.bridge_project'), json_extract(payload,'$.bridge_host')",
-            args,
-        ))
-        found.sort(reverse=True)
-    found = found[:limit]
-    after_cursor = max(0, found[-1][0] - 1) if found else 0
-    summary = summarize_progress(store, project=selected_project, limit=limit, after_cursor=after_cursor,
-                                 turn_keys=[(chat, turn) for _, chat, turn in found])
-    recent = list(reversed(summary["turns"]))
+    recent = summarize_progress(store, project=selected_project, limit=limit, latest=True)["turns"]
     _enrich_turns_context(settings, store, recent)
     return {"turns": recent, "total_returned": len(recent), "project": selected_project}
 

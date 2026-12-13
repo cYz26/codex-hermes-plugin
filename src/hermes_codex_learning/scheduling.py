@@ -5,7 +5,7 @@ import json
 import re
 import time
 
-from . import native_reads
+from . import native_reads, turn_index
 from .claude_hooks import EXECUTOR as CLAUDE, has_test_result
 from .normalize import event_tool_state
 from .store import digest
@@ -191,10 +191,23 @@ def flush(store, api, *, recovery_only=False):
                              (time.time(), handle))
 
 
-def ordered_intents(store, intents):
+def ordered_intents(store, intents, *, reviewed=None):
     now = time.time()
     priorities = {row[0] for row in store.db.execute("SELECT DISTINCT handle FROM review_priority WHERE reason<>'user_followup'")}
     queued = [intent for intent in intents if intent.get("status") == "queued"]
+    # Already covered automatic requests cannot constrain a newer request's
+    # write scope. Let the native owner mark them superseded, without replay.
+    retired = []
+    if reviewed:
+        pending = []
+        for intent in queued:
+            watermark = reviewed.get(intent["handle"])
+            if (intent.get("reason") in AUTOMATIC and type(intent.get("revision")) is int
+                    and watermark is not None and intent["revision"] <= watermark):
+                retired.append(intent)
+            else:
+                pending.append(intent)
+        queued = pending
     ages = {}
     for intent in queued:
         key = "intent-seen:" + intent["id"]
@@ -245,14 +258,14 @@ def ordered_intents(store, intents):
         urgent = intent.get("reason") == "user_request" or intent["handle"] in priorities
         return (0 if now - first_seen >= MAX_WAIT_SECONDS else 1 if urgent else 2, first_seen)
 
-    return [intent for intent, _ in sorted(candidates, key=rank)]
+    return retired + [intent for intent, _ in sorted(candidates, key=rank)]
 
 
 def chat_is_active(store, handle, now):
     source = store.get("workflow-local-source:" + handle) or store.get("scope:" + handle, {})
     row = store.db.execute(
-        "SELECT t.activity, json_extract(t.payload, '$.status') status "
-        "FROM latest_turns l JOIN turns t ON t.id=l.turn_id WHERE l.chat=?",
+        f"SELECT t.activity, t.status FROM latest_turns l JOIN {turn_index.source(store)} t ON t.id=l.turn_id "
+        "WHERE l.chat=?",
         (source.get("chat"),),
     ).fetchone()
     return bool(row and (row["status"] == "running" or now - row["activity"] < SETTLE_SECONDS))

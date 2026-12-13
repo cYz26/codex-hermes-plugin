@@ -371,6 +371,31 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertEqual(self.load_version(self.root, 'v2')['content'], self.value['content'])
         self.assertEqual(self.publish()['publications']['portable']['version'], 'v1')
 
+    def test_unchanged_catalog_skips_waiting_scans_until_review_can_advance(self):
+        from concurrent.futures import Future
+        self.enable_automatic_review('autonomous')
+        guardian = self.bridge.publication_guardian
+        future = Future()
+        with (patch('hermes_codex_learning.native_reads.skill', return_value=self.value) as read,
+              patch.object(guardian.executor, 'submit', return_value=future) as submit):
+            with patch('hermes_codex_learning.publication_guardian.QUIET_SECONDS', 3600):
+                for _ in range(2):
+                    self.assertFalse(self.bridge.publish_checked(self.context)['publications'])
+                self.assertEqual(read.call_count, 1)
+                submit.assert_not_called()
+            self.assertFalse(self.bridge.publish_checked(self.context)['publications'])
+            submit.assert_called_once()
+            self.assertFalse(self.bridge.publish_checked(self.context)['publications'])
+            self.assertEqual(read.call_count, 2)
+            # A changed catalog still needs validation even with an in-flight decision.
+            self.context['version'] = 'catalog-v2'
+            self.assertFalse(self.bridge.publish_checked(self.context)['publications'])
+            self.assertEqual(read.call_count, 3)
+            future.set_result({'verdict': 'APPROVE', 'reason': 'generic_guidance', 'model': 'fixture'})
+            self.assertIn('portable', self.bridge.publish_checked(self.context)['publications'])
+            self.assertEqual(read.call_count, 4)
+            submit.assert_called_once()
+
     def test_autonomous_denial_is_quiet_and_escalation_shows_the_latest_diff(self):
         self.submit(dry_run=False)
         self.publish()

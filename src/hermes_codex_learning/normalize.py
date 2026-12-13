@@ -1,6 +1,7 @@
 """Fold host hook receipts into observations for Hermes Learning API v1."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -13,6 +14,7 @@ CODEX_EXECUTORS = {"Codex App", "Codex CLI"}
 _EXECUTION_TOOLS = {"bash", "exec_command", "write_stdin", "exec", "wait", "terminal"}
 BACKGROUND_EXIT_PENDING = "background_exit_pending"
 CODEX_COMPLETION = "CodexTranscriptComplete"
+_ALREADY_MERGED = object()
 TERMINAL_EVENTS = {"Stop", "Interrupt", CODEX_COMPLETION}
 LEARNING_STATUS_TOOLS = {"mcp__hermes_learning__learning_status", "mcp__hermes_learning__feedback_status",
                          "mcp__hermes_learning__record_application"}
@@ -121,7 +123,6 @@ def _background_poll_targets(data, event):
 
 def merge_event(store: Store, row: dict) -> dict | None:
     event = json.loads(row["payload"])
-    name = event.get("hook_event_name")
     session, turn = event.get("session_id"), event.get("turn_id")
     if not session or not turn:
         return None
@@ -133,6 +134,21 @@ def merge_event(store: Store, row: dict) -> dict | None:
                    "executor": event.get("bridge_executor", "Codex App")},
         "user": "", "assistant": "", "tools": {}, "status": "running", "coverage": [],
     }
+    result = _fold(data, event, row, previous)
+    if result is _ALREADY_MERGED:
+        return data
+    if result is None or result.get("_skip_observation"):
+        return result
+    encoded, revision = _encode(data)
+    if event.get("bridge_executor") == CLAUDE and previous and revision == previous["observed_revision"]:
+        return None
+    with store.db:
+        _save_turn(store, key, data, encoded, revision)
+    return data
+
+
+def _fold(data, event, row, previous):
+    name = event.get("hook_event_name")
     claude = event.get("bridge_executor") == CLAUDE
     if previous and (event.get("bridge_host", "codex-desktop") != data["source"]["host"]
                      or event.get("bridge_project", event["cwd"]) != data["source"]["project"]
@@ -209,7 +225,7 @@ def merge_event(store: Store, row: dict) -> dict | None:
             if len(poll_targets) == 1 and not matches and poll_targets[0]["background_session"].get("exit_event"):
                 settled = poll_targets[0]["background_session"]
                 if settled["exit_event"] == row["id"] and previous["revision"] != previous["observed_revision"]:
-                    return data
+                    return _ALREADY_MERGED
                 data["_skip_observation"] = row["id"]
                 return data
             matches.extend(poll_targets)
@@ -222,7 +238,7 @@ def merge_event(store: Store, row: dict) -> dict | None:
             if background:
                 if background.get("exit_event"):
                     if background["exit_event"] == row["id"] and previous["revision"] != previous["observed_revision"]:
-                        return data  # This exact exit was merged but not yet observed.
+                        return _ALREADY_MERGED  # This exit was merged but not yet observed.
                     data["_skip_observation"] = row["id"]
                     return data  # A later result cannot revise or recount a retained exit.
                 if (digest(event.get("transcript_path")) != background["transcript_ref"] or
@@ -296,24 +312,89 @@ def merge_event(store: Store, row: dict) -> dict | None:
         if event.get("bridge_executor") == "Hermes":
             data["assistant"] = event.get("last_assistant_message", "")
     settle_turn(data)
-    revision = digest(data)
-    if claude and previous and revision == previous["observed_revision"]:
-        return None
+    return data
+
+
+def _encode(data):
+    encoded = dumps(data)
+    return encoded, hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _save_turn(store, key, data, encoded, revision):
+    session = data["source"]["chat"]
+    claude = data["source"].get("executor") == CLAUDE
+    provenance = data["evidence_provenance"]
     now = time.time()
     stopped = now if data["status"] == "completed" or (claude and data.get("_ended_by")) else None
+    store.db.execute("INSERT INTO turns(id,payload,revision,stopped,activity) VALUES (?,?,?,?,?) "
+                     "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,"
+                     "stopped=excluded.stopped,activity=excluded.activity", (key, encoded, revision, stopped, now))
+    if claude:
+        store.db.execute("INSERT INTO latest_turns VALUES (?,?,?) ON CONFLICT(chat) DO UPDATE SET "
+                         "turn_id=excluded.turn_id,activity=excluded.activity WHERE latest_turns.turn_id=excluded.turn_id "
+                         "OR COALESCE((SELECT json_extract(payload,'$.evidence_provenance.first_captured_at') "
+                         "FROM turns WHERE id=latest_turns.turn_id),0)<=?",
+                         (session, key, now, provenance["first_captured_at"]))
+    else:
+        store.db.execute("INSERT OR REPLACE INTO latest_turns VALUES (?,?,?)", (session, key, now))
+
+
+
+def merge_open_tools(store: Store, rows: list, start: int) -> int:
+    """Commit a prefix of ordinary Codex calls together, never a terminal or a replay."""
+    if start + 1 >= len(rows):
+        return 0
+    events = []
+    for index in range(start, len(rows)):
+        event = json.loads(rows[index]["payload"])
+        if (event.get("hook_event_name") not in {"PreToolUse", "PostToolUse"}
+                or event.get("bridge_executor", "Codex App") not in CODEX_EXECUTORS
+                or event.get("bridge_evidence_mode") == "workflow-v1"
+                or event.get("tool_name") in {"mcp__codex_app__create_thread", "mcp__codex_app__read_thread"}
+                or not event.get("tool_use_id")):
+            break
+        identity = (event.get("session_id"), event.get("turn_id"))
+        if not all(identity) or (events and identity != pair):
+            break
+        pair = identity
+        events.append(event)
+    if len(events) < 2:
+        return 0
+    key = digest(list(pair))
+    if (store.get("excluded-chat:" + pair[0]) or store.get("withheld-turn:" + key)
+            or store.get("background-observation:" + key)):
+        return 0
+    previous = store.db.execute("SELECT payload,observed_revision FROM turns WHERE id=?", (key,)).fetchone()
+    if not previous or previous["observed_revision"] is not None:
+        return 0
+    data = json.loads(previous["payload"])
+    if (data["status"] != "running" or data.get("_ended_by") or not data.get("user")
+            or data.get("_evidence_mode") == "workflow-v1"
+            or data["source"].get("executor", "Codex App") not in CODEX_EXECUTORS
+            or any(tool.get("background_session") for tool in data["tools"].values())):
+        return 0
+    for offset, event in enumerate(events):
+        if _fold(data, event, rows[start + offset], previous) is not data:
+            return 0  # Scope mismatch. Nothing persisted, replay through the normal guards.
+    # No observation can be made before the terminal hook. Do the expensive
+    # encoding before taking the writer lock shared with host capture.
+    encoded, revision = _encode(data)
+    chunk = rows[start:start + len(events)]
+    last = chunk[-1]
     with store.db:
-        store.db.execute("INSERT INTO turns(id,payload,revision,stopped,activity) VALUES (?,?,?,?,?) "
-                         "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,"
-                         "stopped=excluded.stopped,activity=excluded.activity", (key, dumps(data), revision, stopped, now))
-        if claude:
-            store.db.execute("INSERT INTO latest_turns VALUES (?,?,?) ON CONFLICT(chat) DO UPDATE SET "
-                             "turn_id=excluded.turn_id,activity=excluded.activity WHERE latest_turns.turn_id=excluded.turn_id "
-                             "OR COALESCE((SELECT json_extract(payload,'$.evidence_provenance.first_captured_at') "
-                             "FROM turns WHERE id=latest_turns.turn_id),0)<=?",
-                             (session, key, now, provenance["first_captured_at"]))
-        else:
-            store.db.execute("INSERT OR REPLACE INTO latest_turns VALUES (?,?,?)", (session, key, now))
-    return data
+        _save_turn(store, key, data, encoded, revision)
+        now = time.time()
+        updated = store.db.executemany("UPDATE events SET delivered=?,error=NULL WHERE id=? AND delivered IS NULL",
+                                       ((now, row["id"]) for row in chunk))
+        if updated.rowcount != len(chunk):
+            raise RuntimeError("Pending tool batch changed during consumption")
+        for label, value in (
+            ("turn-admission:" + key, {"state": "awaiting_terminal_evidence", "at": now}),
+            ("loop-progress", {"phase": "consuming", "updated_at": now, "last_event": last["id"],
+                               "chat": pair[0], "turn": pair[1], "captured_at": last["created"]}),
+        ):
+            store.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", (label, dumps(value)))
+    return len(chunk)
 
 
 def end_without_stop(data: dict, reason: str) -> None:

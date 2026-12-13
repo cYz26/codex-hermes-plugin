@@ -682,9 +682,24 @@ const retryReasonLabels = {
   non_transient: "非瞬时错误", review_deadline: "达到复盘总时限", timeout: "超时",
 };
 const turnReviewLabels = {
-  completed: "已复盘", awaiting_review: "等待复盘", not_observed: "未进入复盘", not_requested: "未请求复盘",
-  queued: "排队中", running: "复盘中", failed: "复盘失败", blocked: "已阻塞",
+  completed: "已复盘", awaiting_review: "等待触发复盘", not_observed: "未进入复盘", not_requested: "未请求复盘",
+  queued: "复盘已排队", running: "复盘中", failed: "复盘失败", blocked: "已阻塞", unknown: "结果待核对",
 };
+const turnStatusLabels = {
+  completed: "回合已结束", running: "回合进行中", interrupted: "回合已中断", incomplete: "结果未判定", retired: "正文已按期清理",
+};
+function reviewProgressLabel(turn, state) {
+  if (state !== "not_observed") return label(turnReviewLabels, state);
+  if (turn.consumption?.state === "pending") return "等待消费完成";
+  if (turn.admission?.state === "withheld") return "未通过学习准入";
+  if (turn.admission?.state === "awaiting_input") return "缺少请求内容";
+  if (turn.execution?.turn_status === "running") return "等待回合结束";
+  if (turn.admission?.reason === "claude_api_failure") return "调用失败，等待结果";
+  if (turn.execution?.turn_status === "incomplete") {
+    return ["Stop", "CodexTranscriptComplete"].includes(turn.execution?.terminal_hook) ? "执行结果待核实" : "缺少结束记录";
+  }
+  return label(turnReviewLabels, state);
+}
 const dialogueSignalLabels = {
   user_correction: "用户纠偏",
   standing_preference: "长期偏好",
@@ -866,7 +881,7 @@ function renderPipeline(ov) {
   const appsTotal = Object.values(p.applications || {}).reduce((a, b) => a + b, 0);
   const stages = [
     ["01 采集", "Hook 事件采集", p.total_turns ?? 0, "回合", ["待消费 " + (p.pending_events ?? 0), ...(p.running_turns == null ? [] : ["运行中 " + p.running_turns]), "结果未判定 " + (p.incomplete_turns ?? 0)], {tab: "process", subview: "turns"}, "查看实时回合追踪"],
-    ["02 复盘", "Hermes 后台复盘", c.reviews_7d ?? 0, "轮 / 7天", ["累计 " + (c.reviews_total ?? 0), "排队 " + (p.queued_reviews ?? 0)], {tab: "process", subview: "timeline", kind: "review"}, "只看复盘记录"],
+    ["02 复盘", "Hermes 后台复盘", c.reviews_7d ?? 0, "轮 / 7天", ["累计 " + (c.reviews_total ?? 0), "排队 " + (p.queued_reviews ?? 0), ...(p.uncertain_reviews ? ["结果待核对 " + p.uncertain_reviews] : [])], {tab: "process", subview: "timeline", kind: "review"}, "只看复盘记录"],
     ["03 写入", "知识变更生效", c.applied_changes_7d ?? 0, "项 / 7天", ["累计 " + (c.applied_changes_total ?? 0), ["失败 " + (c.reviews_failed_7d ?? 0), c.reviews_failed_7d > 0]], {tab: "process", subview: "timeline", kind: "review"}, "只看复盘记录"],
     ["04 审批", "人工审核与共享", c.pending_total ?? 0, "项待审", ["记忆 " + (c.pending_memory ?? 0), "共享 " + (c.pending_publication ?? 0), "可撤回 " + (c.rollbacks ?? 0)], {tab: "approvals"}, "前往审批与撤回"],
     ["05 召回", "跨项目共享与复用", c.published_skills ?? 0, "项共享技能", ["应用证据 " + appsTotal], {tab: "knowledge"}, "前往知识资产"],
@@ -1090,13 +1105,17 @@ function renderTurns(turns, codexSkillHints) {
     c2.append(ids);
     const c3 = el("td");
     const consumed = t.consumption?.state === "consumed";
-    c3.append(el("span", (consumed ? "已消费" : "待消费") + " · " + (t.capture?.events || 0) + " 事件", "pill " + (consumed ? "ok" : "warn")));
+    const total = t.capture?.events ?? 0;
+    const pending = t.consumption?.pending_events;
+    const progress = consumed ? "已消费 " + total + " 条" : Number.isInteger(pending) ? "待消费 " + pending + " 条" : "待消费";
+    c3.append(el("span", progress, "pill " + (consumed ? "ok" : "warn")));
+    if (!consumed) c3.append(el("div", "共采集 " + total + " 条事件", "muted small-text"));
     if (!consumed && t.consumption?.backlog_seconds > 60) c3.append(el("div", "积压 " + Math.round(t.consumption.backlog_seconds / 60) + " 分钟", "muted small-text"));
-    if (t.execution?.turn_status) c3.append(el("div", "终态：" + t.execution.turn_status, "muted small-text"));
+    if (t.execution?.turn_status) c3.append(el("div", label(turnStatusLabels, t.execution.turn_status), "muted small-text"));
     const c4 = el("td");
     const revState = t.review?.state || "unknown";
     const revTone = revState === "completed" ? "ok" : (revState === "failed" || revState === "blocked") ? "err" : revState === "not_observed" ? "" : "accent";
-    c4.append(el("span", label(turnReviewLabels, revState), "pill " + revTone));
+    c4.append(el("span", reviewProgressLabel(t, revState), "pill " + revTone));
     if (t.review?.writes) c4.append(el("div", "生效 " + (t.review.writes.applied || 0) + " · 待审 " + (t.review.writes.staged || 0), "muted small-text"));
     const revReason = revCtx?.reason || t.review?.reason;
     if (revReason) c4.append(el("div", label(reasonLabels, revReason), "muted small-text"));

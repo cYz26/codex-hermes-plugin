@@ -60,6 +60,18 @@ scripts/bridge review-metrics --cwd /ABS/project --date 2026-11-13 --timezone As
 
 `learning.automatic_review_interval_seconds` 默认 `120`，单位秒。它限制 `native_threshold` 和 `idle_flush` 的启动频率，重启后仍生效；`0` 仅关闭这层限频，不关闭自动学习。显式学习与已有重试保持原调度。用 `status` 或 `doctor` 的 `review_queue.automatic_review_not_before` 核对当前队列的最早自动启动时间。
 
+### 排查工作台的回合积压
+
+工作台的「待消费」按剩余 Hook 事件计数。实时回合页将它和该回合的采集总数分开列出。先看 `progress.backlog.pending_events` 和 `oldest_age_seconds`，再看最近回合的 `consumption.pending_events`。不同聊天轮流消费，最老事件的时间暂时不变时，其他聊天仍可能有进展。模型复盘与发布会占用同一后台进程，期间新事件继续入库。
+
+后台每次从最早的 8,192 条未消费事件中按聊天轮转，同一聊天保留原有时间和事件 ID 顺序。单次最多取 256 条，达到约 24 MiB 后停止追加。已取得用户输入的普通 Codex 长回合可以合批写入连续的工具事件，回合快照与这批事件的消费标记在同一事务中提交。需要逐条评估的配置、委派、后台进程退出和终态事件仍走原处理流程。原始事件继续按原留存策略管理。
+
+正常消费一轮的时间预算为 2 秒。上一轮结束后仍有积压时，下一轮的预算增加到 10 秒。后台在每批处理完成后检查预算和停止信号。技能共享审核仍在等待内容稳定或已有审核正在执行时，未变化的目录无需反复做全量发布检查。审核完成、版本或策略变化仍会触发检查。
+
+首次启动会分批提取旧回合的状态、来源和恢复标记。派生表 `turn_facts` 随回合更新和删除，不复制提示、回复或工具正文。核对旧数据时可比较 `turns` 和 `turn_facts` 的 ID 集合，并检查 `turn-facts-ready`。补查先从索引选择最多 8 个到期回合，再读取对应正文。
+
+「已消费」只代表事件已处理。缺少可核实输入或执行结果时，回合仍可能等待证据。复盘可以覆盖同一聊天的多次修订，原生服务已确认覆盖的自动任务会先按原生规则结清。「结果待核对」单列状态未知的旧尝试，保留原回执，不自动重放。不要为降低计数直接修改事件或复盘状态。
+
 `effective_policy.executable_validation` 显示独立验证后端。Linux 使用 `bwrap`。macOS 使用系统 `sandbox-exec` 和 Apple 开发工具自带 Python，执行前探测文件、网络和子进程限制。脚本只运行受信的合成用例。macOS 有 CPU、输出文件和墙钟上限，另采样监控常驻内存。后端或探测不可用时，脚本验证保持待核对。
 
 `scripts/bridge retention` 默认预览，不删除内容。核对后可用 `retention --apply` 排队执行一批，回读 `status` 的 `retention`；`more_raw_candidates` 或 `more_turn_candidates` 为真时还有下一批。`retention.enabled` 仍为显式选择，开启后默认每天执行一批。已消费且已被原生观察的终态，原始事件默认保留 7 天（`retention.raw_event_days`）；仅在原生证据也已退休时移除超过 30 天的回合正文。待消费事件、等待后台退出的回合和受保护的制品版本不删除。

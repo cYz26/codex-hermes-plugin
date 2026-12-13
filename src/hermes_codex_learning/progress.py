@@ -37,7 +37,7 @@ def _mcp_recommendations(store, project, chat, turn):
     return recommendations
 
 
-def _captured_page(store, *, project, chat, turn, limit, after_cursor, turn_keys):
+def _captured_page(store, *, project, chat, turn, limit, after_cursor, turn_keys, latest=False):
     """Use indexed chat/turn bounds before aggregating their individual origins."""
     selected_keys = set(turn_keys) if turn_keys is not None else None
     if selected_keys is not None and not selected_keys:
@@ -49,47 +49,59 @@ def _captured_page(store, *, project, chat, turn, limit, after_cursor, turn_keys
         if value is not None:
             filters.append(f"json_extract(payload,'$.{field}') = ?")
             params.append(value)
-    pairs = store.db.execute("""
-        SELECT json_extract(payload,'$.session_id') chat, json_extract(payload,'$.turn_id') turn,
-          MIN(rowid) earliest_after_cursor
-        FROM events WHERE """ + " AND ".join(filters) + """
-        GROUP BY chat,turn ORDER BY earliest_after_cursor
+    # Project/host groups start between the first and last event of a chat/turn.
+    # Keep SQLite's GROUP BY outside the index-only projection: flattening it
+    # can make the aggregate fetch the multi-megabyte event bodies again.
+    bound, direction = ("MAX", "DESC") if latest else ("MIN", "ASC")
+    pairs = store.db.execute(f"""
+        SELECT chat,turn,{bound}(position) AS edge FROM (
+          SELECT json_extract(payload,'$.session_id') chat, json_extract(payload,'$.turn_id') turn,
+                 rowid AS position FROM events INDEXED BY events_chat_turn
+          WHERE {" AND ".join(filters)} LIMIT -1
+        ) GROUP BY chat,turn ORDER BY edge {direction}
     """, params)
     project_filter = " AND json_extract(payload,'$.bridge_project') = ?" if project is not None else ""
     project_params = [project] if project is not None else []
     aggregate = """
-        SELECT json_extract(payload,'$.bridge_project') project,json_extract(payload,'$.bridge_host') host,
-          COALESCE(MAX(json_extract(payload,'$.bridge_executor')), 'Codex App') executor,
-          MIN(rowid) cursor,MAX(rowid) last_captured_position,MAX(CASE WHEN delivered IS NOT NULL THEN rowid END) last_consumed_position,
+        SELECT project,host,COALESCE(MAX(executor), 'Codex App') executor,
+          MIN(position) cursor,MAX(position) last_captured_position,MAX(CASE WHEN delivered IS NOT NULL THEN position END) last_consumed_position,
           COUNT(*) captured_events,SUM(delivered IS NULL) pending_events,MIN(created) captured_at,
-          SUM(CASE WHEN json_extract(payload,'$.bridge_admission.body_retained')=0 OR json_extract(payload,'$.bridge_evidence_mode')='workflow-v1' THEN 1 ELSE 0 END) unretained_events,
+          SUM(unretained) unretained_events,
           MAX(delivered) consumed_at,MIN(CASE WHEN delivered IS NULL THEN created END) pending_at
-        FROM events WHERE json_extract(payload,'$.session_id') = ?
-          AND json_extract(payload,'$.turn_id') = ?""" + project_filter + """
-        GROUP BY project,host HAVING MIN(rowid) > ?
+        FROM (
+          SELECT rowid position,delivered,created,json_extract(payload,'$.bridge_project') project,
+            json_extract(payload,'$.bridge_host') host,json_extract(payload,'$.bridge_executor') executor,
+            CASE WHEN json_extract(payload,'$.bridge_admission.body_retained')=0
+                   OR json_extract(payload,'$.bridge_evidence_mode')='workflow-v1' THEN 1 ELSE 0 END unretained
+          FROM events WHERE json_extract(payload,'$.session_id') = ?
+            AND json_extract(payload,'$.turn_id') = ?""" + project_filter + """ LIMIT -1
+        ) GROUP BY project,host HAVING MIN(position) > ?
     """
     page = []
     for pair in pairs:
-        if len(page) == limit and pair["earliest_after_cursor"] > page[-1]["cursor"]:
-            break
+        if len(page) == limit:
+            edge, cutoff = pair["edge"], page[-1]["cursor"]
+            if (latest and edge < cutoff) or (not latest and edge > cutoff):
+                break
         key = (pair["chat"], pair["turn"])
         if selected_keys is not None and key not in selected_keys:
             continue
         for row in store.db.execute(aggregate, (*key, *project_params, after_cursor)):
             page.append({"chat": pair["chat"], "turn": pair["turn"], **row})
-        page.sort(key=lambda row: row["cursor"])
+        page.sort(key=lambda row: row["cursor"], reverse=latest)
         del page[limit:]
     return page
 
 
-def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_cursor=0, now=None, turn_keys=None):
+def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_cursor=0, now=None, turn_keys=None,
+              latest=False):
     now = time.time() if now is None else now
     if type(limit) is not int or not 1 <= limit <= 100 or type(after_cursor) is not int or after_cursor < 0:
         raise ValueError("Progress requires limit 1–100 and a nonnegative cursor")
     if any(value is not None and (not isinstance(value,str) or not value or len(value)>256) for value in (chat,turn)):
         raise ValueError("Progress chat/turn identifiers must be nonempty strings")
     rows = _captured_page(store, project=project, chat=chat, turn=turn, limit=limit+1,
-                          after_cursor=after_cursor, turn_keys=turn_keys)
+                          after_cursor=after_cursor, turn_keys=turn_keys, latest=latest)
     publications, decisions = store.get("publications-v1",{}), store.get("publication-decisions",{})
     queue = store.get("review-queue",{})
     items = []

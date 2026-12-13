@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,45 @@ class Store:
 
     def pending(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM events WHERE delivered IS NULL ORDER BY created,id LIMIT 100")]
+
+    def pending_batches(self, after_chat=None, *, quantum=256, window=8192, byte_limit=24 << 20):
+        """Round-robin by chat, preserving the original created/id order within each chat."""
+        positions = [r[0] for r in self.db.execute(
+            "SELECT rowid FROM events WHERE delivered IS NULL ORDER BY created,id LIMIT ?", (window,))]
+        if not positions:
+            return
+        if len(positions) <= 32:
+            # One live prompt should not scan the retained event index.
+            origins = dict(self.db.execute(
+                "SELECT rowid,json_extract(payload,'$.session_id') FROM events WHERE rowid IN ("
+                + ",".join("?" for _ in positions) + ")", positions))
+        else:
+            # The existing expression index carries the chat and rowid, even
+            # when each event body contains megabytes of tool output.
+            wanted = set(positions)
+            origins = {pos: chat for pos, chat in self.db.execute(
+                "SELECT rowid,json_extract(payload,'$.session_id') FROM events INDEXED BY events_chat_turn "
+                "WHERE rowid BETWEEN ? AND ?", (min(positions), max(positions))) if pos in wanted}
+        queues = {}
+        for pos in positions:
+            queues.setdefault(origins[pos], deque()).append(pos)
+        order = deque(queues)
+        if after_chat is not None and after_chat in queues:
+            order.rotate(-order.index(after_chat) - 1)
+        while order:
+            chat = order.popleft()
+            queue = queues[chat]
+            batch, size = [], 0
+            while queue and len(batch) < quantum and size < byte_limit:
+                row = self.db.execute("SELECT * FROM events WHERE rowid=? AND delivered IS NULL",
+                                      (queue.popleft(),)).fetchone()
+                if row is not None:
+                    size += len(row["payload"].encode())
+                    batch.append(row)
+            if batch:
+                yield chat, batch
+            if queue:
+                order.append(chat)
 
     def notice(self, event: dict) -> dict:
         with self.db:

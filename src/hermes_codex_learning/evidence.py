@@ -154,9 +154,9 @@ def _parent_turns(store, settings, source, relation, selected=()):
     parent, cutoff = relation["parent_chat"], relation["fork_ordinal_exclusive"]
     if parent == source["chat"] or store.get("excluded-chat:" + parent):
         return [], [{"reason":"parent_context_excluded"}]
-    rows = store.db.execute("SELECT payload FROM turns WHERE json_extract(payload,'$.source.chat')=? "
-                            "AND json_extract(payload,'$.source.host')=? AND json_extract(payload,'$.source.project')=?",
-                            (parent,source["host"],source["project"])).fetchall()
+    from . import turn_index
+    rows = store.db.execute(f"SELECT payload FROM turns WHERE id IN (SELECT id FROM {turn_index.source(store)} "
+                            "WHERE chat=? AND host=? AND project=?)", (parent,source["host"],source["project"])).fetchall()
     from .policy import admit
     from .normalize import observation
     from .host_evidence import supplement
@@ -261,10 +261,10 @@ def organize_review_history(api, handle, source, messages, intent, settings=None
                     learning_context = {"mode":"learn","target":request["skill_name"],"basis":"admitted_explicit_material_request"}
         # Old workflow-only observations are an honest coverage gap, never a
         # fabricated first-round body for a newer semantic handle.
-        for row in store.db.execute("SELECT payload FROM turns WHERE json_extract(payload,'$.source.chat')=? "
-                "AND json_extract(payload,'$.source.host')=? AND json_extract(payload,'$.source.project')=? "
-                "AND json_extract(payload,'$._evidence_mode')='workflow-v1'", (source.get("chat"),source.get("host"),source.get("project"))):
-            report["coverage_gaps"].append({"turn":json.loads(row[0])["source"]["turn"],"reason":"earlier_turn_body_not_retained"})
+        from . import turn_index
+        for row in store.db.execute(f"SELECT turn FROM {turn_index.source(store)} WHERE chat=? AND host=? "
+                "AND project=? AND mode='workflow-v1'", (source.get("chat"), source.get("host"), source.get("project"))):
+            report["coverage_gaps"].append({"turn":row[0],"reason":"earlier_turn_body_not_retained"})
         relation = next((rows[-1]["body"].get("host_context", {}).get("relation") for rows in ordered
                          if rows[-1]["body"].get("host_context", {}).get("relation")), {})
         # Parent metadata supplementation writes only peripheral cursors and
