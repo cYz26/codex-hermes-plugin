@@ -185,7 +185,8 @@ class Bridge:
             enriched = task_input(self.store, data, settings=self.settings) if codex else data
             if codex and (not enriched.get("user") or data["status"] in {"completed", "interrupted", "incomplete"}):
                 from .host_evidence import supplement
-                enriched = supplement(self.store, enriched, settings=self.settings, event_id=event_id)
+                enriched = supplement(self.store, enriched, settings=self.settings, event_id=event_id,
+                                      fresh_terminal=not retrying_input and enriched.get("_ended_by") in TERMINAL_EVENTS)
             states = [tool["background_session"] for tool in enriched["tools"].values() if tool.get("background_session")]
             if any(state.get("pending_exit_event") == event_id for state in states):
                 return  # A Post without an actual exit must not add a native revision.

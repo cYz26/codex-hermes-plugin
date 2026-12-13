@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+import os
 import sqlite3
 import sys
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from .codex_hooks import EVENTS, TRUSTED, codex_home, inspect_hooks, plugin_cache
@@ -46,13 +47,22 @@ def _database(home: Path, name: str) -> str:
                 if file.stem.removeprefix(name + "_").isdigit() and file.is_file()]
     if not versions:
         raise FileNotFoundError(name)
-    return max(versions, key=lambda path: int(path.stem.rsplit("_", 1)[1])).as_uri() + "?mode=ro"
+    path = max(versions, key=lambda path: int(path.stem.rsplit("_", 1)[1]))
+    if path.is_symlink() or path.stat().st_uid != os.getuid():
+        raise PermissionError("Unverified Codex database")
+    return path.as_uri() + "?mode=ro"
 
 
-def _observations(settings: Settings, host_home: Path, since: int, start: int, end: int) -> list[dict]:
+@contextmanager
+def host_history(host_home: Path):
     with closing(sqlite3.connect(_database(host_home, "state"), uri=True, timeout=2)) as host:
         host.execute("ATTACH DATABASE ? AS history", (_database(host_home, "thread_history"),))
         host.execute("PRAGMA query_only = ON")
+        yield host
+
+
+def _observations(settings: Settings, host_home: Path, since: int, start: int, end: int) -> list[dict]:
+    with host_history(host_home) as host:
         candidates = host.execute("""
             SELECT c.id, t.turn_id, c.cwd, t.started_at, t.completed_at
             FROM threads c CROSS JOIN history.thread_turns t ON t.thread_id = c.id

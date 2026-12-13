@@ -75,6 +75,53 @@ class BackgroundExecutionTests(unittest.TestCase):
     def progress(self):
         return summarize(self.bridge.store, project=str(self.root), chat=self.chat, turn=self.turn)['turns'][0]
 
+    def stage_patch_error(self, *, duplicate=False, client=False, different=False, pre_at=101, script_suffix=""):
+        body = "*** Begin Patch\n*** Update File: example\n@@\n-old\n+new\n*** End Patch"
+        command = "text(await tools.apply_patch(`" + body + "`))" + script_suffix
+        meta = {"internal_chat_message_metadata_passthrough": {"turn_id":self.turn}, "call_id":"outer"}
+        failure = [{"type":"input_text","text":"Script failed\nWall time 2 seconds\nOutput:\n"},
+                   {"type":"input_text","text":"Script error:\napply_patch verification failed: PRIVATE detail"}]
+        self.write_transcript([
+            {"type":"response_item","timestamp":"1970-01-01T00:01:40Z","metadata":{"client_authored":False},
+             "payload":{**meta,"type":"custom_tool_call","name":"exec","status":"completed","input":command}},
+            {"type":"response_item","timestamp":"1970-01-01T00:01:42Z","metadata":{"client_authored":client},
+             "payload":{**meta,"type":"custom_tool_call_output","output":failure}},
+        ])
+        self.capture({"hook_event_name":"UserPromptSubmit","prompt":"Apply a small change."},at=90)
+        for call in (["inner", "another"] if duplicate else ["inner"]):
+            self.capture({"hook_event_name":"PreToolUse","tool_use_id":call,"tool_name":"apply_patch",
+                          "tool_input":{"command":body + ("x" if different else "")}},at=pre_at)
+        self.capture({"hook_event_name":"Stop","last_assistant_message":"Patch rejected."},at=110)
+        self.bridge.ingest()
+
+    def test_direct_patch_error_recovers_only_the_failed_action(self):
+        self.stage_patch_error()
+        self.assertEqual(self.progress()["execution"]["turn_status"], "completed")
+        self.assertEqual(len(self.observations), 1)
+        body = next(iter(self.observations.values()))[0]
+        self.assertEqual([(t["call_id"],t["status"]) for t in body["tools"]], [("inner","failed")])
+        self.assertNotIn("PRIVATE", str(body))
+
+    def test_ambiguous_patch_remains_unresolved(self):
+        self.stage_patch_error(duplicate=True)
+        self.assertEqual(self.observations, {})
+
+    def test_client_patch_error_is_not_terminal_evidence(self):
+        self.stage_patch_error(client=True)
+        self.assertEqual(self.observations, {})
+
+    def test_different_patch_cannot_borrow_failure(self):
+        self.stage_patch_error(different=True)
+        self.assertEqual(self.observations, {})
+
+    def test_patch_failure_outside_invocation_cannot_match(self):
+        self.stage_patch_error(pre_at=99)
+        self.assertEqual(self.observations, {})
+
+    def test_compound_script_failure_cannot_be_attributed_to_patch(self):
+        self.stage_patch_error(script_suffix="; throw new Error()")
+        self.assertEqual(self.observations, {})
+
     def append_exit(self, exit_code):
         row = {'type': 'event_msg', 'ordinal': 653, 'timestamp': '2026-11-14T01:53:00Z',
                'payload': {'type': 'item_completed', 'turn_id': self.turn,

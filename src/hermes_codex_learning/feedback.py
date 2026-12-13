@@ -63,6 +63,8 @@ def _test_outcome(tool, evidence_mode, executor):
 
 def _outcome_source(tool, evidence_mode):
     result, _ = _execution_result(tool.get("result"))
+    if tool.get("status_source") == "host_history":
+        return "host_history"
     if tool.get("status_source") == "host_transcript" or (
             isinstance(result, dict) and result.get("status_source") == "host_transcript"):
         return "host_transcript"

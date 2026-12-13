@@ -200,7 +200,7 @@ def capture_observed_skill_reads(store, turn, settings):
             continue
         response = tool.get("result")
         allow_partial = False
-        if tool.get("status_source") == "host_transcript" and isinstance(response, dict):
+        if tool.get("status_source") in {"host_transcript", "host_history"} and isinstance(response, dict):
             allow_partial = type(response.get("exit_code")) is int and response["exit_code"] == 0
             response = response.get("output")
         if not isinstance(response, str):

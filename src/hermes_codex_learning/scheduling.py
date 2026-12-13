@@ -142,7 +142,7 @@ def same_test_recovered(store, data):
         if status in {"failed", "completed"} and status == tool["status"]:
             finished.setdefault(call, position)
     for call, tool in tools.items():
-        if tool.get("status_source") == "host_transcript" and tool["status"] in {"failed", "completed"}:
+        if tool.get("status_source") in {"host_transcript", "host_history"} and tool["status"] in {"failed", "completed"}:
             at = _at(tool.get("host_position", {}))
             if at is not None and (at, 0) > started.get(call, (0, 0)):
                 finished[call] = at, 0

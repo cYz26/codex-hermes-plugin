@@ -5,10 +5,11 @@ import json
 import hashlib
 import os
 import re
+import sqlite3
 from collections import Counter
 from pathlib import Path
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .normalize import CODEX_COMPLETION, TERMINAL_EVENTS, settle_turn
 from .store import digest
@@ -26,6 +27,10 @@ _DIRECT_EXEC = re.compile(
     r'\s*\}\s*\)\s*\)\s*;?\s*'
 )
 _EXEC_COMPLETE = re.compile(r'Script completed\nWall time [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n')
+_EXEC_FAILED = re.compile(r'Script failed\nWall time [0-9]+(?:\.[0-9]+)? seconds\nOutput:\n')
+_DIRECT_PATCH = re.compile(
+    r'text\(\s*await\s+tools\.apply_patch\(\s*\x60(\*\*\* Begin Patch\n[^\x60\\]*\n\*\*\* End Patch)\x60\s*\)\s*\)\s*;?\s*'
+)
 
 
 def _verify_path(path, sessions_root):
@@ -122,6 +127,17 @@ def _code_session(row, payload):
     return None
 
 
+def _patch_failure(row, payload):
+    metadata = row.get("metadata")
+    blocks = payload.get("output")
+    return bool(isinstance(metadata, dict) and metadata.get("client_authored") is False
+                and isinstance(blocks, list) and len(blocks) == 2
+                and all(isinstance(b, dict) and b.get("type") == "input_text"
+                        and isinstance(b.get("text"), str) for b in blocks)
+                and _EXEC_FAILED.fullmatch(blocks[0]["text"])
+                and blocks[1]["text"].startswith("Script error:\napply_patch verification failed:"))
+
+
 def _record_code_exec(calls, row, payload, position):
     call_id, kind = payload.get("call_id"), payload.get("type")
     if kind not in {"custom_tool_call", "custom_tool_call_output"} or not isinstance(call_id, str) or not re_safe_id(call_id):
@@ -137,6 +153,11 @@ def _record_code_exec(calls, row, payload, position):
             return
         match = _DIRECT_EXEC.fullmatch(script)
         if not match:
+            patch = _DIRECT_PATCH.fullmatch(script)
+            metadata = row.get("metadata")
+            if (patch and "${" not in patch[1] and isinstance(metadata, dict)
+                    and metadata.get("client_authored") is False):
+                calls[call_id] = {"command_hash":digest(patch[1]), "invoked":position, "tool":"apply_patch"}
             return
         options = re.findall(r'yield_time_ms|max_output_tokens', match[2])
         if len(options) != len(set(options)):
@@ -150,6 +171,8 @@ def _record_code_exec(calls, row, payload, position):
         call = calls.setdefault(call_id, {})
         if "returned" in call:
             call["conflict"] = True
+        elif call.get("tool") == "apply_patch":
+            call.update(returned=position, patch_failed=_patch_failure(row, payload))
         elif "command_hash" in call:
             call.update(returned=position, session=_code_session(row, payload))
 
@@ -354,7 +377,7 @@ def recover_completions(settings, store):
             store.set("codex-completion-check:" + row["id"], check)
 
 
-def _join_background(store, data, facts, transcript_path):
+def _join_code_execs(store, data, facts, transcript_path, *, fresh_terminal):
     calls = facts.get("code_execs", {})
     if data.get("_ended_by") != "Stop" or not calls:
         return
@@ -383,23 +406,30 @@ def _join_background(store, data, facts, transcript_path):
         event = json.loads(row["payload"])
         arguments = event.get("tool_input")
         command = arguments.get("command") if isinstance(arguments, dict) else None
-        if (same_scope(event) and digest(event.get("cwd")) == facts["cwd_hash"] and event.get("tool_name") == "Bash"
+        if (same_scope(event) and digest(event.get("cwd")) == facts["cwd_hash"] and event.get("tool_name") in {"Bash","apply_patch"}
                 and isinstance(command, str) and event.get("tool_use_id")):
-            starts.setdefault(digest(command), []).append((row, event["tool_use_id"], command))
+            starts.setdefault(digest(command), []).append((row, event["tool_use_id"], command, event["tool_name"]))
     commands = Counter(call.get("command_hash") for call in calls.values())
     sessions = Counter(call.get("session") for call in calls.values())
     for outer_id, call in calls.items():
         command_hash, session = call.get("command_hash"), call.get("session")
         matching = starts.get(command_hash, [])
-        if not session or call.get("conflict") or len(matching) != 1 or commands[command_hash] != 1 or sessions[session] != 1:
+        if call.get("conflict") or len(matching) != 1 or commands[command_hash] != 1 or not call.get("returned"):
             continue
-        pre, tool_id, command = matching[0]
+        pre, tool_id, command, name = matching[0]
         tool = data["tools"].get(tool_id)
         if (not tool or tool.get("status") != "running" or tool.get("result") is not None or tool.get("process")
-                or tool.get("name") != "Bash" or tool.get("arguments", {}).get("command") != command):
+                or name != call.get("tool","Bash") or tool.get("name") != name
+                or tool.get("arguments", {}).get("command") != command):
             continue
         invoked, returned = _at(call["invoked"]), _at(call["returned"])
-        if (invoked is not None and returned is not None and invoked <= pre["created"] <= returned <= stop["created"]
+        if invoked is None or returned is None or not invoked <= pre["created"] <= returned <= stop["created"]:
+            continue
+        if name == "apply_patch":
+            if fresh_terminal and call.get("patch_failed"):
+                tool.update(status="failed", status_source="host_transcript", host_position=call["returned"],
+                            result={"outcome":"failed"})
+        elif (session and sessions[session] == 1
                 and not any(other.get("process") == str(session) for other in data["tools"].values())):
             tool.update(process=str(session), background_session={"outer_call_id":outer_id, "pre_event":pre["id"],
                                                                  "observed_at":call["returned"]["timestamp"],
@@ -407,7 +437,46 @@ def _join_background(store, data, facts, transcript_path):
                                                                  "transcript_ref":digest(transcript_path)})
 
 
-def supplement(store, data: dict, *, settings=None, include_task=True, event_id=None) -> dict:
+def _indexed_exits(path, source, tools, commands):
+    """Fetch only missing foreground exit metadata for this verified Desktop rollout."""
+    from .capture_health import host_history
+    from .codex_hooks import codex_home
+
+    missing = [key for key, tool in tools.items() if key not in commands
+               and tool.get("name") == "Bash" and tool.get("status") == "unknown"
+               and not tool.get("background_session") and not tool.get("process")]
+    if not missing:
+        return {}
+    try:
+        with host_history(codex_home()) as host:
+            if not host.execute("""SELECT 1 FROM threads WHERE id=? AND rollout_path=?
+                                   AND originator='Codex Desktop' AND source='vscode'""",
+                                (source["chat"], str(path))).fetchone():
+                return {}
+            exits = {}
+            for start in range(0, len(missing), 128):
+                ids = missing[start:start+128]
+                rows = host.execute(f"""
+                    SELECT item_id, json_extract(item_json,'$.status'),
+                           json_extract(item_json,'$.exitCode'), completed_at_ms
+                    FROM history.thread_items
+                    WHERE thread_id=? AND turn_id=? AND item_id IN ({','.join('?' for _ in ids)})
+                      AND item_type='commandExecution' AND json_extract(item_json,'$.type')=item_type
+                      AND json_extract(item_json,'$.id')=item_id AND completed_at_ms IS NOT NULL
+                      AND json_type(item_json,'$.exitCode')='integer'
+                """, (source["chat"], source["turn"], *ids))
+                for key, status, code, at in rows:
+                    if (type(code) is not int or type(at) is not int
+                            or status != ("completed" if code == 0 else "failed")):
+                        continue
+                    exits[key] = {"kind":"CommandExecution", "status":status, "exit_code":code,
+                                  "timestamp":datetime.fromtimestamp(at / 1000, timezone.utc).isoformat()}
+            return exits
+    except (OSError, sqlite3.Error, ValueError, OverflowError):
+        return {}  # Unsupported or unavailable host history cannot prove completion.
+
+
+def supplement(store, data: dict, *, settings=None, include_task=True, event_id=None, fresh_terminal=False) -> dict:
     source = data["source"]
     row = store.db.execute("SELECT id,payload FROM events WHERE json_extract(payload,'$.session_id')=? "
                            "AND json_extract(payload,'$.turn_id')=? AND json_extract(payload,'$.transcript_path') IS NOT NULL "
@@ -438,7 +507,12 @@ def supplement(store, data: dict, *, settings=None, include_task=True, event_id=
         result["task_input_provenance"] = {"kind": "native_hook_transcript", "hook_event": row["id"],
                                            **{key: task[key] for key in ("source_thread", "item_id", "item_hash", "method")}}
     resolved = set()
-    for identifier, fact in facts["commands"].items():
+    indexed = {}
+    # Never expand old retry queues on upgrade or infer success from a missing record.
+    if (fresh_terminal and include_task and not read_task and facts["trace"].get("prefix_omitted")
+            and source.get("executor", "Codex App") == "Codex App" and data.get("_ended_by") in TERMINAL_EVENTS):
+        indexed = _indexed_exits(event["transcript_path"], source, result["tools"], facts["commands"])
+    for identifier, fact in {**indexed, **facts["commands"]}.items():
         if identifier not in result["tools"]:
             continue
         tool = result["tools"][identifier]
@@ -460,11 +534,12 @@ def supplement(store, data: dict, *, settings=None, include_task=True, event_id=
             result["tools"][identifier].update(status="interrupted", process="", status_source="host_transcript")
         elif fact.get("kind") == "CommandExecution" and type(code) is int and status in {"completed", "failed"}:
             original = result["tools"][identifier].get("result")
-            if isinstance(original, dict) and original.get("status_source") == "host_transcript":
+            origin = "host_history" if identifier in indexed else "host_transcript"
+            if isinstance(original, dict) and original.get("status_source") in {"host_transcript", "host_history"}:
                 original = original.get("output")
             result["tools"][identifier].update(status="completed" if code == 0 else "failed", process="",
-                status_source="host_transcript",
-                result={"output": original, "exit_code": code, "status_source": "host_transcript"} if include_task
+                status_source=origin,
+                result={"output": original, "exit_code": code, "status_source": origin} if include_task
                        else {'outcome': 'completed' if code == 0 else 'failed'})
         elif status in {"inprogress", "running"}:
             result["tools"][identifier].update(status="running", process=str(fact["process_id"] or ""))
@@ -484,7 +559,7 @@ def supplement(store, data: dict, *, settings=None, include_task=True, event_id=
     if "coverage" in result:
         result["coverage"] = sorted(set(result["coverage"]) - resolved - {"host_transcript_input_unavailable"})
     if include_task:
-        _join_background(store, result, facts, event["transcript_path"])
+        _join_code_execs(store, result, facts, event["transcript_path"], fresh_terminal=fresh_terminal)
     if result.get("_ended_by") in TERMINAL_EVENTS:
         settle_turn(result)
     return result

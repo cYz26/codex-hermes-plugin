@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 import os
@@ -98,6 +99,91 @@ class HostEvidenceTests(unittest.TestCase):
         self.assertEqual(result["commands"]["mcp"]["status"],"failed")
         self.assertEqual(result["commands"]["edit"]["status"],"completed")
         self.assertNotIn("PRIVATE",str(result))
+
+    def indexed_turn(self, items, *, rollout=None, retry=False, large=True):
+        from hermes_codex_learning.config import Settings
+        from hermes_codex_learning.daemon import Bridge
+        from hermes_codex_learning.normalize import merge_event
+        from hermes_codex_learning.store import digest
+        settings = Settings(self.root/"home", self.project, self.root, Path("/usr/bin/python3"))
+        observed = []
+        api = SimpleNamespace(open=lambda source: {"handle":"h"},
+                              observe=lambda _, data, **kw: observed.append(data))
+        bridge = Bridge(settings, api)
+        self.addCleanup(bridge.store.close)
+        self.write([{"padding": "x" * (4096 if large else 1)},
+                    {"type":"event_msg", "payload":{"type":"item_completed", "turn_id":"turn",
+                     "item":{"type":"CommandExecution", "id":"late", "status":"completed", "exit_code":0}}}])
+        with sqlite3.connect(self.root/"state_5.sqlite") as state:
+            state.execute("CREATE TABLE threads(id,rollout_path,originator,source)")
+            state.execute("INSERT INTO threads VALUES ('chat',?,'Codex Desktop','vscode')", (str(rollout or self.path),))
+        state.close()
+        with sqlite3.connect(self.root/"thread_history_1.sqlite") as history:
+            history.execute("CREATE TABLE thread_items(thread_id,turn_id,item_id,item_type,item_json,completed_at_ms)")
+            for cc, tt, identifier, code in items:
+                item = {"type":"commandExecution", "id":identifier, "exitCode":code,
+                        "status":"failed" if code else "completed", "aggregatedOutput":"PRIVATE history"}
+                history.execute("INSERT INTO thread_items VALUES (?,?,?,'commandExecution',?,1000)",
+                                (cc,tt,identifier,json.dumps(item)))
+        history.close()
+        events = [{"hook_event_name":"UserPromptSubmit", "prompt":"Synthetic task"}]
+        for call in ("early", "late"):
+            tool = {"tool_name":"Bash", "tool_use_id":call, "tool_input":{"command":"python3 -m unittest"}}
+            events += [{**tool,"hook_event_name":"PreToolUse"},
+                       {**tool,"hook_event_name":"PostToolUse","tool_response":"retained output"}]
+        events.append({"hook_event_name":"Stop","last_assistant_message":"Done"})
+        for event in events:
+            eid = bridge.store.capture({**event,"session_id":"chat","turn_id":"turn","cwd":str(self.project),
+                 "bridge_host":"host","bridge_project":str(self.project),"transcript_path":str(self.path)})
+            data = merge_event(bridge.store,bridge.store.db.execute("SELECT * FROM events WHERE id=?",(eid,)).fetchone())
+        with patch.dict(os.environ,{"CODEX_HOME":str(self.root)}), patch("hermes_codex_learning.host_evidence.LIMIT", 1024):
+            bridge.observe_turn(data,eid,retrying_input=retry)
+        key = digest(["chat","turn"])
+        row = bridge.store.db.execute("SELECT payload FROM turns WHERE id=?", (key,)).fetchone()
+        self.assertNotIn("PRIVATE", row[0])
+        return json.loads(row[0]), observed
+
+    def test_large_turn_recovers_early_exit_without_overwriting_direct_evidence(self):
+        result, observed = self.indexed_turn([("chat","turn","early",1), ("chat","turn","late",1)])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(observed), 1)
+        early = result["tools"]["early"]
+        self.assertEqual((early["status"], early["status_source"]), ("failed","host_history"))
+        self.assertEqual(early["result"]["exit_code"], 1)
+        self.assertEqual(early["result"]["output"], "retained output")
+        self.assertEqual(result["tools"]["late"]["result"]["exit_code"], 0)
+
+    def test_indexed_exit_keeps_test_provenance(self):
+        from hermes_codex_learning.feedback import _outcome_source, _test_outcome
+        result, observed = self.indexed_turn([("chat","turn","early",0)])
+        self.assertEqual(len(observed), 1)
+        early = result["tools"]["early"]
+        self.assertEqual(_test_outcome(early,None,"Codex App"), "completed")
+        self.assertEqual(_outcome_source(early,None), "host_history")
+        self.assertEqual(_outcome_source(result["tools"]["late"],None), "host_transcript")
+
+    def test_missing_history_preserves_unresolved_evidence(self):
+        with patch("hermes_codex_learning.capture_health.host_history", side_effect=sqlite3.OperationalError):
+            result, observed = self.indexed_turn([("chat","turn","early",0)])
+        self.assertEqual((result["status"], observed), ("incomplete", []))
+        self.assertEqual(result["tools"]["late"]["status"], "completed")
+
+    def test_history_rejects_other_chat_turn_tool_and_boolean_exit(self):
+        result, observed = self.indexed_turn([("other","turn","early",0),("chat","other","early",0),
+                                               ("chat","turn","different",0),("chat","turn","early",True)])
+        self.assertEqual((result["status"], observed), ("incomplete", []))
+
+    def test_history_requires_matching_rollout(self):
+        result, observed = self.indexed_turn([("chat","turn","early",0)],rollout=self.sessions/"other.jsonl")
+        self.assertEqual((result["status"], observed), ("incomplete", []))
+
+    def test_no_history_lookup_for_untruncated_turn(self):
+        result, observed = self.indexed_turn([("chat","turn","early",0)],large=False)
+        self.assertEqual((result["status"], observed), ("incomplete", []))
+
+    def test_upgrade_does_not_reopen_old_incomplete_turns_via_history(self):
+        result, observed = self.indexed_turn([("chat","turn","early",0)],retry=True)
+        self.assertEqual((result["status"], observed), ("incomplete", []))
 
     def test_failed_apply_patch_and_builtin_function_output_settle_without_post_hook(self):
         from hermes_codex_learning.config import Settings
