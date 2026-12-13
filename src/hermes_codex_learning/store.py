@@ -223,6 +223,7 @@ class Store:
 
 class ReadStore:
     def __init__(self, root: Path):
+        self.root = root
         self.db=sqlite3.connect((root/"bridge.sqlite").absolute().as_uri()+"?mode=ro",uri=True,timeout=5)
         self.db.row_factory=sqlite3.Row
 

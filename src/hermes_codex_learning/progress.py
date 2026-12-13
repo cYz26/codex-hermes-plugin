@@ -146,7 +146,7 @@ def summarize(store, *, project=None, chat=None, turn=None, limit=20, after_curs
         source = row["project"], row["chat"], row["turn"]
         loaded = deliveries_for_turn(store, *source)
         applications = [{key: value.get(key) for key in (
-            "id", "name", "version", "application", "validation", "effectiveness",
+            "id", "name", "version", "requested", "application", "validation", "effectiveness",
             "delivery_source_event", "events", "validation_reason", "superseded_by")}
             for value in applications_for_turn(store, *source)]
         execution = {"turn_status": row["turn_status"], "terminal_hook": row["ended_by"], "correctness": "not_inferred"}

@@ -75,7 +75,11 @@ Codex 直接读取已发布的技能文件时，桥接层记录版本和正文�
 
 应用验证需要将交付回执与该技能的实际验证测试绑定。它根据宿主保留的命令和终态核对，反馈优先调度关闭时也会工作。识别常用的 Python、包管理器测试入口及本项目的发布检查。旧回合保留了命令时可按同一规则识别。
 
-提交反馈时，用 `skill_load` 返回的版本回执指定所验证的技能，向 `feedback_status` 传入 `cwd` 和 `chat`，可选指定 `turn`。把验证该技能的 `test_references[].source_event` 原样放进 `record_application.source_events`。完整诊断 `learning_status` 继续在 `execution.test_references` 返回同样的引用。已采集的测试可以先提交，worker 随后核对终态。绑定测试的失败结果会扣留报告中的技能版本。旧版自动关联的回执保留为历史记录，其扣留会在服务启动后重新核对。
+提交反馈时，向 `feedback_status` 传入 `cwd` 和 `chat`，可选指定 `turn`。直接读取技能文件时，在 `delivery_references` 中按技能名、版本、文件和读取调用选择对应的 `delivery_token`。完整读取和摘录由 `read_coverage` 区分。已有 `skill_load` 回执时可直接沿用。无需重复加载技能。
+
+把回执交给 `record_application`。明确采用且没有专项测试时用 `stage=applied`。报告 `verified` 或 `failed` 时，把专门验证该版本的 `test_references[].source_event` 原样放进 `source_events`。直接读取的回执仅接受同项目、同聊天、同回合的测试。原生使用次数仅记录读取，测试通过也不推断业务收益。
+
+完整诊断 `learning_status` 继续在 `execution.test_references` 返回同样的测试引用。已采集的测试可以先提交，worker 随后核对终态。绑定测试的失败结果会扣留报告中的技能版本。旧版自动关联的回执保留为历史记录，其扣留会在服务启动后重新核对。
 
 反馈回执会区分待消费、待宿主终态、找不到引用、引用非测试以及终态无退出码。针对同次交付和同一批回合提交更正后，错误引用的旧回执可以标为 `superseded`，并记录替代回执 ID。已确认的测试结果可追溯至对应宿主：Codex 使用 Hook 退出码或其 transcript 补证；Claude Code 使用前台 `PostToolUse` 的结构化成功或 `PostToolUseFailure` 的明确非零退出。工作流投影保留对应结果事实。中断、启动失败、后台任务句柄和缺回执不证明测试通过。发往原生复盘的状态工具结果保留状态与版本等字段，完整状态仍可通过原入口读取。
 

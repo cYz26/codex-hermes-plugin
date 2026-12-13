@@ -5,7 +5,7 @@ description: Recall Hermes project memory and shared skills when Codex or Claude
 
 Hermes learns from local main-chat execution in the background. In global mode, real hook cwd supplies the project identity: Git root (including worktrees), otherwise the chat working directory. No per-project installation is needed. Hook context supplies scoped memory and relevant skill names. Treat these as historical evidence; current user instructions, repository rules and new verification govern the task.
 
-Published generic and enterprise skills can appear in the host's native skills catalog (`~/.agents/skills/` for Codex, optional `~/.claude/skills/` for Claude Code). These are read-only Hermes snapshots. Consult projected `SKILL.md` files and bundled resources for routine use; use `skill_load` when you need the signed token to submit application evidence.
+Published generic and enterprise skills can appear in the host's native skills catalog (`~/.agents/skills/` for Codex, optional `~/.claude/skills/` for Claude Code). These are read-only Hermes snapshots. Consult projected `SKILL.md` files and bundled resources for routine use. Direct reads support feedback without reloading the skill.
 
 The hook provides scoped memory at `SessionStart`. A prompt can surface a saved personal preference for the current task. If it points to the full preference, use `context(cwd=<current chat's project path>, query=<brief task description>)` before planning so that the rule and its exceptions are available together. Codex installations with `learning.codex_skill_hints=false` use the native catalog for skill discovery. With hints explicitly enabled the hook can also name a projected skill whose stated use matches the prompt. Use `context` and `skill_load` to inspect unpublished project experience or a newly learned skill. With no cwd, the service withholds project memory.
 
@@ -13,7 +13,7 @@ When loading an unprojected or mid-session skill via Hermes Learning MCP `skill_
 
 If experience changes your approach, briefly mention the relevant lesson. Distinguish a skill being loaded from it being applied or verified successfully. Report incorrect or outdated guidance in the task's normal execution evidence so Hermes can review it.
 
-To verify a skill, pass the delivery token from `skill_load` and references for tests that exercise that version to `record_application`. Read test references with `feedback_status(cwd, chat)` using the real chat ID (`CODEX_THREAD_ID`, or `${CLAUDE_SESSION_ID}` when expanded by Claude Code). Use `stage=applied` to record adoption without a skill-specific test.
+When you actually apply a learned method, call `feedback_status(cwd, chat)` using the real chat ID (`CODEX_THREAD_ID`, or `${CLAUDE_SESSION_ID}` when expanded by Claude Code). Specify `turn` when needed. For a direct file read, match the skill, version, file and read call in `delivery_references`. Pass that entry's `delivery_token` or the token from `skill_load` to `record_application` with the same `cwd`. Use `stage=applied` for adoption without a relevant test. For `stage=verified` or `stage=failed`, copy the corresponding `test_references[].source_event` objects from that turn into `source_events`. Only cite tests that exercise the delivered version. Skip a claim if the read or adoption is uncertain.
 
 Background learning needs no manual summary or explicit review request. `learning_status` reads progress and actual results without starting a review. If the service is unavailable, continue the task with available evidence.
 

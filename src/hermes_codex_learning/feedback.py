@@ -1,23 +1,80 @@
 """Version-bound application claims; host tests do not establish causation."""
 from __future__ import annotations
 
+import hmac
 import json
 import time
 
+from . import read_receipts
 from .claude_hooks import EXECUTOR as CLAUDE, POST_TOOL_SUCCESS, SHELL_FAILURE_EXIT, has_test_result
 from .normalize import _execution_result
 from .store import digest, dumps
 from .workflow import MODE, action
 
+_REF_PREFIX = "native-v1."
+
+
+def _native_reference(store, row, project):
+    """Bind a copyable reference to the signed bytes AND this exact host read."""
+    event = json.loads(row["payload"])
+    response = event.get("tool_response") if isinstance(event, dict) else None
+    delivered = response.get("structuredContent") if isinstance(response, dict) else None
+    if (not isinstance(delivered, dict) or event.get("bridge_project") != project
+            or event.get("tool_name") != "native_skill_file_read"
+            or delivered.get("delivery_mode") != "native_projection"):
+        raise PermissionError("Not a projected skill delivery for this project")
+    token = delivered.get("delivery_token")
+    signed = read_receipts.verify(store.root, token, project)
+    if any(delivered.get(k) != signed[k] for k in ("name", "version", "file_path")):
+        raise PermissionError("Projected skill metadata does not match the signed read")
+    source = [event.get(k) for k in ("session_id", "turn_id", "tool_use_id")]
+    if not all(isinstance(v, str) and v for v in source):
+        raise PermissionError("Missing native skill delivery event identity")
+    # Sign the existing immutable outbox event, excluding its mutable processing state.
+    payload = dumps([_REF_PREFIX, row["id"], event]).encode()
+    tag = hmac.digest(read_receipts.key(store.root), payload, "sha256")[:16].hex()
+    info = {**signed, "source_event": source, "read_coverage": delivered.get("read_coverage")}
+    return _REF_PREFIX + row["id"] + "." + tag, token, info
+
+
+def _delivery_references(store, project, chat, turn):
+    """Only the scoped feedback endpoint exposes references, including reads awaiting worker ingestion."""
+    refs = []
+    for row in store.db.execute("""
+        SELECT id,payload FROM delivery_events WHERE json_extract(payload,'$.bridge_project')=?
+        AND json_extract(payload,'$.session_id')=? AND json_extract(payload,'$.turn_id')=?
+        AND json_extract(payload,'$.tool_name')='native_skill_file_read' ORDER BY rowid DESC LIMIT 100
+    """, (project, chat, turn)):
+        try:
+            ref, _, info = _native_reference(store, row, project)
+        except (KeyError, TypeError, ValueError, OSError):
+            # Expired or invalid outbox rows cannot authorize feedback.
+            continue
+        refs.append({"delivery_token": ref, "name": info["name"], "version": info["version"],
+                     "file_path": info["file_path"], "read_coverage": info["read_coverage"],
+                     "source_event": {"chat": chat, "turn": turn, "tool_call": info["source_event"][2]}})
+    return refs
+
+
+def _resolve_reference(store, ref, project):
+    identifier = ref[len(_REF_PREFIX):].partition(".")[0]
+    row = store.db.execute("SELECT id,payload FROM delivery_events WHERE id=?", (identifier,)).fetchone()
+    if row and ref.isascii():
+        expected, token, info = _native_reference(store, row, project)
+        if hmac.compare_digest(expected, ref):
+            return token, info
+    raise PermissionError("Invalid native skill delivery reference")
+
 
 def _delivery(store, token, project):
     issued = store.get("issued-delivery:" + token)
     if issued and issued.get("project") == project:
+        if token.startswith(read_receipts.PREFIX):
+            read_receipts.verify(store.root, token, project)
         return issued
     # The hook can have confirmed a load while the native owner is in a review.
     # The signed outbox receipt is already enough to identify the delivered bytes.
-    from .read_receipts import PREFIX, verify
-    if not token.startswith(PREFIX):
+    if not token.startswith(read_receipts.PREFIX):
         return None
     row = store.db.execute("""
         SELECT payload FROM delivery_events WHERE json_extract(payload,'$.bridge_project')=?
@@ -27,7 +84,7 @@ def _delivery(store, token, project):
     if not row:
         return None
     event = json.loads(row[0])
-    signed = verify(store.root, token, project)
+    signed = read_receipts.verify(store.root, token, project)
     delivered = event["tool_response"]["structuredContent"]
     if any(delivered.get(key) != signed[key] for key in ("name", "version")):
         return None
@@ -155,22 +212,30 @@ def status(store, project, chat, turn=None, receipt_id=None):
         """, (chat, project)).fetchone()
         turn = row[0] if row else None
     if turn is None:
-        return {"state": "awaiting_capture", "chat": chat, "test_references": [], "applications": []}
+        return {"state": "awaiting_capture", "chat": chat, "test_references": [], "delivery_references": [],
+                "applications": []}
     row = store.db.execute("""
         SELECT json_extract(payload,'$.status') FROM turns WHERE id=? AND json_extract(payload,'$.source.project')=?
     """, (digest([chat, turn]), project)).fetchone()
     applications = applications_for_turn(store, project, chat, turn, limit=5)
-    fields = ("id", "name", "version", "application", "validation", "validation_reason", "superseded_by")
+    fields = ("id", "name", "version", "requested", "application", "validation", "effectiveness",
+              "validation_reason", "superseded_by")
     return {"state": row[0] if row else "awaiting_ingestion", "chat": chat, "turn": turn,
             "test_references": test_references(store, project, chat, turn),
             "deliveries": deliveries_for_turn(store, project, chat, turn, limit=10),
+            "delivery_references": _delivery_references(store, project, chat, turn),
             "applications": [{key: item[key] for key in fields if key in item} for item in applications]}
 
 
 def record(store, token, project, stage, events):
     if not isinstance(token, str) or not token or len(token) > 4096:
         raise ValueError("Invalid skill delivery receipt")
-    issued = _delivery(store, token, project)
+    native_reference = token.startswith(_REF_PREFIX)
+    if native_reference:
+        # Canonicalize to the existing signed token so replays have one application receipt.
+        token, issued = _resolve_reference(store, token, project)
+    else:
+        issued = _delivery(store, token, project)
     if not issued:
         raise PermissionError("Application evidence requires a delivery in this project")
     if stage not in {"applied","verified","failed"} or not isinstance(events, list) or len(events) > 20:
@@ -179,6 +244,8 @@ def record(store, token, project, stage, events):
         if not isinstance(event, dict) or set(event) != {"chat","turn","tool_call"} or any(
                 not isinstance(v, str) or not v or len(v) > 256 for v in event.values()):
             raise ValueError("Use host event references, not task text")
+        if native_reference and [event["chat"], event["turn"]] != issued["source_event"][:2]:
+            raise PermissionError("Native feedback references require tests from the delivery turn")
     delivered_chat = (issued.get("source_event") or [None])[0]
     if str(delivered_chat).startswith("hermes:") and any(event["chat"] != delivered_chat for event in events):
         raise PermissionError("Native verification must use the session that received the skill")

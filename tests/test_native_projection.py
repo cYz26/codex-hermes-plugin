@@ -390,11 +390,11 @@ class NativeProjectionTests(unittest.TestCase):
 
         common = {"cwd": str(self.project), "session_id": "chat-native"}
 
-        def run_turn(turn, command, exit_code):
+        def run_turn(turn, command, exit_code, names=versions):
             def emit(event, **fields):
                 hook({**common, "turn_id": turn, "hook_event_name": event, **fields}, self.settings)
             emit("UserPromptSubmit", prompt="Read the references, then run the requested tests")
-            for name in versions:
+            for name in names:
                 skill_path = self.codex_skills / name / "SKILL.md"
                 emit("PostToolUse", tool_use_id="read-" + name, tool_name="Bash",
                      tool_input={"cmd": f"cat {skill_path}"}, tool_response={"exit_code": 0, "output": skill_path.read_text()})
@@ -412,14 +412,85 @@ class NativeProjectionTests(unittest.TestCase):
         self.assertEqual(sync_published_skills(self.settings, bridge.store)["projected_skills"], sorted(versions))
 
         targeted = run_turn("turn-2", "pytest tests/test_csv_headers.py", 1)
-        token = next(key.removeprefix("issued-delivery:") for (key,) in bridge.store.db.execute(
-            "SELECT key FROM meta WHERE key LIKE 'issued-delivery:%' AND json_extract(value,'$.name')=? "
-            "AND json_extract(value,'$.source_event[1]')=?", ("learned-csv-guard", "turn-2"),
-        ))
+        delivery = next(d for d in targeted["delivery_references"] if d["name"] == "learned-csv-guard")
+        self.assertEqual((delivery["version"], delivery["file_path"]), (version, "SKILL.md"))
+        token = delivery["delivery_token"]
+        with self.assertRaises(PermissionError):
+            bridge.rpc("record_application", {"cwd": str(self.project), "delivery_token": token,
+                       "stage": "failed", "source_events": [unrelated["test_references"][0]["source_event"]]})
         bound = bridge.rpc("record_application", {"cwd": str(self.project), "delivery_token": token,
                            "stage": "failed", "source_events": [targeted["test_references"][0]["source_event"]]})
         self.assertEqual((bound["version"], bound["validation"]), (version, "host_test_failed"))
+        self.assertEqual(len(usage_calls), 4)
         self.assertEqual(sync_published_skills(self.settings, bridge.store)["projected_skills"], ["learned-typography"])
+
+        from hermes_codex_learning.progress import summarize
+        passed = run_turn("turn-3", "pytest tests/test_typography.py", 0, ["learned-typography"])
+        read, = passed["delivery_references"]
+        claim = {"cwd": str(self.project), "delivery_token": read["delivery_token"], "stage": "verified",
+                 "source_events": [passed["test_references"][0]["source_event"]]}
+        verified = bridge.rpc("record_application", claim)
+        self.assertEqual(verified["validation"], "host_test_passed")
+        status = bridge.rpc("feedback_status", {"cwd": str(self.project), "chat": "chat-native", "turn": "turn-3"})
+        turn, = summarize(bridge.store, project=str(self.project), chat="chat-native", turn="turn-3")["turns"]
+        for receipt in [status["applications"][0], turn["recall"]["application_evidence"][0]]:
+            self.assertEqual((receipt["requested"], receipt["validation"], receipt["effectiveness"]),
+                             ("verified", "host_test_passed", "not_inferred"))
+        self.assertNotIn(read["delivery_token"], json.dumps(turn))
+
+    def test_projected_read_can_be_reported_through_mcp_before_ingestion_without_reloading(self):
+        from hermes_codex_learning import mcp
+        name = "learned-reuse"
+        version, publication = _write_artifact(self.home, name, "Normalize before sorting")
+        self.store.set("publications-v1", {name: publication})
+        sync_published_skills(self.settings, self.store)
+        bridge = Bridge(self.settings, SimpleNamespace(version=1))
+        self.addCleanup(bridge.store.close)
+        scope = {"cwd": str(self.project), "chat": "one"}
+        base = {"cwd": str(self.project), "session_id": "one", "turn_id": "two"}
+        skill = self.codex_skills / name / "SKILL.md"
+        hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "Apply the learned method"}, self.settings)
+        hook({**base, "hook_event_name": "PostToolUse", "tool_use_id": "read", "tool_name": "Bash",
+              "tool_input": {"cmd": f"cat {skill}"}, "tool_response": {"exit_code": 0, "output": skill.read_text()}},
+             self.settings)
+
+        def call(tool, **args):
+            with patch.object(mcp, "request", side_effect=lambda _, name, params: bridge.rpc(name, params)):
+                return mcp.handle({"id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+                                  self.settings)["structuredContent"]
+
+        status = call("feedback_status", **scope)
+        self.assertEqual(status["applications"], [])
+        ref, = status["delivery_references"]
+        self.assertEqual((ref["name"], ref["version"]), (name, version))
+        self.assertEqual(ref["source_event"], {"chat": "one", "turn": "two", "tool_call": "read"})
+        token = ref["delivery_token"]
+        self.assertNotIn("read-v1.", json.dumps(status))
+        self.assertLess(len(token), 128)
+        self.assertEqual(call("feedback_status", **scope, turn="other")["delivery_references"], [])
+        self.assertEqual(call("feedback_status", chat="one", cwd=str(self.other), turn="two")["delivery_references"], [])
+        params = {"cwd": str(self.project), "delivery_token": token, "stage": "applied"}
+        for change in ({"cwd": str(self.other)}, {"delivery_token": token[:-1] + ("0" if token[-1] != "0" else "1")},
+                       {"source_events": [{**ref["source_event"], "chat": "another"}]}):
+            with self.assertRaises(PermissionError):
+                call("record_application", **{**params, **change})
+        applied = call("record_application", **params)
+        self.assertEqual(applied["delivery_source_event"], ["one", "two", "read"])
+        self.assertEqual((applied["application"], applied["validation"], applied["effectiveness"]),
+                         ("self_reported", "not_supplied", "not_inferred"))
+        self.assertEqual(call("record_application", **params)["id"], applied["id"])
+        self.assertEqual(call("feedback_status", **scope, receipt_id=applied["id"])["receipt"], applied)
+        with patch("time.time", return_value=4102444800):
+            self.assertEqual(call("feedback_status", **scope)["delivery_references"], [])
+            with self.assertRaises(PermissionError):
+                call("record_application", **params)
+        with self.store.db:
+            self.store.db.execute("""UPDATE delivery_events SET payload=json_set(payload,
+                '$.tool_response.structuredContent', json('[]'))""")
+        self.assertEqual(call("feedback_status", **scope)["delivery_references"], [])
+        with self.assertRaises(PermissionError):
+            call("record_application", **params)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM application_evidence").fetchone()[0], 1)
 
     def test_plain_hook_output_confirms_full_reads_or_partial_reads_with_host_exit(self):
         from functools import partial
@@ -473,6 +544,8 @@ class NativeProjectionTests(unittest.TestCase):
         self.assertCountEqual(usage_calls, ["full", "partial"])
         feedback = bridge.rpc("feedback_status", {"cwd": str(self.project), "chat": chat, "turn": turn})
         self.assertEqual(feedback["deliveries"], [{"name": name, "version": version}] * 2)
+        self.assertCountEqual([ref["read_coverage"] for ref in feedback["delivery_references"]], ["full", "partial"])
+        self.assertEqual(len({ref["delivery_token"] for ref in feedback["delivery_references"]}), 2)
         self.assertEqual(feedback["applications"], [])
 
     def test_scoped_history_search_uses_fts5_and_enforces_workspace_isolation(self):

@@ -162,9 +162,13 @@ def main():
         while True:
             feedback = request(settings, "feedback_status", feedback_params)
             refs = feedback["test_references"]
-            if refs and refs[0]["outcome"] == "completed":
+            # Hook events and delivery confirmations drain from separate queues.
+            # The test result can become visible one ingestion cycle earlier.
+            if refs and refs[0]["outcome"] == "completed" and feedback["deliveries"]:
                 break
             if time.monotonic() >= deadline:
+                if refs and refs[0]["outcome"] == "completed":
+                    raise RuntimeError("The worker did not persist the recalled skill version")
                 raise RuntimeError("The isolated worker did not consume the actual test exit code")
             time.sleep(0.05)
         if feedback["deliveries"] != [{"name": skill_reply["name"], "version": skill_reply["version"]}]:
