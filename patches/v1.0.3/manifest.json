@@ -1,0 +1,67 @@
+{
+  "upstream": "https://github.com/NousResearch/hermes-agent.git",
+  "tag": "v1.0.3",
+  "base_commit": "0d1146454c1f98757ec420f14ab480c29dc8367e",
+  "patch_sha256": "2d789725b75d09855c0cdbf70894fb7ac198846073dce2374c61faebc62d09b9",
+  "replay_matches_working_source": true,
+  "files": {
+    "agent/background_review.py": "df9217c84eed583b84a84cc435fae22129aa2c1d5cc9e81f7a6f863377a24c61",
+    "agent/curator.py": "9fafa78e497410411885cd0ae3c48513878f22e4a0562b4ceb777c82544cdea4",
+    "agent/learning_api.py": "0ab0b488a268e14b83385c8e4c5af410337db8034bb31ef1f66aeb9c8699ccf8",
+    "agent/learning_artifacts.py": "b7d6d3a95fa4310fadb78bd45dfb58e89b08d27d651678c52f437d25f4ac51f7",
+    "agent/learning_maintenance.py": "2b9b73e51ee73091ea4b304d31127bc11a8883eb0e8f7c41d57884d5ca92b8e5",
+    "agent/learning_policy.py": "11005422e2ece73ff2fd75509f546a27bb1eb21f6ab4192ae3c9c3b0270ea346",
+    "agent/learning_results.py": "b7f72d16f0244e827b3953601a8293a7c27a1c44c17bef6f04b5647eeb0131a9",
+    "agent/learning_runtime.py": "c8a93729a2f7a3a72a7fb90db6aedc127c8fcb76a849729fa20fbd538d95f52b",
+    "agent/learning_service.py": "08b5d671da89dd8d61bc2013a1a5304d103f59a4a18ad521dab05d358a489d74",
+    "agent/prompt_builder.py": "6d1628e21b0ad86aaa1b629f6c7f4772d3b3745e0561fa2d789c29ffae883e3e",
+    "agent/shared_learning_scope.py": "a32bec9c430528132c29d03684218c7ffbe26120887607076e9eb3f0bb49fd06",
+    "approval/write_approval.py": "93b1b22af9b50061d056ce8cde5dd33aa5ede05e40dc664d9374882a970fa0d6",
+    "hermes_cli/plugin_isolation.py": "2af6b5356519d5d1da4d637ef94285ed94105885f0c24d6c8a2c834af071cb27",
+    "hermes_cli/plugins_capability_ctx.py": "0fc7ddbe61f01542191bc534da757e2f04908db1e58eb2626ca1df71d4eeb2ed",
+    "tests/agent/test_learning_cloud_contracts.py": "666b7e48bcef66318a10723d32a0efbc889344eeb09b7bf6f974b7f0a990c7bd",
+    "tests/agent/test_learning_lifecycle.py": "199218365b9662ed7f40da583f51d94a86e7151aebe7d69c9373104ffe61d293",
+    "tests/agent/test_learning_native_loop.py": "74ea8ad6441cb61a1f21b7b54296986547ea2fecfb1148ded30179d31e8f0dc0",
+    "tests/agent/test_learning_service.py": "cc0f133d9cece322da9f242245f89a235db329ae731724cd99dc22740c2114e6",
+    "tests/hermes_cli/test_learning_profile_auth.py": "fc9af1e77755047303d0805f7c6ef751e529740a4226cfbc712618b34995ce6e",
+    "tests/hermes_cli/test_plugin_learning_api.py": "9a04aee873b35384e9bd7ee3e7b6073c14af195767f099db3b936bdd2202aed0",
+    "tools/calls.py": "2f26be8020dd808be700fd60230a5b532f377b321560a0d75fe689b0fb3bdaa9",
+    "tools/memory_tool.py": "24d03abab8a9922aac442eec26bdaefbb72c758ca4b0366e4c0f45792a38049f",
+    "tools/memory_tool_store.py": "312a26d766bf4961bac69c368b3bcd599de1e1777ae5aea3867fc22dc53f8c93",
+    "tools/skill_manager_tool.py": "90f5f2a15b012ecd0d88ea05cdea8f45b50f41319dc25da1ff4606b42b733b2a",
+    "tools/skills_tool.py": "a73d29c8f38cf874853e524c49236e9921a99f7b36afeabd8458d74dac16e675"
+  },
+  "previous_custom_inputs": [],
+  "source_committed": false,
+  "patch_file": "native-learning-api-v1.patch",
+  "mechanism_review": {
+    "classification": "compatible",
+    "reason": "Learning API v1 mechanisms (background review triggers/execution, Curator, idle schedule, memory/skill tools, plugin capability/isolation, and persistence assembly) and the resolve_source_target-v1 native updater contract remain compatible in v1.0.3. Native updater files, SQLite schema DDL, Curator, and memory tool modules are unchanged. Upstream changes across the seven touched learning-surface files are additive or import-path refactors (voice-turn review_reasoning and static-prompt memo parity in background_review.py, tools.builtin.files.* module moves in write_approval.py/calls.py/skill_manager_tool.py/prompt_builder.py, CallRef.task_id and edit approval task key in calls.py, in_process_provider_refusal in plugin_isolation.py, symlink target-path locking in skill_manager_tool.py, and per-root _SKILLS_CACHE in skills_tool.py). The v1.0.0 Learning API v1 patch replays cleanly with zero conflicts and all 31 native contract test files (557 tests) pass in isolation. All six injected Learning API contract tests retain their exact hashes.",
+    "from_commit": "2e0157dd930767521e3f9ed1a7f61a7b59a0576d",
+    "to_commit": "0d1146454c1f98757ec420f14ab480c29dc8367e",
+    "source_tree": "5d4957ed7c6839f9052fd0d8c6843b717f6513cf"
+  },
+  "additional_native_tests": [
+    "tests/agent/test_learning_cloud_contracts.py",
+    "tests/agent/test_learning_lifecycle.py",
+    "tests/tools/test_skill_background_review_scan.py",
+    "tests/agent/test_idle_compaction_reference.py",
+    "tests/agent/test_memory_provider_egress.py",
+    "tests/agent/test_skills_index_format.py",
+    "tests/gateway/test_background_idle_compaction.py",
+    "tests/hermes_cli/test_plugin_home_moved.py",
+    "tests/agent/test_review_signals.py",
+    "tests/agent/test_skills_index_delta.py",
+    "tests/agent/test_bot_profile_prompt_isolation.py",
+    "tests/agent/test_prompt_builder.py"
+  ],
+  "native_updater": {
+    "protocol": "resolve_source_target-v1",
+    "files": {
+      "hermes_cli/source_releases.py": "a05efdcb90c67759a985fcac555f250ee6cb620afb655d984431ae3cc1b2aecd",
+      "hermes_cli/update_cmd.py": "dfb08b5f4efceeeca530b9d84f2914955eff9bd55e9a5d868e40d77bbaa5377a",
+      "hermes_cli/update_lock.py": "8ec29ed6627cd3781ad3e987b16e49c39c8fd4be7893c08a43b1081d0b065302"
+    }
+  },
+  "shared_learning_protocol": 0
+}
