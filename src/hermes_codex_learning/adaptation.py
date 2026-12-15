@@ -159,6 +159,19 @@ def verify_updater_contract(source: Path, commit: str, recipe: dict) -> None:
             raise UpdateError("Native updater contract hash differs from the official Git object")
 
 
+def maintenance_cli(settings) -> str:
+    """Use the configured host CLI even when launchd has only the system PATH."""
+    configured = settings.codex_monitor_cli
+    if configured is not None:
+        if configured.is_file() and os.access(configured, os.X_OK):
+            return str(configured)
+        raise UpdateError("hook.codex_monitor_cli is missing or not executable")
+    executable = shutil.which("codex")
+    if not executable:
+        raise UpdateError("Codex CLI unavailable; set hook.codex_monitor_cli to its absolute path")
+    return executable
+
+
 class Adapter:
     def __init__(self, updater):
         self.updater = updater
@@ -204,10 +217,7 @@ class Adapter:
                     "diff_sha256": file_hash(folder / "upstream.diff"), "complete": True})
         return source
 
-    def invoke(self, workspace: Path, folder: Path, tag: str, commit: str, source: Path) -> dict:
-        executable = shutil.which("codex")
-        if executable is None:
-            raise UpdateError("The configured Codex CLI is unavailable")
+    def invoke(self, workspace: Path, folder: Path, tag: str, commit: str, source: Path, *, executable: str) -> dict:
         schema = {"type": "object", "additionalProperties": False,
                   "properties": {"classification": {"type": "string", "enum": ["compatible", "plan_required", "failed"]},
                                  "reason": {"type": "string"}}, "required": ["classification", "reason"]}
@@ -290,6 +300,15 @@ verification must pass. Existing failed verification details are in {folder / 'v
                 atomic_json(record_path, previous)
             if previous and not retry and previous.get("state") in {"verified", "plan_required", "adaptation_failed", "unknown"}:
                 return previous
+            # A missing host CLI is reversible. Don't consume an attempt or
+            # cache a terminal job before downloading and verifying sources.
+            try:
+                executable = maintenance_cli(updater.settings)
+            except UpdateError as exc:
+                status = {"tag": tag, "controller": fingerprint, "state": "cli_unavailable",
+                          "attempts": 0, "error": str(exc), "id": identity, "finished_at": time.time()}
+                atomic_json(self.directory / "status.json", status)
+                return status
             if retry:
                 # Preserve previous attempts rather than erasing an indeterminate result.
                 atomic_json(folder / f"previous-{time.time_ns()}.json", previous)
@@ -312,7 +331,7 @@ verification must pass. Existing failed verification details are in {folder / 'v
                 for attempt in range(1, 3):
                     record["attempts"] = attempt
                     atomic_json(record_path, record)
-                    outcome = self.invoke(workspace, folder, tag, commit, source)
+                    outcome = self.invoke(workspace, folder, tag, commit, source, executable=executable)
                     if outcome["classification"] == "plan_required":
                         record.update(state="plan_required", reason=outcome["reason"])
                         break

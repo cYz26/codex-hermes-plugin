@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from hermes_codex_learning import supervisor
 from hermes_codex_learning.config import Settings
 from hermes_codex_learning.store import atomic_json, digest
 from hermes_codex_learning.updates import (UpdateError, Updater, assess_changes, catalog, exclusive,
@@ -380,6 +381,39 @@ class ActivationTests(unittest.TestCase):
         self.verification.stop()
         self.current.stop()
         self.temp.cleanup()
+
+    def test_snapshot_and_restore_isolate_in_place_writes_with_and_without_cloning(self):
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                source = self.home / "memories/MEMORY.md"
+                saved = self.root / f"backup-{fallback}"
+                source.write_text("before")
+                with patch.object(supervisor, "_clone_file",
+                                  wraps=(lambda *_: False) if fallback else supervisor._clone_file) as clone:
+                    snapshot(self.updater.settings, saved)
+                    backup = saved / "memories/MEMORY.md"
+                    self.assertFalse(backup.samefile(source))
+                    source.write_text("after")
+                    self.assertEqual(backup.read_text(), "before")
+                    restore(self.updater.settings, saved)
+                    self.assertEqual(source.read_text(), "before")
+                    source.write_text("changed")
+                    self.assertEqual(backup.read_text(), "before")
+                    self.assertGreaterEqual(clone.call_count, 2)
+
+    def test_snapshot_drops_only_its_unfinished_copy_when_out_of_space(self):
+        target = self.root / "new"
+        with patch.object(supervisor, "_clone_file", return_value=False), \
+                patch.object(supervisor.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(UpdateError, "Insufficient space"):
+                snapshot(self.updater.settings, target)
+            self.assertFalse(target.exists())
+            target.mkdir()
+            (target / "keep").write_text("old")
+            with self.assertRaises(FileExistsError):
+                snapshot(self.updater.settings, target)
+        self.assertEqual((target / "keep").read_text(), "old")
+        self.assertEqual((self.home / "memories/MEMORY.md").read_text(), "existing learning")
 
     def test_success_commits_before_resume_and_keeps_existing_learning(self):
         worker = FakeWorker(self.home)

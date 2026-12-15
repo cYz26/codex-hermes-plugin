@@ -78,3 +78,47 @@ def source(store):
     if store.get("turn-facts-ready"):
         return "turn_facts"
     return "(SELECT " + _projection("") + " FROM turns)"
+
+
+def retry_candidates(db, now, *, limit=8):
+    """Check large event bodies in retry order until the batch is full."""
+    # A single WHERE ... EXISTS ... ORDER BY ... LIMIT scans the events of
+    # every due turn before sorting. Keep this cursor on metadata only and
+    # exhaust selection before the caller writes any observation or backoff.
+    ordered = db.execute("""
+        SELECT t.id, t.chat, t.turn, t.observed, t.pending_exit,
+               EXISTS (SELECT 1 FROM meta WHERE key='background-observation:'||t.id
+                       AND value<>'null') AS prepared,
+               t.status IN ('completed','interrupted') AND t.has_user AS direct,
+               COALESCE(t.executor,'Codex App') IN ('Codex App','Codex CLI') AS codex
+        FROM turn_facts t
+        LEFT JOIN meta m ON m.key='input-retry:'||t.id
+        WHERE t.status IN ('completed','interrupted','incomplete')
+          AND COALESCE(json_extract(m.value,'$.retry_at'),0)<=?
+          AND NOT EXISTS (SELECT 1 FROM meta WHERE key='withheld-turn:'||t.id AND value<>'null')
+          AND NOT EXISTS (SELECT 1 FROM meta WHERE key='excluded-chat:'||t.chat AND value<>'null')
+        ORDER BY COALESCE(json_extract(m.value,'$.last_attempt'),0),t.activity,t.id
+    """, (now,))
+    selected = []
+    for row in ordered:
+        if not (row["prepared"] or row["pending_exit"]):
+            if row["observed"] or not (row["direct"] or row["codex"]):
+                continue
+            if not db.execute("""
+                SELECT 1 FROM events
+                WHERE json_extract(payload,'$.session_id')=:chat
+                  AND json_extract(payload,'$.turn_id')=:turn
+                  AND json_extract(payload,'$.hook_event_name') IN ('Stop','Interrupt','CodexTranscriptComplete')
+                  AND (:direct OR EXISTS (SELECT 1 FROM meta WHERE key IN (
+                         'delegated-input:'||:chat, 'delegated-turn-input:'||:chat||':'||:turn))
+                       OR EXISTS (SELECT 1 FROM events e
+                                  WHERE json_extract(e.payload,'$.session_id')=:chat
+                                    AND json_extract(e.payload,'$.turn_id')=:turn
+                                    AND json_extract(e.payload,'$.transcript_path') IS NOT NULL))
+                LIMIT 1
+            """, {"chat": row["chat"], "turn": row["turn"], "direct": row["direct"]}).fetchone():
+                continue
+        selected.append(row["id"])
+        if len(selected) == limit:
+            break
+    return selected

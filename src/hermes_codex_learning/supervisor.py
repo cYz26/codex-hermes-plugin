@@ -1,13 +1,17 @@
 """A stdlib owner survives Hermes interpreter switches and startup failures."""
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from functools import cache
 from pathlib import Path
 
 from .config import Settings
@@ -30,19 +34,75 @@ DERIVED_KEYS = ("knowledge-index-v1", "publications-v1", "publication-decisions"
                "artifact-retired-at")
 
 
+@cache
+def _clone_function():
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+    except ImportError:
+        return None
+
+    clone = getattr(ctypes.CDLL(None, use_errno=True), "clonefile", None)
+    if clone is not None:
+        clone.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32)
+    return clone
+
+
+def _clone_file(source, target) -> bool:
+    """Make an independent copy-on-write file on macOS when supported."""
+    clone = _clone_function()
+    if clone is None:
+        return False
+    import ctypes
+
+    if clone(os.fsencode(source), os.fsencode(target), 1) == 0:  # CLONE_NOFOLLOW
+        return True
+    error = ctypes.get_errno()
+    if error in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+        return False
+    if error == errno.ENOSPC:
+        raise UpdateError(f"Insufficient space to clone {Path(source).name}")
+    raise OSError(error, os.strerror(error), str(target))
+
+
+def _copy_file(source, target):
+    # Hard links would let in-place database writes modify the backup.
+    info = os.stat(source, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise UpdateError(f"Expected a regular learning file: {Path(source).name}")
+    if _clone_file(source, target):
+        return target
+    size = info.st_size
+    free = shutil.disk_usage(Path(target).parent).free
+    if size > free:
+        raise UpdateError(f"Insufficient space to copy {Path(source).name}: {size} bytes needed, {free} free")
+    return shutil.copy2(source, target)
+
+
 def copy_entry(source: Path, target: Path):
     if source.is_symlink():
         raise UpdateError(f"Learning data must not be a symlink: {source.name}")
     if source.is_dir():
         # A symlink inside a skill is preserved without following it outside home.
-        shutil.copytree(source, target, symlinks=True,
+        shutil.copytree(source, target, symlinks=True, copy_function=_copy_file,
                         ignore=shutil.ignore_patterns("owner.lock", "*.sock"))
     elif source.is_file():
-        shutil.copy2(source, target)
+        _copy_file(source, target)
 
 
 def snapshot(settings: Settings, destination: Path):
     destination.mkdir(parents=True, mode=0o700)
+    try:
+        _write_snapshot(settings, destination)
+    except BaseException:
+        # This attempt owns the freshly created directory. No transaction
+        # can reference it before the completion marker has been written.
+        shutil.rmtree(destination)
+        raise
+
+
+def _write_snapshot(settings: Settings, destination: Path):
     with exclusive(settings.state / "owner.lock"), exclusive(settings.home / "learning/owner.lock"):
         for name in DATA_PATHS:
             path = settings.home / name

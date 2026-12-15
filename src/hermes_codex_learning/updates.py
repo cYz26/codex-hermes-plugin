@@ -752,6 +752,7 @@ class Updater:
             "mechanism_review_required": "Hermes 新版学习机制尚待核对；已保留当前版本，需要先确认流程兼容性。",
             "adaptation_required": "发现 Hermes 新版；缺少已验证的适配方案，继续使用当前版本。",
             "waiting_for_official": "已发现兼容的 Hermes 新版，学习服务将在官方安装升级后验证并跟进。",
+            "cli_unavailable": "Hermes 自动适配找不到可执行的 Codex CLI。请检查 hook.codex_monitor_cli，下次检查时会重试。",
             "adaptation_failed": "Hermes 自动适配未通过验证；已保留当前运行版本，详细原因见更新状态。",
             "unknown": "Hermes 适配作业被中断；请先检查持久记录，未自动重跑。",
             "failed": "Hermes 候选版本未通过验证，当前学习运行时保持运行。",

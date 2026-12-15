@@ -46,6 +46,7 @@ class Bridge:
         self.ready = threading.Event()
         self.resume = threading.Event()
         self.last_ingest_chat = None
+        self._input_retries_left = 0
         self.publication_lock = threading.Lock()
         self.publication_guardian = PublicationGuardian()
         from .publication_discussion import DiscussionResponder
@@ -332,69 +333,65 @@ class Bridge:
 
     def retry_completed_inputs(self) -> None:
         now = time.time()
-        if now - self.store.get("last_input_retry", 0) < 30:
+        if now - self.store.get("last_input_retry", 0) >= 30:
+            self.store.set("last_input_retry", now)
+            self._input_retries_left = 8
+        if not self._input_retries_left or self.drain.is_set() or self.stop.is_set():
             return
-        self.store.set("last_input_retry", now)
+        limit, self._input_retries_left = self._input_retries_left, 0
         if not self.store.get("turn-facts-ready"):
             turn_index.backfill(self.store.db)
-        rows = self.store.db.execute("""
-            SELECT t.id FROM turn_facts t
-            LEFT JOIN meta m ON m.key='input-retry:'||t.id
-            WHERE t.status IN ('completed','interrupted','incomplete')
-              AND COALESCE(json_extract(m.value,'$.retry_at'),0)<=?
-              AND NOT EXISTS (SELECT 1 FROM meta WHERE key='withheld-turn:'||t.id AND value<>'null')
-              AND NOT EXISTS (SELECT 1 FROM meta WHERE key='excluded-chat:'||t.chat AND value<>'null')
-              AND (
-                EXISTS (SELECT 1 FROM meta WHERE key='background-observation:'||t.id AND value<>'null')
-                OR t.pending_exit
-                OR (t.observed=0
-                    AND EXISTS (SELECT 1 FROM events e
-                                WHERE json_extract(e.payload,'$.session_id')=t.chat
-                                  AND json_extract(e.payload,'$.turn_id')=t.turn
-                                  AND json_extract(e.payload,'$.hook_event_name') IN ('Stop','Interrupt','CodexTranscriptComplete'))
-                    AND ((t.status IN ('completed','interrupted')
-                          AND t.has_user)
-                         OR (COALESCE(t.executor,'Codex App') IN ('Codex App','Codex CLI')
-                             AND (EXISTS (SELECT 1 FROM events e
-                                          WHERE json_extract(e.payload,'$.session_id')=t.chat
-                                            AND json_extract(e.payload,'$.turn_id')=t.turn
-                                            AND json_extract(e.payload,'$.transcript_path') IS NOT NULL)
-                                  OR EXISTS (SELECT 1 FROM meta d WHERE d.key IN (
-                                      'delegated-input:'||t.chat,
-                                      'delegated-turn-input:'||t.chat||':'||t.turn)))))
-                )
-              )
-            ORDER BY COALESCE(json_extract(m.value,'$.last_attempt'),0),t.activity,t.id LIMIT 8
-        """, (now,)).fetchall()
-        for candidate in rows:
-            row = self.store.db.execute("SELECT id,payload,observed_revision FROM turns WHERE id=?",
-                                        (candidate["id"],)).fetchone()
-            data = json.loads(row["payload"])
-            prepared = self.store.get("background-observation:" + row["id"])
-            event = self.store.db.execute("SELECT id FROM events WHERE json_extract(payload,'$.session_id')=? "
-                                          "AND json_extract(payload,'$.turn_id')=? "
-                                          "AND json_extract(payload,'$.hook_event_name') IN ('Stop','Interrupt','CodexTranscriptComplete') "
-                                          "ORDER BY created DESC LIMIT 1", (data["source"]["chat"], data["source"]["turn"])).fetchone()
-            if prepared:
-                self.observe_turn(prepared["turn"], prepared["event"])
-            elif row["observed_revision"] is not None:
-                pending_events = {state["pending_exit_event"] for tool in data["tools"].values()
-                                  if (state := tool.get("background_session")) and state.get("pending_exit_event")}
-                for pending_event in sorted(pending_events)[:8]:
-                    self.observe_turn(data, pending_event)
-                    updated = self.store.db.execute("SELECT payload FROM turns WHERE id=?", (row["id"],)).fetchone()
-                    data = json.loads(updated["payload"])
-            elif event:
-                self.observe_turn(data, event["id"], retrying_input=True)
-            current = self.store.db.execute("SELECT observed,pending_exit FROM turn_facts WHERE id=?",
-                                            (row["id"],)).fetchone()
-            waiting_exit = current["pending_exit"]
-            observed = current["observed"] and not waiting_exit
-            previous = self.store.get("input-retry:"+row["id"],{}) or {}
-            attempts = previous.get("attempts",0)+1
-            self.store.set("input-retry:"+row["id"],None if observed else {"last_attempt":now,"attempts":attempts,
-                "retry_at":now+min(900,30*2**min(attempts-1,5)),"reason":"background_exit_evidence_pending" if waiting_exit else
-                    self.store.get("turn-admission:"+row["id"],{}).get("reason","terminal_input_unavailable")})
+        # A single historical turn can exceed 100 MiB. Give ingestion another
+        # pass before starting a second expensive retry. Keep only the unused
+        # budget, so resumed work rechecks eligibility and any new exclusions.
+        started = time.monotonic()
+        keys = turn_index.retry_candidates(self.store.db, now, limit=limit)
+        for index, key in enumerate(keys):
+            if self.drain.is_set() or self.stop.is_set():
+                return
+            if index and (time.monotonic() - started >= 1 or
+                          self.store.db.execute("SELECT 1 FROM events WHERE delivered IS NULL LIMIT 1").fetchone()):
+                self._input_retries_left = len(keys) - index
+                return
+            self._retry_input(key)
+            current = self.store.db.execute("SELECT observed,pending_exit FROM turn_facts WHERE id=?", (key,)).fetchone()
+            if current["observed"] and not current["pending_exit"]:
+                self.store.set("input-retry:" + key, None)
+                continue
+            previous = self.store.get("input-retry:" + key) or {}
+            attempts = previous.get("attempts", 0) + 1
+            reason = ("background_exit_evidence_pending" if current["pending_exit"] else
+                      self.store.get("turn-admission:" + key, {}).get("reason", "terminal_input_unavailable"))
+            self.store.set("input-retry:" + key, {"last_attempt": now, "attempts": attempts,
+                "retry_at": now + min(900, 30 * 2 ** min(attempts - 1, 5)), "reason": reason})
+
+    def _retry_input(self, key: str) -> None:
+        prepared = self.store.get("background-observation:" + key)
+        if prepared:
+            self.observe_turn(prepared["turn"], prepared["event"])
+            return
+        def load_turn():
+            payload, observed = self.store.db.execute("SELECT payload,observed_revision FROM turns WHERE id=?",
+                                                      (key,)).fetchone()
+            return json.loads(payload), observed
+
+        data, observed = load_turn()
+        if observed is not None:
+            pending_events = {state["pending_exit_event"] for tool in data["tools"].values()
+                              if (state := tool.get("background_session")) and state.get("pending_exit_event")}
+            for index, pending_event in enumerate(sorted(pending_events)[:8]):
+                if index:
+                    data, _ = load_turn()
+                self.observe_turn(data, pending_event)
+            return
+        event = self.store.db.execute("""
+            SELECT id FROM events WHERE json_extract(payload,'$.session_id')=?
+              AND json_extract(payload,'$.turn_id')=?
+              AND json_extract(payload,'$.hook_event_name') IN ('Stop','Interrupt','CodexTranscriptComplete')
+            ORDER BY created DESC LIMIT 1
+        """, (data["source"]["chat"], data["source"]["turn"])).fetchone()
+        if event:
+            self.observe_turn(data, event["id"], retrying_input=True)
 
     def usage(self, payload: dict) -> None:
         tool_name = payload.get("tool_name", "")

@@ -1,11 +1,12 @@
 import json
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
 from dataclasses import replace
 from pathlib import Path
 
-from hermes_codex_learning.adaptation import Adapter, validate_recipe, validate_workspace
+from hermes_codex_learning.adaptation import Adapter, maintenance_cli, validate_recipe, validate_workspace
 from hermes_codex_learning.config import Settings
 from hermes_codex_learning.store import atomic_json
 from hermes_codex_learning.updates import UpdateError, Updater, file_hash
@@ -55,10 +56,48 @@ class AdaptationGuardTests(unittest.TestCase):
         home.mkdir()
         return Updater(Settings(home, self.root, self.root / "source", Path("/usr/bin/python3")), root=root)
 
+    def test_configured_cli_survives_minimal_path_and_recovers_after_repair(self):
+        updater = self.updater()
+        cli = self.root / "host app" / "codex"
+        cli.parent.mkdir()
+        updater.settings = replace(updater.settings, codex_monitor_cli=cli)
+        adapter = Adapter(updater)
+        with patch.dict(os.environ, {"PATH": "/usr/bin:/bin", "HERMES_HOME": "private"}), \
+                patch("hermes_codex_learning.adaptation.official_commit", return_value="b" * 40) as commit, \
+                patch.object(updater, "current", return_value="v0.23.0"), \
+                patch.object(updater, "recipes", return_value={"v0.23.0": {"base_commit": "a" * 40}}), \
+                patch.object(adapter, "sources", return_value=self.root / "source") as sources:
+            self.assertEqual(adapter.run(self.tag)["state"], "cli_unavailable")
+            cli.write_text("""#!/bin/sh
+set -e
+test "$1" = exec
+test "$HERMES_LEARNING_MAINTENANCE" = 1
+test -z "$HERMES_HOME"
+test "$5" = --output-last-message
+echo '{"classification":"plan_required","reason":"fixture"}' > "$6"
+""")
+            cli.chmod(0o600)
+            with patch("hermes_codex_learning.adaptation.shutil.which", return_value="/unrelated/codex"):
+                self.assertEqual(adapter.run(self.tag)["state"], "cli_unavailable")
+            commit.assert_not_called()
+            sources.assert_not_called()
+            cli.chmod(0o700)
+            result = adapter.run(self.tag)
+        self.assertEqual((result["state"], result["attempts"]), ("plan_required", 1))
+
+    def test_cli_path_lookup_is_only_used_when_unconfigured(self):
+        settings = self.updater().settings
+        with patch("hermes_codex_learning.adaptation.shutil.which", return_value="/bin/codex"):
+            self.assertEqual(maintenance_cli(settings), "/bin/codex")
+        with patch("hermes_codex_learning.adaptation.shutil.which", return_value=None):
+            with self.assertRaisesRegex(UpdateError, "hook.codex_monitor_cli"):
+                maintenance_cli(settings)
+
     def test_redesign_stops_before_any_verification_or_activation(self):
         updater = self.updater()
         adapter = Adapter(updater)
-        with patch("hermes_codex_learning.adaptation.official_commit", return_value="b" * 40), \
+        with patch("hermes_codex_learning.adaptation.maintenance_cli", return_value="codex"), \
+             patch("hermes_codex_learning.adaptation.official_commit", return_value="b" * 40), \
              patch.object(updater, "current", return_value="v0.23.0"), \
              patch.object(updater, "recipes", return_value={"v0.23.0": {"base_commit": "a" * 40}}), \
              patch.object(adapter, "sources", return_value=self.root / "source"), \
@@ -74,7 +113,8 @@ class AdaptationGuardTests(unittest.TestCase):
     def test_independent_verification_failures_stop_after_two_attempts(self):
         updater = self.updater()
         adapter = Adapter(updater)
-        with patch("hermes_codex_learning.adaptation.official_commit", return_value="b" * 40), \
+        with patch("hermes_codex_learning.adaptation.maintenance_cli", return_value="codex"), \
+             patch("hermes_codex_learning.adaptation.official_commit", return_value="b" * 40), \
              patch.object(updater, "current", return_value="v0.23.0"), \
              patch.object(updater, "recipes", return_value={"v0.23.0": {"base_commit": "a" * 40}}), \
              patch.object(adapter, "sources", return_value=self.root / "source"), \

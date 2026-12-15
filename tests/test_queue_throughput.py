@@ -38,6 +38,84 @@ class ConsumptionTests(unittest.TestCase):
                 self.event(kind, tool_use_id=str(i), tool_name="Bash", tool_input={"command": "echo hello"},
                            tool_response={"output": "x" * 512, "exit_code": i % 2})
 
+    def retry_turn(self, key, activity=1, *, observed=False, executor=None, **fields):
+        body = {"source": {"chat": key, "turn": "t", "executor": executor}, "user": "request",
+                "status": "completed", "tools": {}, "coverage": [], **fields}
+        with self.db:
+            self.db.execute("INSERT INTO turns(id,payload,revision,activity,observed_revision) VALUES (?,?,'r',?,?)",
+                            (key, dumps(body), activity, "r" if observed else None))
+
+    def test_retry_limit_counts_only_eligible_turns_and_stops_reading_events(self):
+        for i in range(12):
+            self.retry_turn(f"no-terminal-{i}", 0)
+        for key in ("withheld", "excluded", "cooling", "seen", "running"):
+            self.retry_turn(key, 0, observed=key == "seen", status="active" if key == "running" else "completed")
+            self.event("Stop", key)
+        self.store.set("withheld-turn:withheld", True)
+        self.store.set("excluded-chat:excluded", True)
+        self.store.set("input-retry:cooling", {"retry_at": 101})
+        for key in ("h", "g", "f", "e", "d", "c", "b", "a", "later"):
+            self.retry_turn(key, 2 if key == "a" else 1)
+            self.event("Stop", key)
+        self.store.set("input-retry:later", {"last_attempt": 1})
+        statements = []
+        self.db.set_trace_callback(statements.append)
+        try:
+            self.assertEqual(turn_index.retry_candidates(self.db, 100), list("bcdefgha"))
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertFalse(any("FROM turns " in sql or "'later'" in sql for sql in statements))
+        self.assertEqual(turn_index.retry_candidates(self.db, 101)[0], "cooling")
+
+    def test_retry_eligibility_preserves_background_and_host_evidence_rules(self):
+        self.retry_turn("prepared", observed=True)
+        self.store.set("background-observation:prepared", {"turn": {}, "event": "e"})
+        self.retry_turn("exit", observed=True, coverage=["background_exit_pending"],
+                        tools={"proc": {"background_session": {"pending_exit_event": "exit-id"}}})
+        self.retry_turn("direct", executor="Claude Code", status="interrupted")
+        self.event("Interrupt", "direct")
+        for key in ("transcript", "delegated", "missing", "claude", "foreign"):
+            self.retry_turn(key, user="", status="incomplete", executor="Claude Code" if key == "claude" else None)
+            self.event("CodexTranscriptComplete", key)
+        for key in ("transcript", "claude"):
+            self.event("PreToolUse", key, transcript_path="/fixture")
+        self.event("PreToolUse", "foreign", turn="other", transcript_path="/fixture")
+        self.store.set("delegated-turn-input:delegated:t", True)
+        self.assertEqual(turn_index.retry_candidates(self.db, 100),
+                         ["delegated", "direct", "exit", "prepared", "transcript"])
+        self.store.set("delegated-input:missing", True)
+        self.assertIn("missing", turn_index.retry_candidates(self.db, 100))
+        with patch.object(self.bridge, "observe_turn") as observe:
+            self.bridge._retry_input("prepared")
+            observe.assert_called_once_with({}, "e")
+
+    def test_slow_retries_yield_to_capture_and_resume_within_the_original_budget(self):
+        for key in "abcdefghi":
+            self.retry_turn(key)
+            self.event("Stop", key)
+        with self.db:
+            self.db.execute("UPDATE events SET delivered=created")
+        calls = []
+
+        def retry(key):
+            calls.append(key)
+            if key == "a":
+                self.event("UserPromptSubmit", "live", prompt="arrived during recovery")
+
+        with patch.object(self.bridge, "_retry_input", side_effect=retry):
+            self.bridge.retry_completed_inputs()
+            self.assertEqual(calls, ["a"])
+            self.assertEqual(self.bridge.ingest(), 1)
+            self.store.set("withheld-turn:b", True)
+            with patch("hermes_codex_learning.daemon.time.monotonic", side_effect=[10, 11.5]):
+                self.bridge.retry_completed_inputs()
+            self.assertEqual(calls, ["a", "c"])
+            self.bridge.retry_completed_inputs()
+            self.bridge.retry_completed_inputs()
+        self.assertEqual(calls, list("acdefghi"))
+        self.assertIsNone(self.store.get("input-retry:b"))
+        self.assertEqual(self.store.get("input-retry:a")["attempts"], 1)
+
     def test_batch_equal_to_single_fold_with_poll_and_terminal_boundary(self):
         self.event("UserPromptSubmit", prompt="Verify output")
         self.tools(24)
