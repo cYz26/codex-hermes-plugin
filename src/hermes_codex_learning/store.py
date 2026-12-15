@@ -66,6 +66,26 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (
               id TEXT PRIMARY KEY, source_key TEXT UNIQUE, payload TEXT NOT NULL,
               created REAL NOT NULL, delivered REAL, error TEXT);
+            -- Only index new captures. An upgrade must not scan the retained
+            -- journal under a write lock. Older hook clients fire this too.
+            CREATE TABLE IF NOT EXISTS event_routes (
+              position INTEGER PRIMARY KEY, chat TEXT, needs_context INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS event_route_insert AFTER INSERT ON events BEGIN
+              INSERT OR REPLACE INTO event_routes
+              SELECT rowid, json_extract(payload,'$.session_id'),
+                     CASE WHEN json_extract(payload,'$.hook_event_name')='UserPromptSubmit'
+                            OR (json_extract(payload,'$.hook_event_name')='PostToolUse'
+                            AND json_extract(payload,'$.tool_name') IN
+                                ('mcp__codex_app__create_thread','mcp__codex_app__read_thread'))
+                          THEN 1 ELSE 0 END
+              FROM events WHERE rowid=NEW.rowid;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_route_delete AFTER DELETE ON events BEGIN
+              DELETE FROM event_routes WHERE position=OLD.rowid;
+            END;
+            CREATE TRIGGER IF NOT EXISTS event_route_change AFTER UPDATE OF payload ON events BEGIN
+              DELETE FROM event_routes WHERE position=OLD.rowid;
+            END;
             CREATE TABLE IF NOT EXISTS turns (
               id TEXT PRIMARY KEY, payload TEXT NOT NULL, revision TEXT NOT NULL,
               observed_revision TEXT, stopped REAL, activity REAL NOT NULL);
@@ -129,14 +149,6 @@ class Store:
             CREATE INDEX IF NOT EXISTS notices_created ON notices(created);
             CREATE INDEX IF NOT EXISTS turns_recovery ON turns(observed_revision,activity);
             CREATE INDEX IF NOT EXISTS latest_turns_activity ON latest_turns(activity);
-            CREATE INDEX IF NOT EXISTS turns_open_activity ON turns(activity)
-              WHERE (stopped IS NULL OR stopped=0) AND json_extract(payload,'$._ended_by') IS NULL
-                AND json_extract(payload,'$.status') IN ('running','incomplete');
-            CREATE INDEX IF NOT EXISTS turns_retention ON turns(activity,id)
-              WHERE observed_revision=revision AND json_extract(payload,'$.status') IN ('completed','interrupted');
-            CREATE INDEX IF NOT EXISTS turns_open_claude_chat ON turns(json_extract(payload,'$.source.chat'))
-              WHERE json_extract(payload,'$.source.executor')='Claude Code' AND stopped IS NULL
-                AND json_extract(payload,'$._ended_by') IS NULL;
             CREATE INDEX IF NOT EXISTS delivery_events_pending ON delivery_events(delivered);
         """)
         if self.db.execute("PRAGMA user_version").fetchone()[0] < 2:
@@ -184,25 +196,14 @@ class Store:
 
     def pending_batches(self, after_chat=None, *, quantum=256, window=8192, byte_limit=24 << 20, blocked=None):
         """Round-robin by chat, preserving the original created/id order within each chat."""
-        positions = [r[0] for r in self.db.execute(
-            "SELECT rowid FROM events WHERE delivered IS NULL ORDER BY created,id LIMIT ?", (window,))]
-        if not positions:
-            return
-        if len(positions) <= 32:
-            # One live prompt should not scan the retained event index.
-            origins = dict(self.db.execute(
-                "SELECT rowid,json_extract(payload,'$.session_id') FROM events WHERE rowid IN ("
-                + ",".join("?" for _ in positions) + ")", positions))
-        else:
-            # The existing expression index carries the chat and rowid, even
-            # when each event body contains megabytes of tool output.
-            wanted = set(positions)
-            origins = {pos: chat for pos, chat in self.db.execute(
-                "SELECT rowid,json_extract(payload,'$.session_id') FROM events INDEXED BY events_chat_turn "
-                "WHERE rowid BETWEEN ? AND ?", (min(positions), max(positions))) if pos in wanted}
         queues = {}
-        for pos in positions:
-            queues.setdefault(origins[pos], deque()).append(pos)
+        for pos, chat in self.db.execute("""
+            SELECT e.rowid, CASE WHEN r.position IS NULL THEN json_extract(e.payload,'$.session_id')
+                                 ELSE r.chat END
+            FROM events e LEFT JOIN event_routes r ON r.position=e.rowid
+            WHERE e.delivered IS NULL ORDER BY e.created,e.id LIMIT ?
+        """, (window,)):
+            queues.setdefault(chat, deque()).append(pos)
         order = deque(queues)
         if after_chat is not None and after_chat in queues:
             order.rotate(-order.index(after_chat) - 1)

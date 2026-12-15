@@ -38,18 +38,20 @@ class Bridge:
         self.settings, self.api = settings, api
         self.review_writes = review_writes or ReviewWrites()
         # A cached statement retains its last bindings, including entire turn
-        # payloads. Evict infrequent large writes between ingestion passes.
-        self.store = Store(settings.state, cached_statements=16)
+        # payloads. Release them immediately on the long-lived writer.
+        self.store = Store(settings.state, cached_statements=0)
         turn_index.initialize(self.store.db)
         self.retry_queue = ReviewRetryQueue(settings, self.store)
         from .read_receipts import initialize
         initialize(settings.state)
         self.stop = threading.Event()
+        self._wake = threading.Event()
         self.drain = threading.Event()
         self.ready = threading.Event()
         self.resume = threading.Event()
         self.last_ingest_chat = None
         self._input_retries_left = 0
+        self._retry_scan = turn_index.RetryScan()
         self.publication_lock = threading.Lock()
         self.publication_guardian = PublicationGuardian()
         from .publication_discussion import DiscussionResponder
@@ -237,9 +239,10 @@ class Bridge:
             self.store.set("turn-admission:"+key,{"state":"awaiting_terminal_evidence","at":time.time()})
             if enriched != data:
                 key = digest([enriched["source"]["chat"], enriched["source"]["turn"]])
-                with self.store.db:
+                encoded, revision = encode_turn(enriched)
+                with self.store.db, turn_index.compact_header(self.store.db, key, enriched, encoded):
                     self.store.db.execute("UPDATE turns SET payload=CAST(? AS TEXT),revision=? WHERE id=?",
-                                          (*encode_turn(enriched), key))
+                                          (encoded, revision, key))
             return
         if executor in CODEX_EXECUTORS:
             from .model_sync import record_observed_codex_model
@@ -267,7 +270,14 @@ class Bridge:
                 # Freeze the admitted input before crossing the native boundary.
                 # New transcript bytes must not change a possibly committed event.
                 self.store.set(pending_key, {"event":event_id, "turn":enriched, "identity":identity})
-        receipt = self.api.observe(handle, admitted, event_id=event_id)
+        # Native storage can stall on a large terminal. Keep the entire
+        # originating chat ordered, including any subsequent prompt.
+        busy = nullcontext()
+        if executor in CODEX_EXECUTORS and enriched.get("_ended_by") in TERMINAL_EVENTS:
+            busy = codex_ingest.while_busy(self.settings, self.stop, self.drain,
+                                           blocked_chats=(enriched["source"]["chat"],))
+        with busy:
+            receipt = self.api.observe(handle, admitted, event_id=event_id)
         self.store.set("turn-admission:"+key,{"state":"admitted","at":time.time(),"basis":assessment.get("basis"),
                                             "learning_basis":enriched.get("learning_basis","terminal_execution")})
         if isinstance(receipt,dict):
@@ -280,7 +290,7 @@ class Bridge:
             enqueue(self.store, enriched, handle, recovered_terminal=recovered)
         encoded, revision = encode_turn(enriched)
         key = digest([enriched["source"]["chat"], enriched["source"]["turn"]])
-        with self.store.db:
+        with self.store.db, turn_index.compact_header(self.store.db, key, enriched, encoded):
             self.store.db.execute("UPDATE turns SET payload=CAST(? AS TEXT),revision=?,observed_revision=?,stopped=COALESCE(stopped,?) WHERE id=?",
                                   (encoded, revision, revision,
                                    enriched.get("evidence_provenance", {}).get("terminal_at") if background else None, key))
@@ -313,7 +323,7 @@ class Bridge:
             enqueue(self.store, data, handle)
         key = digest([data['source']['chat'], data['source']['turn']])
         encoded, revision = encode_turn(data)
-        with self.store.db:
+        with self.store.db, turn_index.compact_header(self.store.db, key, data, encoded):
             self.store.db.execute('UPDATE turns SET payload=CAST(? AS TEXT),revision=?,observed_revision=? WHERE id=?',
                                   (encoded, revision, revision, key))
 
@@ -322,23 +332,37 @@ class Bridge:
         key = "chat-handles:" + digest(identity)
         self.store.set(key, sorted(set(self.store.get(key, [])) | {handle}))
 
-    def recover_context(self) -> None:
+    def recover_context(self, *, live=False) -> bool:
         # Reuse original hooks and event ids after an upgrade or a late parent receipt.
         # No transcript import and no synthetic UserPromptSubmit event are involved.
         # Finish the SELECT before writing. A hook can commit between rows,
         # making an open WAL read snapshot impossible to upgrade to a writer.
-        positions = self.store.db.execute("SELECT rowid FROM events WHERE rowid>? ORDER BY rowid LIMIT 100",
-                                          (self.store.get("recovery-cursor", 0),)).fetchall()
-        for (position,) in positions:
-            row = self.store.db.execute("SELECT id,payload FROM events WHERE rowid=?", (position,)).fetchone()
-            if row is None:
-                continue
-            payload = json.loads(row["payload"])
-            if payload.get("bridge_executor", "Codex App") in CODEX_EXECUTORS and not exclude_internal(self.store, payload):
-                register_delegation(self.store, row["id"], payload, settings=self.settings)
-            self.store.set("recovery-cursor", position)
-            del payload, row  # Release large tool results before advancing the cursor.
+        db = self.store.db
+        started = time.perf_counter()
+        edge = turn_index.capture_edge(db)
+        positions = db.execute("""
+            SELECT e.rowid,COALESCE(r.needs_context,1) FROM events e
+            LEFT JOIN event_routes r ON r.position=e.rowid
+            WHERE e.rowid>? AND e.rowid<=? ORDER BY e.rowid LIMIT 100
+        """, (self.store.get("recovery-cursor", 0), edge)).fetchall()
+        for position, needed in positions:
+            if needed:
+                row = db.execute("SELECT id,payload FROM events WHERE rowid=?", (position,)).fetchone()
+                if row is not None:
+                    payload = json.loads(row["payload"])
+                    if (payload.get("bridge_executor", "Codex App") in CODEX_EXECUTORS
+                            and not exclude_internal(self.store, payload)):
+                        register_delegation(self.store, row["id"], payload, settings=self.settings)
+                    del payload, row
+            # Replaying a prefix after a crash is idempotent. Checkpoint it
+            # once per slice, never beyond a failed or unprocessed receipt.
+            if live and needed and (time.perf_counter()-started >= .2 or turn_index.capture_edge(db) != edge):
+                self.store.set("recovery-cursor", position)
+                return True
+        if positions:
+            self.store.set("recovery-cursor", positions[-1][0])
         self.retry_completed_inputs()
+        return bool(positions and positions[-1][0] < edge)
 
     def retry_completed_inputs(self) -> None:
         now = time.time()
@@ -354,13 +378,15 @@ class Bridge:
         # pass before starting a second expensive retry. Keep only the unused
         # budget, so resumed work rechecks eligibility and any new exclusions.
         started = time.monotonic()
-        keys = turn_index.retry_candidates(self.store.db, now, limit=limit)
+        keys = turn_index.retry_candidates(self.store.db, now, limit=limit, scan=self._retry_scan)
+        if self._retry_scan.paused:
+            self._input_retries_left = limit - len(keys)
         for index, key in enumerate(keys):
             if self.drain.is_set() or self.stop.is_set():
                 return
             if index and (time.monotonic() - started >= 1 or
                           self.store.db.execute("SELECT 1 FROM events WHERE delivered IS NULL LIMIT 1").fetchone()):
-                self._input_retries_left = len(keys) - index
+                self._input_retries_left += len(keys) - index
                 return
             self._retry_input(key)
             current = self.store.db.execute("SELECT observed,pending_exit FROM turn_facts WHERE id=?", (key,)).fetchone()
@@ -751,15 +777,21 @@ class Bridge:
         if not rows:
             return 0
         reaped = 0
-        with self.store.db:
-            for row in rows:
-                data = json.loads(self.store.db.execute("SELECT payload FROM turns WHERE id=?", (row["id"],)).fetchone()[0])
-                end_without_stop(data, "stale_timeout")
+        for row in rows:
+            # Never hold the hook writer lock while decoding the next history.
+            key = row["id"]
+            data = json.loads(self.store.db.execute("SELECT payload FROM turns WHERE id=?", (key,)).fetchone()[0])
+            end_without_stop(data, "stale_timeout")
+            encoded, revision = encode_turn(data)
+            with self.store.db, turn_index.compact_header(self.store.db, key, data, encoded):
                 self.store.db.execute(
                     "UPDATE turns SET payload=CAST(? AS TEXT),revision=?,stopped=COALESCE(stopped, ?) WHERE id=?",
-                    (*encode_turn(data), now, row["id"]),
+                    (encoded, revision, now, key),
                 )
-                reaped += 1
+            reaped += 1
+            del encoded, data
+            if self._wake.is_set() or self.drain.is_set() or self.stop.is_set():
+                break
         return reaped
 
     def update_knowledge(self, context: dict, *, persist=True, **kwargs) -> dict:
@@ -1204,6 +1236,7 @@ class Bridge:
         delay = 1
         last_completion_scan = float("-inf")
         last_context_recovery = float("-inf")
+        more_context = False
         last_maintenance = float("-inf")
         last_stale_memory_check = float("-inf")
         last_digest_check = float("-inf")
@@ -1229,6 +1262,7 @@ class Bridge:
                 self.memory_compactions.wake(self.settings, self.store)
                 resolve_reviews(self)
                 drain_client(self)
+                self._wake.clear()
                 consumed = self.ingest()
                 drain_shared_writes(self)
                 self.memory_housekeeping.tick(self)
@@ -1237,13 +1271,17 @@ class Bridge:
                     from .shared_storage import prune_stale_memory
                     last_stale_memory_check = now
                     prune_stale_memory(self)
-                if now - last_completion_scan >= 5:
+                pending = self.store.db.execute("SELECT 1 FROM events WHERE delivered IS NULL LIMIT 1").fetchone()
+                draining = bool(pending and consumed)
+                if not draining and now - last_completion_scan >= 5:
                     last_completion_scan = now
                     from .host_evidence import recover_completions
                     recover_completions(self.settings, self.store)
-                if consumed or now - last_context_recovery >= 30:
+                if draining:
+                    more_context = True
+                elif consumed or more_context or now - last_context_recovery >= 30:
                     last_context_recovery = now
-                    self.recover_context()
+                    more_context = self.recover_context(live=True)
                 else:
                     self.retry_completed_inputs()
                 from .learning_dispatch import prepare
@@ -1307,11 +1345,17 @@ class Bridge:
                 if self.store.get("last_error") is not None:
                     self.store.set("last_error", None)
                 delay = 1
+                # Coalesce bursts without adding a full idle interval to each
+                # slice. The timed poll remains mandatory for lost hook wakes.
+                if consumed and self.store.db.execute("SELECT 1 FROM events WHERE delivered IS NULL LIMIT 1").fetchone():
+                    continue
+                self._wake.wait(.9)
+                self.stop.wait(.1)
             except Exception as exc:
                 self.store.set("last_error", f"{type(exc).__name__}: {exc}")
                 self.store.set("state", "deferred")
                 delay = min(delay * 2, 30)
-            self.stop.wait(delay)
+                self.stop.wait(delay)
 
     def rpc(self, method: str, params: dict) -> dict:
         if method == "shared_approval_decision":
@@ -1508,6 +1552,7 @@ class Bridge:
             self.resume.set()
             return {"accepted": True}
         if method == "wake":
+            self._wake.set()
             return {"accepted": True}
         if method == "shutdown":
             self.stop.set()

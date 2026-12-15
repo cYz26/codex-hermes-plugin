@@ -9,6 +9,7 @@ import time
 
 from .claude_hooks import EXECUTOR as CLAUDE, MISSING_STOP, STOP_FAILURE
 from .store import Store, digest, dumps
+from .turn_index import compact_header
 
 
 CODEX_EXECUTORS = {"Codex App", "Codex CLI"}
@@ -345,9 +346,10 @@ def _save_turn(store, key, data, encoded, revision):
     provenance = data["evidence_provenance"]
     now = time.time()
     stopped = now if data["status"] == "completed" or (claude and data.get("_ended_by")) else None
-    store.db.execute("INSERT INTO turns(id,payload,revision,stopped,activity) VALUES (?,CAST(? AS TEXT),?,?,?) "
-                     "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,"
-                     "stopped=excluded.stopped,activity=excluded.activity", (key, encoded, revision, stopped, now))
+    with compact_header(store.db, key, data, encoded):
+        store.db.execute("INSERT INTO turns(id,payload,revision,stopped,activity) VALUES (?,CAST(? AS TEXT),?,?,?) "
+                         "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,"
+                         "stopped=excluded.stopped,activity=excluded.activity", (key, encoded, revision, stopped, now))
     if claude:
         store.db.execute("INSERT INTO latest_turns VALUES (?,?,?) ON CONFLICT(chat) DO UPDATE SET "
                          "turn_id=excluded.turn_id,activity=excluded.activity WHERE latest_turns.turn_id=excluded.turn_id "

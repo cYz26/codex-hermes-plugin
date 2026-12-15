@@ -52,11 +52,19 @@ def run(settings, store, api, *, dry_run=True):
     from .learning_requests import retire
     result["explicit_learning"] = retire(store, cutoff, dry_run=dry_run)
     # Trim delivered raw events and settled transcript cursors once their turn is observed and older than raw_cutoff.
+    # Narrow by compact facts before opening any bodies. Always recheck the
+    # revision, pending exits and outstanding events on the canonical row.
+    settled, order = f"FROM turns t WHERE {_SETTLED}", "t.activity,t.id"
+    if store.get("turn-facts-ready"):
+        settled = f"""FROM turn_facts f CROSS JOIN turns t ON t.id=f.id
+                      WHERE {_SETTLED} AND f.activity<?1 AND f.observed=1
+                        AND f.status IN ('completed','interrupted')"""
+        order = "f.activity,f.id"
     settled_rows = store.db.execute(f"""
         SELECT t.id, json_extract(t.payload,'$.source.chat') chat, json_extract(t.payload,'$.source.turn') turn
-        FROM turns t WHERE {_SETTLED}
+        {settled}
           AND EXISTS (SELECT 1 FROM events e WHERE {_TURN_EVENTS} AND e.delivered IS NOT NULL)
-        ORDER BY t.activity,t.id LIMIT ?
+        ORDER BY {order} LIMIT ?
     """, (raw_cutoff, BATCH_SIZE + 1)).fetchall()
     result["more_raw_candidates"] = len(settled_rows) > BATCH_SIZE
     for row in settled_rows[:BATCH_SIZE]:
@@ -82,16 +90,17 @@ def run(settings, store, api, *, dry_run=True):
                 result["pruned_transcript_cursors"] += deleted
     cursor = store.get("retention:turn-cursor") or [0, ""]
     rows = store.db.execute(f"""
-        SELECT t.id,t.payload,t.activity FROM turns t WHERE {_SETTLED} AND (t.activity,t.id)>(?,?)
-        ORDER BY t.activity,t.id LIMIT ?
+        SELECT t.id,json_extract(t.payload,'$.source') AS source,t.activity
+        {settled} AND ({order})>(?,?)
+        ORDER BY {order} LIMIT ?
     """, (cutoff, *cursor, BATCH_SIZE + 1)).fetchall()
     result["more_turn_candidates"] = len(rows) > BATCH_SIZE
     rows = rows[:BATCH_SIZE]
     eligible_handles = set(result["native"].get("eligible_handles", [])) if dry_run else set()
     retired_handles = {}
     for row in rows:
-        data = json.loads(row["payload"])
-        source = {key:data["source"][key] for key in ("host","project","chat")}
+        origin = json.loads(row["source"])
+        source = {key:origin[key] for key in ("host","project","chat")}
         handles = store.get("chat-handles:"+digest(source), [])
         if not handles:
             continue
@@ -109,15 +118,15 @@ def run(settings, store, api, *, dry_run=True):
                                     (row["id"], cutoff)).fetchone():
                 continue
             result["pruned_with_retired_turns"] += _prune_delivered_events(
-                store, source["chat"], data["source"]["turn"], dry_run=False)
-            retired = {"source":data["source"], "user":"", "assistant":"", "tools":{}, "status":"retired",
+                store, source["chat"], origin["turn"], dry_run=False)
+            retired = {"source":origin, "user":"", "assistant":"", "tools":{}, "status":"retired",
                        "coverage":["body_retired_after_30_days"]}
             store.db.execute("UPDATE turns SET payload=? WHERE id=?", (dumps(retired),row["id"]))
-            store.db.execute("DELETE FROM learning_signals WHERE chat=? AND turn=?", (source["chat"],data["source"]["turn"]))
+            store.db.execute("DELETE FROM learning_signals WHERE chat=? AND turn=?", (source["chat"],origin["turn"]))
             store.db.execute("DELETE FROM review_priority WHERE id=?", (row["id"],))
-            store.db.execute("DELETE FROM meta WHERE key=?", ("transcript-cursor:"+digest([source["chat"],data["source"]["turn"]]),))
+            store.db.execute("DELETE FROM meta WHERE key=?", ("transcript-cursor:"+digest([source["chat"],origin["turn"]]),))
             for mode in (True,False):
-                store.db.execute("DELETE FROM meta WHERE key=?",("transcript-cursor:"+digest([source["chat"],data["source"]["turn"],mode]),))
+                store.db.execute("DELETE FROM meta WHERE key=?",("transcript-cursor:"+digest([source["chat"],origin["turn"],mode]),))
             for prefix in ("observation-receipt:","turn-admission:","input-retry:","capture-refusal:","recall-offer:"):
                 store.db.execute("DELETE FROM meta WHERE key=?",(prefix+row["id"],))
             for handle in handles:

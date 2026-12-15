@@ -72,6 +72,111 @@ class ConsumptionTests(unittest.TestCase):
         self.assertFalse(any("FROM turns " in sql or "'later'" in sql for sql in statements))
         self.assertEqual(turn_index.retry_candidates(self.db, 101)[0], "cooling")
 
+    def test_cold_retry_scan_yields_to_a_second_writer_and_resumes_past_misses(self):
+        for i in range(48):
+            self.retry_turn(str(i), i, status="incomplete")
+            self.event("PreToolUse", str(i), tool_use_id="x")
+        self.retry_turn("last", 99)
+        self.event("Stop", "last")
+        with self.db:
+            self.db.execute("UPDATE events SET delivered=created")
+        writer = Store(self.bridge.settings.state)
+        self.addCleanup(writer.close)
+        probes = []
+
+        def hook(sql):
+            if "FROM events" in sql and "hook_event_name" in sql:
+                probes.append(sql)
+                if len(probes) == 1:
+                    writer.capture(dict(session_id="live", turn_id="now", hook_event_name="UserPromptSubmit",
+                                        prompt="Active", cwd=str(self.home)))
+
+        self.db.set_trace_callback(hook)
+        self.addCleanup(self.db.set_trace_callback, None)
+        with patch.object(self.bridge, "_retry_input") as retry:
+            self.bridge.retry_completed_inputs()
+            self.assertEqual(len(probes), 1)
+            retry.assert_not_called()
+            self.assertEqual(self.bridge.ingest(), 1)
+            for _ in range(10):
+                self.bridge.retry_completed_inputs()
+            retry.assert_called_once_with("last")
+            self.assertLessEqual(len(probes), 50)
+            self.event("Stop", "1")
+            self.store.set("delegated-input:1", True)
+            self.store.set("last_input_retry", 0)
+            self.bridge.retry_completed_inputs()
+            retry.assert_called_with("1")
+
+    def test_terminal_wait_only_blocks_its_own_chat(self):
+        self.event("UserPromptSubmit", prompt="Long")
+        self.event("Stop", last_assistant_message="Done")
+        observed = self.bridge.api.observe
+        def slow(*args, **kwargs):
+            following = self.event("UserPromptSubmit", turn="later", prompt="Follow up")
+            other = self.event("UserPromptSubmit", chat="other", prompt="Independent")
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if self.db.execute("SELECT delivered FROM events WHERE id=?", (other,)).fetchone()[0]:
+                    break
+                time.sleep(.02)
+            self.assertIsNotNone(self.db.execute("SELECT delivered FROM events WHERE id=?", (other,)).fetchone()[0])
+            self.assertIsNone(self.db.execute("SELECT delivered FROM events WHERE id=?", (following,)).fetchone()[0])
+            return observed(*args, **kwargs)
+
+        self.bridge.api.observe = slow
+        self.bridge.ingest()
+        self.bridge.ingest()
+        self.assertEqual(len(self.observed), 1)
+        self.assertFalse(self.store.pending())
+
+    def test_recovery_reads_only_context_hooks_and_falls_back_for_old_captures(self):
+        first = self.event("UserPromptSubmit", prompt="request")
+        self.tools(32)
+        parent = self.event("PostToolUse", tool_name="mcp__codex_app__create_thread", tool_use_id="create")
+        readback = self.event("PostToolUse", tool_name="mcp__codex_app__read_thread", tool_use_id="read")
+        old = self.event("PreToolUse", "legacy", tool_use_id="old")
+        with self.db:
+            self.db.execute("DELETE FROM event_routes WHERE position=(SELECT rowid FROM events WHERE id=?)", (old,))
+        self.assertEqual([chat for chat, rows in self.store.pending_batches()], ["a", "legacy"])
+        with patch("hermes_codex_learning.daemon.register_delegation") as register:
+            self.bridge.recover_context()
+        self.assertEqual([call.args[1] for call in register.call_args_list], [first, parent, readback, old])
+        self.assertEqual(self.store.get("recovery-cursor"), 68)
+        with self.db:
+            self.db.execute("DELETE FROM events")
+        self.assertFalse(self.db.execute("SELECT 1 FROM event_routes").fetchone())
+
+    def test_live_recovery_yields_and_saves_only_the_finished_prefix(self):
+        for chat in "abc":
+            self.event("UserPromptSubmit", chat, prompt="first")
+        with self.db:
+            self.db.execute("UPDATE events SET delivered=created")
+        with patch("hermes_codex_learning.daemon.register_delegation",
+                   side_effect=lambda *a, **kw: self.event("UserPromptSubmit", "new", prompt="live")):
+            self.bridge.recover_context(live=True)
+        self.assertEqual(self.store.get("recovery-cursor"), 1)
+        self.assertEqual(self.bridge.ingest(), 1)
+        self.bridge.recover_context(live=True)
+        self.assertEqual(self.store.get("recovery-cursor"), 4)
+
+    def test_old_store_reopen_cannot_restore_large_json_expression_indexes(self):
+        from hermes_codex_learning.store import Store
+        with self.db:
+            self.db.execute("DROP INDEX turns_open_activity")
+            self.db.execute("CREATE INDEX turns_open_activity ON turns(activity) "
+                            "WHERE json_extract(payload,'$.status')='running'")
+        self.retry_turn("old")
+        turn_index.initialize(self.db)
+        with self.db:
+            self.db.execute("CREATE INDEX IF NOT EXISTS turns_open_activity ON turns(activity) "
+                            "WHERE json_extract(payload,'$.status')='running'")
+        legacy = Store(self.bridge.settings.state)
+        legacy.close()
+        self.assertFalse(self.db.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='turns' "
+                                         "AND sql LIKE '%json_extract%'").fetchall())
+        self.assertEqual(self.db.execute("SELECT status FROM turn_facts WHERE id='old'").fetchone()[0], "completed")
+
     def test_retry_eligibility_preserves_background_and_host_evidence_rules(self):
         self.retry_turn("prepared", observed=True)
         self.store.set("background-observation:prepared", {"turn": {}, "event": "e"})
@@ -307,6 +412,22 @@ class ConsumptionTests(unittest.TestCase):
         kind, payload = self.db.execute("SELECT typeof(payload), payload FROM turns").fetchone()
         self.assertEqual(kind, "text")
         self.assertEqual(json.loads(payload), body)
+        self.assertFalse(self.store.get("turn-header:id"))
+        body.update(status="incomplete", _ended_by="Stop", coverage=["background_exit_pending"],
+                    _evidence_mode="semantic-v2", evidence_provenance={"request_event":"e"})
+        body["source"].update(host="test", project="中文", executor="Codex CLI")
+        body["tools"]["tool"]["background_session"] = {"pending_exit_event":"pending"}
+        encoded, revision = normalize.encode_turn(body)
+        with self.db:
+            normalize._save_turn(self.store, "id", body, encoded, revision)
+        expected = self.db.execute("SELECT " + turn_index._projection("") + " FROM turns").fetchone()
+        self.assertEqual(tuple(expected), tuple(self.db.execute("SELECT * FROM turn_facts").fetchone()))
+        self.assertTrue(expected["pending_exit"])
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with self.db, turn_index.compact_header(self.db, "id", body, encoded):
+                self.assertLess(len(self.store.get("turn-header:id")["user"]), 2)
+                raise RuntimeError("abort")
+        self.assertIsNone(self.store.get("turn-header:id"))
 
     def test_turn_index_upgrades_legacy_triggers_without_losing_facts(self):
         self.retry_turn("prior", user="")

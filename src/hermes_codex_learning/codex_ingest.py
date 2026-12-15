@@ -1,4 +1,4 @@
-"""Fold live Codex evidence while the native owner is reviewing or publishing."""
+"""Fold live Codex evidence while the serial owner is waiting on native I/O."""
 from __future__ import annotations
 
 import json
@@ -42,7 +42,7 @@ def fold_pending(store, stopping, blocked=None):
 
 
 @contextmanager
-def while_busy(settings, stop, drain):
+def while_busy(settings, stop, drain, *, blocked_chats=()):
     """Lend the outbox to exactly one consumer. Never share SQLite connections or native APIs."""
     if settings.data_policy or stop.is_set() or drain.is_set():
         # A configured assessor must still inspect each projection in order.
@@ -57,9 +57,9 @@ def while_busy(settings, stop, drain):
         if done.wait(0.2) or stopping():
             return
         try:
-            with closing(Store(settings.state, cached_statements=16)) as store:
+            with closing(Store(settings.state, cached_statements=0)) as store:
                 last = None
-                blocked = set()  # Only the owner can settle these chats after this operation.
+                blocked = set(blocked_chats)
                 while not stopping():
                     edge = store.db.execute("SELECT COALESCE(MAX(rowid),0) FROM events").fetchone()[0]
                     if edge != last:

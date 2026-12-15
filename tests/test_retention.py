@@ -85,6 +85,9 @@ class RetentionTests(unittest.TestCase):
                     store.set('chat-handles:' + digest(source), [handle])
 
                 reads = []
+                from hermes_codex_learning import turn_index
+                turn_index.initialize(store.db)
+                turn_index.backfill(store.db)
                 def state(*, kind, name):
                     reads.append(name)
                     return {'retired': name == 'retired'}
