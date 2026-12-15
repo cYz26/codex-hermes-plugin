@@ -51,12 +51,12 @@ def redact(value: Any) -> Any:
 class Store:
     """Peripheral evidence/outbox. Never writes a Hermes-owned database."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, cached_statements=128):
         self.root = root
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = root / "bridge.sqlite"
         new_database = not path.exists()
-        self.db = sqlite3.connect(path, timeout=5)
+        self.db = sqlite3.connect(path, timeout=5, cached_statements=cached_statements)
         self.db.row_factory = sqlite3.Row
         if new_database:
             self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -182,7 +182,7 @@ class Store:
     def pending(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM events WHERE delivered IS NULL ORDER BY created,id LIMIT 100")]
 
-    def pending_batches(self, after_chat=None, *, quantum=256, window=8192, byte_limit=24 << 20):
+    def pending_batches(self, after_chat=None, *, quantum=256, window=8192, byte_limit=24 << 20, blocked=None):
         """Round-robin by chat, preserving the original created/id order within each chat."""
         positions = [r[0] for r in self.db.execute(
             "SELECT rowid FROM events WHERE delivered IS NULL ORDER BY created,id LIMIT ?", (window,))]
@@ -208,6 +208,10 @@ class Store:
             order.rotate(-order.index(after_chat) - 1)
         while order:
             chat = order.popleft()
+            # A consumer can hit a terminal or unresolved observation during
+            # a yield. Skip that chat before loading any more large bodies.
+            if blocked is not None and chat in blocked:
+                continue
             queue = queues[chat]
             batch, size = [], 0
             while queue and len(batch) < quantum and size < byte_limit:

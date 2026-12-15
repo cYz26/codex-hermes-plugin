@@ -164,10 +164,23 @@ class Worker:
         self.interpreter = settings.interpreter
         env = {**os.environ, **settings.native_environment(), "HERMES_LEARNING_SUPERVISED": "1",
                "HERMES_LEARNING_START_PAUSED": "1" if paused else "0"}
+        if sys.platform == "darwin":
+            # Large, short-lived SQLite and JSON buffers otherwise stay resident
+            # in the allocator long after the worker has released the turn.
+            env.setdefault("MallocSpaceEfficient", "1")
         self.process = subprocess.Popen([str(self.interpreter), "-I", "-B", str(self.root / "scripts/worker.py"), str(config)],
                                         cwd=settings.project, env=env, stdin=subprocess.PIPE)
 
-    def ready(self, timeout=60):
+    def ready(self, timeout=None):
+        if timeout is None:
+            # Native v1 scans the journal for interrupted projections before
+            # opening the socket. Allow one cold scan at 64 MiB/s, capped at
+            # two extra minutes. Never open the journal from the supervisor.
+            try:
+                size = (self.settings.home / "learning" / "journal.sqlite").stat().st_size
+            except OSError:
+                size = 0
+            timeout = 60 + min(120, size / (64 << 20))
         deadline = time.monotonic() + timeout
         while self.process.poll() is None and time.monotonic() < deadline:
             try:

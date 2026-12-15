@@ -37,6 +37,9 @@ def main():
     project.mkdir()
     sys.path.insert(0, str(args.source.resolve()))
     os.environ["HERMES_HOME"] = str(home)
+    # Only the preseeded bridge belongs in this temporary home. Native boot
+    # can otherwise detach a default-plugin installer that outlives cleanup.
+    os.environ["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
     if sys.platform == "darwin" and sys.version_info[:2] == (3, 14):
         sys.modules["_ruamel_yaml"] = None
     from hermes_cli.config import DEFAULT_CONFIG, atomic_config_write

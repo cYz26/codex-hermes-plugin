@@ -310,6 +310,45 @@ class UpdateTests(unittest.TestCase):
             worker.ready(timeout=1)
         self.assertEqual(calls, [("worker_health", None), ("context", {"cwd": str(self.settings.project)})])
 
+    def test_large_journal_recovery_has_bounded_extra_startup_time(self):
+        worker = Worker()
+        worker.settings = self.settings
+        worker.interpreter = Path(sys.executable)
+        worker.process = SimpleNamespace(pid=42, poll=lambda: None)
+        health = dict(pid=42, ready=True, learning_api=1, source=str(self.settings.source),
+                      python=str(worker.interpreter))
+
+        def probe(elapsed, **kwargs):
+            with patch.object(supervisor.time, "monotonic", side_effect=[0, elapsed]), \
+                    patch.object(supervisor, "request", return_value=health):
+                worker.ready(**kwargs)
+
+        with self.assertRaises(UpdateError):
+            probe(61)
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=4 << 30)):
+            probe(90)
+            with self.assertRaises(UpdateError):
+                probe(61, timeout=60)
+        with patch.object(Path, "stat", return_value=SimpleNamespace(st_size=16 << 30)):
+            with self.assertRaises(UpdateError):
+                probe(181)
+
+    def test_macos_worker_memory_setting_is_local_and_respects_explicit_overrides(self):
+        worker = Worker()
+        with patch.dict(os.environ, {}), patch("hermes_codex_learning.supervisor.subprocess.Popen") as launch:
+            os.environ.pop("MallocSpaceEfficient", None)
+            with patch.object(sys, "platform", "darwin"):
+                worker.start(self.settings, self.home / "bridge.json")
+                self.assertEqual(launch.call_args.kwargs["env"].get("MallocSpaceEfficient"), "1")
+                self.assertNotIn("MallocSpaceEfficient", os.environ)
+                os.environ["MallocSpaceEfficient"] = "0"
+                worker.start(self.settings, self.home / "bridge.json")
+                self.assertEqual(launch.call_args.kwargs["env"]["MallocSpaceEfficient"], "0")
+            del os.environ["MallocSpaceEfficient"]
+            with patch.object(sys, "platform", "linux"):
+                worker.start(self.settings, self.home / "bridge.json")
+                self.assertNotIn("MallocSpaceEfficient", launch.call_args.kwargs["env"])
+
     def test_update_drain_finishes_current_review_without_starting_next(self):
         from hermes_codex_learning.daemon import Bridge
         calls = []

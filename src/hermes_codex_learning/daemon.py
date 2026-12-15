@@ -11,6 +11,7 @@ import socketserver
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from .claude_hooks import EXECUTOR as CLAUDE, STOP_FAILURE
@@ -18,7 +19,7 @@ from .config import Settings
 from .delegation import exclude_internal, register_delegation, task_input
 from .knowledge import context_view, memory_entries, reconcile
 from .learning_health import native_policy, record_capacity_refusal, snapshot as learning_health
-from .normalize import (CODEX_EXECUTORS, TERMINAL_EVENTS, close_claude_turns, end_without_stop, merge_event,
+from .normalize import (CODEX_EXECUTORS, TERMINAL_EVENTS, close_claude_turns, encode_turn, end_without_stop, merge_event,
                         merge_open_tools, observation)
 from .notify import (
     APPROVAL_REQUIRED, approval_is_pending, approval_notice, macos_notification, message, notification_events,
@@ -29,14 +30,16 @@ from .review_receipt import ReviewWrites, receipt_text
 from .review_summary import capture_review_summary
 from .review_retries import ReviewRetryQueue
 from .store import Store, atomic_json, digest, dumps
-from . import native_reads, turn_index
+from . import codex_ingest, native_reads, turn_index
 
 
 class Bridge:
     def __init__(self, settings: Settings, api, review_writes: ReviewWrites | None = None):
         self.settings, self.api = settings, api
         self.review_writes = review_writes or ReviewWrites()
-        self.store = Store(settings.state)
+        # A cached statement retains its last bindings, including entire turn
+        # payloads. Evict infrequent large writes between ingestion passes.
+        self.store = Store(settings.state, cached_statements=16)
         turn_index.initialize(self.store.db)
         self.retry_queue = ReviewRetryQueue(settings, self.store)
         from .read_receipts import initialize
@@ -101,9 +104,7 @@ class Bridge:
         # chats. A single large snapshot can itself take over two seconds.
         budget = 10 if self.store.get("backlog-drain-start") else 2
         blocked = set()
-        for chat, rows in self.store.pending_batches(self.last_ingest_chat):
-            if chat in blocked:
-                continue
+        for chat, rows in self.store.pending_batches(self.last_ingest_chat, blocked=blocked):
             offset = 0
             while offset < len(rows):
                 self.last_ingest_chat = chat
@@ -237,7 +238,8 @@ class Bridge:
             if enriched != data:
                 key = digest([enriched["source"]["chat"], enriched["source"]["turn"]])
                 with self.store.db:
-                    self.store.db.execute("UPDATE turns SET payload=?,revision=? WHERE id=?", (dumps(enriched), digest(enriched), key))
+                    self.store.db.execute("UPDATE turns SET payload=CAST(? AS TEXT),revision=? WHERE id=?",
+                                          (*encode_turn(enriched), key))
             return
         if executor in CODEX_EXECUTORS:
             from .model_sync import record_observed_codex_model
@@ -276,11 +278,11 @@ class Bridge:
         if self.settings.proactive or recovered:
             from .scheduling import enqueue
             enqueue(self.store, enriched, handle, recovered_terminal=recovered)
-        revision = digest(enriched)
+        encoded, revision = encode_turn(enriched)
         key = digest([enriched["source"]["chat"], enriched["source"]["turn"]])
         with self.store.db:
-            self.store.db.execute("UPDATE turns SET payload=?,revision=?,observed_revision=?,stopped=COALESCE(stopped,?) WHERE id=?",
-                                  (dumps(enriched), revision, revision,
+            self.store.db.execute("UPDATE turns SET payload=CAST(? AS TEXT),revision=?,observed_revision=?,stopped=COALESCE(stopped,?) WHERE id=?",
+                                  (encoded, revision, revision,
                                    enriched.get("evidence_provenance", {}).get("terminal_at") if background else None, key))
             if prepared or background:
                 self.store.db.execute("DELETE FROM meta WHERE key=?", (pending_key,))
@@ -310,9 +312,10 @@ class Bridge:
             from .scheduling import enqueue
             enqueue(self.store, data, handle)
         key = digest([data['source']['chat'], data['source']['turn']])
+        encoded, revision = encode_turn(data)
         with self.store.db:
-            self.store.db.execute('UPDATE turns SET payload=?,revision=?,observed_revision=? WHERE id=?',
-                                  (dumps(data), digest(data), digest(data), key))
+            self.store.db.execute('UPDATE turns SET payload=CAST(? AS TEXT),revision=?,observed_revision=? WHERE id=?',
+                                  (encoded, revision, revision, key))
 
     def bind_chat_handle(self, source: dict, handle: str) -> None:
         identity = {key: source[key] for key in ("host", "project", "chat")}
@@ -322,13 +325,19 @@ class Bridge:
     def recover_context(self) -> None:
         # Reuse original hooks and event ids after an upgrade or a late parent receipt.
         # No transcript import and no synthetic UserPromptSubmit event are involved.
-        rows = self.store.db.execute("SELECT rowid,id,payload FROM events WHERE rowid>? ORDER BY rowid LIMIT 100",
-                                     (self.store.get("recovery-cursor", 0),)).fetchall()
-        for row in rows:
+        # Finish the SELECT before writing. A hook can commit between rows,
+        # making an open WAL read snapshot impossible to upgrade to a writer.
+        positions = self.store.db.execute("SELECT rowid FROM events WHERE rowid>? ORDER BY rowid LIMIT 100",
+                                          (self.store.get("recovery-cursor", 0),)).fetchall()
+        for (position,) in positions:
+            row = self.store.db.execute("SELECT id,payload FROM events WHERE rowid=?", (position,)).fetchone()
+            if row is None:
+                continue
             payload = json.loads(row["payload"])
             if payload.get("bridge_executor", "Codex App") in CODEX_EXECUTORS and not exclude_internal(self.store, payload):
                 register_delegation(self.store, row["id"], payload, settings=self.settings)
-            self.store.set("recovery-cursor", row["rowid"])
+            self.store.set("recovery-cursor", position)
+            del payload, row  # Release large tool results before advancing the cursor.
         self.retry_completed_inputs()
 
     def retry_completed_inputs(self) -> None:
@@ -455,7 +464,7 @@ class Bridge:
                 self.emit({"id": "loaded:" + token, "kind": "skill.loaded", "name": delivered.get("name", ""),
                            "project": payload["bridge_project"], "chat": payload["session_id"]})
 
-    def reviews(self) -> None:
+    def reviews(self, *, live=False) -> None:
         from .model_sync import record_review_model_failure, sync_with_codex
         sync_with_codex(self)
         from .enterprise import MODE, boundary, is_trusted_local, scope_boundary
@@ -547,7 +556,8 @@ class Bridge:
             self.store.set("review-progress:"+intent["handle"],{"state":"running","intent":intent["id"],
                 "revision":intent.get("revision"),"reason":intent.get("reason"),"started_at":started_at})
             from .shared_learning import review_scope
-            with review_scope(self, source.get("project") if source.get("evidence_mode") != "workflow-v1" else None), \
+            busy = codex_ingest.while_busy(self.settings, self.stop, self.drain) if live else nullcontext()
+            with busy, review_scope(self, source.get("project") if source.get("evidence_mode") != "workflow-v1" else None), \
                     self.review_writes.capture(intent["handle"]) as calls, \
                     capture_review_summary(self.api, intent["handle"]) as summary:
                 result = run_review(self.settings, self.api, intent["handle"], intent["id"], attempt_id)
@@ -733,7 +743,7 @@ class Bridge:
         self._last_stale_turn_reap = now
         cutoff = now - self.settings.active_turn_timeout_seconds
         rows = self.store.db.execute(
-            f"SELECT t.id,t.payload FROM {turn_index.source(self.store)} f JOIN turns t ON t.id=f.id "
+            f"SELECT t.id FROM {turn_index.source(self.store)} f JOIN turns t ON t.id=f.id "
             "WHERE (t.stopped IS NULL OR t.stopped=0) AND f.activity<? "
             "AND f.status IN ('running','incomplete') AND f.ended_by IS NULL ORDER BY f.activity LIMIT 1000",
             (cutoff,),
@@ -743,11 +753,11 @@ class Bridge:
         reaped = 0
         with self.store.db:
             for row in rows:
-                data = json.loads(row["payload"])
+                data = json.loads(self.store.db.execute("SELECT payload FROM turns WHERE id=?", (row["id"],)).fetchone()[0])
                 end_without_stop(data, "stale_timeout")
                 self.store.db.execute(
-                    "UPDATE turns SET payload=?,revision=?,stopped=COALESCE(stopped, ?) WHERE id=?",
-                    (dumps(data), digest(data), now, row["id"]),
+                    "UPDATE turns SET payload=CAST(? AS TEXT),revision=?,stopped=COALESCE(stopped, ?) WHERE id=?",
+                    (*encode_turn(data), now, row["id"]),
                 )
                 reaped += 1
         return reaped
@@ -768,9 +778,13 @@ class Bridge:
             self.store.set("knowledge-index-v1", updated)
         return {**context, "bridge_provenance": updated}
 
-    def publish(self) -> None:
+    def publish(self, *, live=False) -> None:
         if time.monotonic() - self.last_publish < 10:
             return
+        with codex_ingest.while_busy(self.settings, self.stop, self.drain) if live else nullcontext():
+            self._publish()
+
+    def _publish(self) -> None:
         self.store.set('loop-progress', {'phase':'publishing', 'scope':'publication', 'updated_at':time.time()})
         from .lifecycle import synchronize
         page = synchronize(self)
@@ -1153,6 +1167,16 @@ class Bridge:
                 result = macos_notification(self.settings.state, notice)
                 self.store.set("notification:" + notice["id"], result)
 
+    def _review_and_ingest(self) -> int:
+        # Only the live loop can lend out consumption. Direct review callers
+        # work on a frozen snapshot and must leave the capture outbox alone.
+        self.reviews(live=True)
+        if self.stop.is_set() or self.drain.is_set():
+            return 0
+        if self.store.db.execute("SELECT 1 FROM events WHERE delivered IS NULL LIMIT 1").fetchone():
+            return self.ingest()  # Admit queued terminals before publishing.
+        return 0
+
     def loop(self) -> None:
         from .shared_learning import drain as drain_shared_writes, drain_client, recover as recover_shared_writes
         migrate_shared = self.settings.uses_scoped_storage
@@ -1229,12 +1253,12 @@ class Bridge:
                     drain_started = self.store.get("backlog-drain-start") or time.time()
                     self.store.set("backlog-drain-start",drain_started)
                     if time.time()-drain_started >= 30:
-                        self.reviews()
+                        consumed += self._review_and_ingest()
                         self.store.set("backlog-drain-start",time.time())
                 else:
                     if self.store.get("backlog-drain-start") is not None:
                         self.store.set("backlog-drain-start",None)
-                    self.reviews()
+                    consumed += self._review_and_ingest()
                 if self.drain.is_set():
                     break
                 closing = self.store.get("closing", {})
@@ -1251,7 +1275,7 @@ class Bridge:
                 if self.store.get('native-curator-config-request'):
                     from .lifecycle import configure
                     configure(self)
-                self.publish()
+                self.publish(live=True)
                 if self.settings.weekly_library_review:
                     from .library_review import STATE
                     try:
@@ -1635,6 +1659,13 @@ class StoreConnection:
         self.store.close()
 
 
+class _BridgeServer(socketserver.ThreadingUnixStreamServer):
+    # Hooks send a wake after each commit. Allow the next local RPC to connect
+    # even when a burst of these short connections is still waiting for accept.
+    request_queue_size = 32
+    daemon_threads = True
+
+
 def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> int:
     os.umask(0o077)
     settings.state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1676,8 +1707,7 @@ def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> i
                 pass  # Fire-and-forget wake clients close after their durable event write.
 
     settings.socket.unlink(missing_ok=True)
-    server = socketserver.ThreadingUnixStreamServer(str(settings.socket), Handler)
-    server.daemon_threads = True
+    server = _BridgeServer(str(settings.socket), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     for signum in (signal.SIGTERM, signal.SIGINT):

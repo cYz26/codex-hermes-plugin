@@ -29,23 +29,27 @@ def _projection(prefix):
 
 
 def initialize(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_facts'").fetchone():
-        return
-    triggers = ""
+    # Repeated references to NEW.payload copy the full JSON for each field.
+    # Read the just-written row by primary key, sharing the backfill projection.
+    triggers = []
     for event in ("INSERT", "UPDATE"):
-        triggers += f"""
-            CREATE TRIGGER IF NOT EXISTS turn_facts_{event} AFTER {event} ON turns BEGIN
+        name = "turn_facts_" + event
+        sql = f"""CREATE TRIGGER {name} AFTER {event} ON turns BEGIN
                 DELETE FROM turn_facts WHERE id=NEW.id;
-                INSERT INTO turn_facts SELECT {_projection('NEW.')};
-            END;
-        """
+                INSERT INTO turn_facts SELECT {_projection("t.")} FROM turns t WHERE t.id=NEW.id;
+            END"""
+        current = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,)).fetchone()
+        if not current or current[0] != sql:
+            triggers.append(f"DROP TRIGGER IF EXISTS {name}; {sql};")
+    if not triggers:
+        return
     db.executescript(f"""
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS turn_facts (id TEXT PRIMARY KEY, {','.join(list(_FIELDS)[1:])});
         CREATE INDEX IF NOT EXISTS turn_facts_recovery ON turn_facts(observed,activity);
         CREATE INDEX IF NOT EXISTS turn_facts_status ON turn_facts(status,activity);
         CREATE INDEX IF NOT EXISTS turn_facts_chat ON turn_facts(chat,project,host);
-        {triggers}
+        {''.join(triggers)}
         CREATE TRIGGER IF NOT EXISTS turn_facts_delete AFTER DELETE ON turns BEGIN
             DELETE FROM turn_facts WHERE id=OLD.id;
         END;

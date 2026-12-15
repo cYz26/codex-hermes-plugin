@@ -1,14 +1,19 @@
 """Exercise fair consumption, crash safety and the lookup path on a retained journal."""
+import hashlib
+import json
+import socket
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hermes_codex_learning import scheduling, turn_index
+from hermes_codex_learning import codex_ingest, normalize, scheduling, turn_index
 from hermes_codex_learning.config import Settings
-from hermes_codex_learning.daemon import Bridge
+from hermes_codex_learning.daemon import Bridge, _BridgeServer
 from hermes_codex_learning.normalize import merge_event
 from hermes_codex_learning.store import Store, dumps
 
@@ -142,6 +147,188 @@ class ConsumptionTests(unittest.TestCase):
         self.assertEqual([e[2] for e in self.observed], [event])
         self.assertEqual(self.observed[0][1]["status"], "completed")
         self.assertEqual(len(self.observed[0][1]["tools"]), 25)
+
+    def test_codex_capture_keeps_up_during_a_blocking_review_without_native_reentry(self):
+        def review(handle, intent, **kwargs):
+            self.event("SessionStart", turn=None)
+            self.event("UserPromptSubmit", prompt="First")
+            self.tools(4)
+            self.event("UserPromptSubmit", prompt="Updated")
+            terminal = self.event("Stop", last_assistant_message="Done")
+            following = self.event("UserPromptSubmit", turn="later", prompt="Respect chat order")
+            self.event("UserPromptSubmit", "b", prompt="Independent", bridge_executor="Codex CLI")
+            self.event("PreToolUse", "b", tool_use_id="id", tool_name="Bash", tool_input={"command": "ls"})
+            deadline = time.monotonic() + 3
+            while len(self.store.pending()) > 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual([r["id"] for r in self.store.pending()], [terminal, following])
+            self.assertEqual(self.store.get("loop-progress")["phase"], "reviewing")
+            self.assertEqual(self.observed, [])
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 2)
+            return {"run_status": "completed"}
+
+        self.bridge.api.read = lambda **kw: {"intents": [{"id": "i", "handle": "h", "status": "queued"}]}
+        self.bridge.api.run_review = review
+        self.assertEqual(self.bridge._review_and_ingest(), 2)
+        self.assertFalse(self.store.pending())
+        self.assertEqual(len(self.observed), 1)
+        self.assertEqual(len(self.observed[0][1]["tools"]), 4)
+        self.assertEqual(self.observed[0][1]["user"], "Updated")
+
+    def test_local_rpc_can_connect_behind_a_burst_of_hook_wakes(self):
+        # Delay accept like a busy worker. No handler or model needs to run.
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            path = str(Path(root) / "probe.sock")
+            with _BridgeServer(path, None):
+                for _ in range(12):
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(1)
+                        client.connect(path)
+                        client.sendall(b'{"method":"wake"}\n')
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(1)
+                    client.connect(path)
+
+    def test_recovery_releases_its_read_snapshot_before_a_concurrent_hook_commits(self):
+        events = [self.event("UserPromptSubmit", chat, prompt="first") for chat in "abc"]
+        writer = Store(self.bridge.settings.state)
+        self.addCleanup(writer.close)
+        seen = []
+
+        def register(store, identifier, payload, **kwargs):
+            seen.append(identifier)
+            if len(seen) == 1:
+                writer.capture(dict(payload, session_id="new", prompt="concurrent"))
+
+        with patch("hermes_codex_learning.daemon.register_delegation", side_effect=register):
+            self.bridge.recover_context()
+            self.assertEqual(seen, events)
+            self.assertEqual(self.store.get("recovery-cursor"), 3)
+            self.bridge.recover_context()
+            self.assertEqual(len(seen), 4)
+            self.assertEqual(self.store.get("recovery-cursor"), 4)
+
+    def test_background_checks_scope_even_when_the_prompt_opens_the_batch(self):
+        self.event("UserPromptSubmit", prompt="Scoped")
+        self.event("PreToolUse", tool_name="Bash", tool_use_id="wrong", bridge_project="/elsewhere")
+        self.event("Stop", last_assistant_message="Done")
+        codex_ingest.fold_pending(self.store, lambda: False)
+        self.bridge.ingest()
+        self.assertEqual(json.loads(self.db.execute("SELECT payload FROM turns").fetchone()[0])["tools"], {})
+
+    def test_a_waiting_terminal_does_not_hide_another_chat_behind_a_long_tail(self):
+        self.event("Stop", last_assistant_message="Done")
+        self.tools(270)
+        independent = self.event("UserPromptSubmit", "b", prompt="Ready now")
+        queries = []
+        self.db.set_trace_callback(queries.append)
+        try:
+            self.assertEqual(codex_ingest.fold_pending(self.store, lambda: False), 1)
+        finally:
+            self.db.set_trace_callback(None)
+        self.assertEqual([r[0] for r in self.db.execute("SELECT id FROM events WHERE delivered IS NOT NULL")],
+                         [independent])
+        # Loading one batch is enough to find the terminal. Do not read every tool body behind it.
+        self.assertLessEqual(sum("SELECT * FROM events WHERE rowid=" in sql for sql in queries), 65)
+
+    def test_background_folds_rollback_and_respect_order_on_owner_replay(self):
+        self.event("UserPromptSubmit", prompt="Atomic")
+        self.tools(1)
+        stop = self.event("Stop", last_assistant_message="Done")
+        self.db.execute("""CREATE TEMP TRIGGER fail_open BEFORE UPDATE OF delivered ON events
+            WHEN json_extract(NEW.payload,'$.hook_event_name')='PostToolUse'
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            codex_ingest.fold_pending(self.store, lambda: False)
+        self.assertEqual(len(self.store.pending()), 4)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+        self.db.execute("DROP TRIGGER fail_open")
+        self.assertEqual(codex_ingest.fold_pending(self.store, lambda: False), 3)
+        self.assertEqual(codex_ingest.fold_pending(self.store, lambda: False), 0)
+        self.assertEqual([r["id"] for r in self.store.pending()], [stop])
+        self.bridge.ingest()
+        self.assertEqual([v[2] for v in self.observed], [stop])
+
+    def test_only_live_slow_operations_lend_the_queue_and_always_join_on_drain(self):
+        self.bridge.api.read = lambda **kw: {"intents": []}
+        with patch.object(codex_ingest.threading, "Thread") as worker:
+            self.bridge._review_and_ingest()
+            with patch.object(self.bridge, "_publish"):
+                self.bridge.publish()
+            worker.assert_not_called()
+
+        def publishing():
+            self.event("UserPromptSubmit", prompt="During publication")
+            deadline = time.monotonic() + 3
+            while self.store.pending() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(self.store.pending())
+            self.bridge.rpc("quiesce_for_update", {})
+            self.event("Stop", last_assistant_message="After drain")
+            raise RuntimeError("interrupted publication")
+
+        with patch.object(self.bridge, "_publish", side_effect=publishing):
+            with self.assertRaisesRegex(RuntimeError, "interrupted publication"):
+                self.bridge.publish(live=True)
+        self.assertFalse(any(t.name == "codex-open-turns" for t in threading.enumerate()))
+        self.assertEqual(len(self.store.pending()), 1)
+        self.assertEqual(self.observed, [])
+
+    def test_background_folding_stays_inside_open_codex_turns(self):
+        self.store.set("excluded-chat:excluded", True)
+        for chat, fields in (("foreign", {"bridge_executor": "other"}), ("excluded", {}),
+                             ("projected", {"bridge_evidence_mode": "workflow-v1"}),
+                             ("denied", {"bridge_admission": {"allowed": False}})):
+            self.event("UserPromptSubmit", chat, prompt="Excluded", **fields)
+        self.event("UserPromptSubmit", "normal", prompt="Ready")
+        self.event("Interrupt", "normal")
+        self.event("UserPromptSubmit", "normal", "later", prompt="Later")
+        self.assertEqual(codex_ingest.fold_pending(self.store, lambda: True), 0)
+        self.assertEqual(codex_ingest.fold_pending(self.store, lambda: False), 1)
+        self.assertEqual([row[0] for row in self.db.execute("SELECT chat FROM turn_facts")], ["normal"])
+        self.assertEqual(len(self.store.pending()), 6)
+        with patch.object(codex_ingest.threading, "Thread") as thread:
+            for stop, policy in ((True, {}), (False, {"mode": "assessed"})):
+                with codex_ingest.while_busy(SimpleNamespace(data_policy=policy),
+                                             self.bridge.stop, SimpleNamespace(is_set=lambda: stop)):
+                    pass
+            thread.assert_not_called()
+
+    def test_large_mixed_unicode_turn_keeps_canonical_utf8_digest_and_sqlite_text(self):
+        body = {"user": "中文 📊", "tools": {"tool": {"result": "a" * (2 << 20)}},
+                "source": {"chat": "a", "turn": "t"}, "evidence_provenance": {}, "status": "running"}
+        expected = dumps(body).encode()
+        encoded, revision = normalize.encode_turn(body)
+        self.assertIsInstance(encoded, bytes)
+        self.assertTrue(encoded == expected)
+        self.assertEqual(revision, hashlib.sha256(expected).hexdigest())
+        with self.db:
+            normalize._save_turn(self.store, "id", body, encoded, revision)
+        kind, payload = self.db.execute("SELECT typeof(payload), payload FROM turns").fetchone()
+        self.assertEqual(kind, "text")
+        self.assertEqual(json.loads(payload), body)
+
+    def test_turn_index_upgrades_legacy_triggers_without_losing_facts(self):
+        self.retry_turn("prior", user="")
+        self.db.executescript("""
+            DROP TRIGGER turn_facts_UPDATE;
+            CREATE TRIGGER turn_facts_UPDATE AFTER UPDATE ON turns BEGIN
+                SELECT json_extract(NEW.payload,'$.status');
+            END;
+        """)
+        turn_index.initialize(self.db)
+        version = self.db.execute("PRAGMA schema_version").fetchone()[0]
+        turn_index.initialize(self.db)
+        self.assertEqual(self.db.execute("PRAGMA schema_version").fetchone()[0], version)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM turn_facts").fetchone()[0], 1)
+        self.retry_turn("other", observed=True, coverage=["background_exit_pending"],
+                        tools={"t": {"background_session": {"pending_exit_event": "e"}}})
+        with self.db:
+            self.db.execute("UPDATE turns SET payload=json_set(payload,'$.status','interrupted',"
+                            "'$.source.chat','new chat','$.user','x'),activity=2 WHERE id='prior'")
+        projected = self.db.execute("SELECT " + turn_index._projection("") + " FROM turns ORDER BY id")
+        self.assertEqual([tuple(row) for row in projected],
+                         [tuple(row) for row in self.db.execute("SELECT * FROM turn_facts ORDER BY id")])
 
     def test_abort_rolls_back_snapshot_and_delivery_then_retries(self):
         self.event("UserPromptSubmit", prompt="Atomic")
