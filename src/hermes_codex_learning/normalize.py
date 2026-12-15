@@ -7,6 +7,7 @@ import json
 import re
 import time
 
+from . import codex_parts
 from .claude_hooks import EXECUTOR as CLAUDE, MISSING_STOP, STOP_FAILURE
 from .store import Store, digest, dumps
 from .turn_index import compact_header
@@ -123,12 +124,17 @@ def _background_poll_targets(data, event):
             and background["transcript_ref"] == transcript]
 
 
-def _load_turn(store, key):
+def _load_turn(store, key, *, lazy=False):
     row = store.db.execute("SELECT payload,revision,observed_revision FROM turns WHERE id=?", (key,)).fetchone()
     if not row:
         return None, None
     # Do not pin the serialized copy while folding or saving the new revision.
-    return json.loads(row["payload"]), {"revision": row["revision"], "observed_revision": row["observed_revision"]}
+    data = json.loads(row["payload"])
+    parts = codex_parts.references(data)
+    if parts:
+        codex_parts.restore(store.db, key, data, lazy=lazy)
+    return data, {"revision": row["revision"], "observed_revision": row["observed_revision"],
+                  "size": len(row["payload"]), "parts": parts}
 
 
 def _new_turn(event):
@@ -157,6 +163,8 @@ def merge_event(store: Store, row: dict) -> dict | None:
         return None
     with store.db:
         _save_turn(store, key, data, encoded, revision)
+        if previous and previous["parts"]:
+            codex_parts.clear(store.db, key)
     return data
 
 
@@ -360,12 +368,21 @@ def _save_turn(store, key, data, encoded, revision):
         store.db.execute("INSERT OR REPLACE INTO latest_turns VALUES (?,?,?)", (session, key, now))
 
 
+def checkpoint_codex_turns(store):
+    """Before handing off to an older build, leave self-contained open rows."""
+    keys = store.db.execute("SELECT DISTINCT turn_id FROM codex_open_parts").fetchall()
+    for (key,) in keys:
+        data, _ = _load_turn(store, key)
+        encoded, revision = encode_turn(data)
+        with store.db, compact_header(store.db, key, data, encoded):
+            store.db.execute("UPDATE turns SET payload=CAST(? AS TEXT),revision=? WHERE id=?",
+                             (encoded, revision, key))
+            codex_parts.clear(store.db, key)
+        del data, encoded
+
 
 def merge_open_tools(store: Store, rows: list, start: int, *, background=False) -> int:
     """Fold only open Codex turns. A busy native owner may also yield a fresh prompt."""
-    minimum = 1 if background else 2
-    if start + minimum > len(rows):
-        return 0
     events = []
     for index in range(start, len(rows)):
         event = json.loads(rows[index]["payload"])
@@ -386,13 +403,13 @@ def merge_open_tools(store: Store, rows: list, start: int, *, background=False) 
             break
         pair = identity
         events.append(event)
-    if len(events) < minimum:
+    if not events:
         return 0
     key = digest(list(pair))
     if (store.get("excluded-chat:" + pair[0]) or store.get("withheld-turn:" + key)
             or store.get("background-observation:" + key)):
         return 0
-    data, previous = _load_turn(store, key)
+    data, previous = _load_turn(store, key, lazy=True)
     prompt = events[0]["hook_event_name"] == "UserPromptSubmit"
     if prompt and not previous:
         data = _new_turn(events[0])
@@ -409,10 +426,20 @@ def merge_open_tools(store: Store, rows: list, start: int, *, background=False) 
             return 0  # Scope mismatch. Nothing persisted, replay through the normal guards.
     # No observation can be made before the terminal hook. Do the expensive
     # encoding before taking the writer lock shared with host capture.
-    encoded, revision = encode_turn(data)
     chunk = rows[start:start + len(events)]
     last = chunk[-1]
+    existing = previous["parts"] if previous else set()
+    size = (previous["size"] if previous else 0) + sum(len(row["payload"]) for row in chunk)
+    changes = codex_parts.split(data, existing) if existing or size >= codex_parts.SPLIT_AT else None
+    encoded, revision = encode_turn(data)
+    if not changes and len(encoded) >= codex_parts.SPLIT_AT:
+        # The size estimate above counts characters. UTF-8 may cross the limit.
+        changes = codex_parts.split(data, existing)
+        if changes[0]:
+            encoded, revision = encode_turn(data)
     with store.db:
+        if changes:
+            codex_parts.persist(store.db, key, *changes)
         _save_turn(store, key, data, encoded, revision)
         now = time.time()
         updated = store.db.executemany("UPDATE events SET delivered=?,error=NULL WHERE id=? AND delivered IS NULL",

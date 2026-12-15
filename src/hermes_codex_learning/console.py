@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import turn_index
+from . import codex_parts, turn_index
 from .approvals import ID_PATTERN, pending_proposal_id
 from .config import Settings
 from .evidence import selections as extract_prompt_selections
@@ -774,19 +774,23 @@ def _enrich_turns_context(settings: Settings, store: ReadStore, items: list[dict
             key = stable_digest([chat, turn])
             # The workbench displays the tool count. Keep full tool results
             # out of Python, including image data from long design sessions.
-            row = store.db.execute(
-                """SELECT CASE WHEN ? THEN json_extract(payload,'$.user','$.assistant','$._evidence_mode','$.host_context')
-                               ELSE json_array(NULL,NULL,json_extract(payload,'$._evidence_mode'),
-                                      json_object('relation',json_extract(payload,'$.host_context.relation'))) END AS fields,
-                          CASE WHEN json_type(payload,'$.tools') IN ('object','array')
-                               THEN (SELECT COUNT(*) FROM json_each(turns.payload,'$.tools')) ELSE 0 END AS tool_count
-                   FROM turns WHERE id=? AND json_extract(payload,'$.source.host') IS ?
-                     AND json_extract(payload,'$.source.project') IS ?""",
-                (bodies_allowed, key, host, project),
-            ).fetchone()
-            if row:
-                raw_user, raw_assistant, mode, host_ctx = json.loads(row["fields"])
-                tool_count = row["tool_count"]
+            with codex_parts.snapshot(store.db):
+                row = store.db.execute(
+                    """SELECT CASE WHEN ? THEN json_extract(payload,'$.user','$.assistant','$._evidence_mode','$.host_context')
+                                   ELSE json_array(NULL,NULL,json_extract(payload,'$._evidence_mode'),
+                                          json_object('relation',json_extract(payload,'$.host_context.relation'))) END AS fields,
+                              CASE WHEN ? THEN json_extract(payload,'$._codex_parts.user') END AS prompt_part,
+                              CASE WHEN json_type(payload,'$.tools') IN ('object','array')
+                                   THEN (SELECT COUNT(*) FROM json_each(turns.payload,'$.tools')) ELSE 0 END AS tool_count
+                       FROM turns WHERE id=? AND json_extract(payload,'$.source.host') IS ?
+                         AND json_extract(payload,'$.source.project') IS ?""",
+                    (bodies_allowed, bodies_allowed, key, host, project),
+                ).fetchone()
+                if row:
+                    raw_user, raw_assistant, mode, host_ctx = json.loads(row["fields"])
+                    if row["prompt_part"]:
+                        raw_user = codex_parts.read_part(store.db, key, row["prompt_part"])
+                    tool_count = row["tool_count"]
 
         gaps = set((item.get("coverage") or {}).get("gaps") or [])
         turn_status = (item.get("execution") or {}).get("turn_status")

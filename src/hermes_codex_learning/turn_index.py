@@ -18,7 +18,7 @@ _FIELDS = {
     "host": "json_extract({row}payload,'$.source.host')",
     "mode": "json_extract({row}payload,'$._evidence_mode')",
     "request_event": "json_extract({row}payload,'$.evidence_provenance.request_event')",
-    "has_user": "json_extract({row}payload,'$.user')<>''",
+    "has_user": "COALESCE(json_extract({row}payload,'$.user'),json_extract({row}payload,'$._codex_parts.user'))<>''",
     "pending_exit": """CASE WHEN json_extract({row}payload,'$.coverage') LIKE '%background_exit_pending%'
         THEN EXISTS (SELECT 1 FROM json_each({row}payload,'$.tools') AS tool
                      WHERE json_extract(tool.value,'$.background_session.pending_exit_event') IS NOT NULL)
@@ -45,6 +45,8 @@ def compact_header(db, key, data, encoded):
         return
     header = {name: data.get(name) for name in ("source", "status", "_ended_by", "_evidence_mode", "coverage")}
     header["user"] = None if data.get("user") is None else "x" if data["user"] else ""
+    if data.get("_codex_parts", {}).get("user"):
+        header["user"] = "x"
     header["evidence_provenance"] = {"request_event": data.get("evidence_provenance", {}).get("request_event")}
     header["tools"] = [{"background_session": {"pending_exit_event": True}}
                        for tool in data["tools"].values()

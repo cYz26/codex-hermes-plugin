@@ -154,14 +154,15 @@ def _parent_turns(store, settings, source, relation, selected=()):
     parent, cutoff = relation["parent_chat"], relation["fork_ordinal_exclusive"]
     if parent == source["chat"] or store.get("excluded-chat:" + parent):
         return [], [{"reason":"parent_context_excluded"}]
-    from . import turn_index
-    rows = store.db.execute(f"SELECT payload FROM turns WHERE id IN (SELECT id FROM {turn_index.source(store)} "
-                            "WHERE chat=? AND host=? AND project=?)", (parent,source["host"],source["project"])).fetchall()
+    from . import codex_parts, turn_index
+    with codex_parts.snapshot(store.db):
+        rows = [codex_parts.restore(store.db, key, json.loads(payload)) for key, payload in store.db.execute(
+            f"SELECT id,payload FROM turns WHERE id IN (SELECT id FROM {turn_index.source(store)} "
+            "WHERE chat=? AND host=? AND project=?)", (parent,source["host"],source["project"]))]
     from .policy import admit
     from .normalize import observation
     from .host_evidence import supplement
-    for row in rows:
-        body = json.loads(row[0])
+    for body in rows:
         turn = body["source"]["turn"]
         if store.get("withheld-turn:" + digest([parent,turn])):
             gaps.append({"turn":turn,"reason":"parent_turn_not_admitted"})

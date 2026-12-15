@@ -5,7 +5,7 @@ import hmac
 import json
 import time
 
-from . import read_receipts
+from . import codex_parts, read_receipts
 from .claude_hooks import EXECUTOR as CLAUDE, POST_TOOL_SUCCESS, SHELL_FAILURE_EXIT, has_test_result
 from .normalize import _execution_result
 from .store import digest, dumps
@@ -132,6 +132,12 @@ def _outcome_source(tool, evidence_mode):
 
 def test_references(store, project, chat, turn):
     """List captured test references without returning commands or output."""
+    with codex_parts.snapshot(store.db):
+        return _test_references(store, project, chat, turn)
+
+
+def _test_references(store, project, chat, turn):
+    key = digest([chat, turn])
     captured = store.db.execute("""
         SELECT json_extract(payload,'$.tool_use_id') AS tool_id
         FROM events
@@ -146,12 +152,14 @@ def test_references(store, project, chat, turn):
           json_extract(t.payload,'$.source.executor'), json_extract(t.payload,'$._ended_by')
         FROM turns t JOIN json_each(t.payload,'$.tools') tool
         WHERE t.id=? AND json_extract(t.payload,'$.source.project')=?
-    """, (digest([chat, turn]), project))
+    """, (key, project))
     for tool_id, raw, evidence_mode, executor, ended_by in rows:
         tool = json.loads(raw)
+        codex_parts.restore_fields(store.db, key, tool, fields=("arguments",))
         recognized = tool.get("name") == "workflow_test" if evidence_mode == MODE else _is_test(tool)
         if not recognized:
             continue
+        codex_parts.restore_fields(store.db, key, tool)
         outcome = _test_outcome(tool, evidence_mode, executor)
         if outcome in {"completed", "failed"}:
             outcomes[tool_id] = {"outcome": outcome, "outcome_source": _outcome_source(tool, evidence_mode)}
@@ -261,16 +269,19 @@ def record(store, token, project, stage, events):
 
 
 def _test_evidence(store, project, event):
-    row = store.db.execute("SELECT payload FROM turns WHERE id=?",
-                           (digest([event["chat"], event["turn"]]),)).fetchone()
-    if not row:
-        return "awaiting_ingestion", None
-    data = json.loads(row[0])
-    if data["source"]["project"] != project:
-        return "reference_outside_project", None
-    if data.get("status") == "retired":
-        return "evidence_retired", None
-    tool = data["tools"].get(event["tool_call"])
+    key = digest([event["chat"], event["turn"]])
+    with codex_parts.snapshot(store.db):
+        row = store.db.execute("SELECT payload FROM turns WHERE id=?", (key,)).fetchone()
+        if not row:
+            return "awaiting_ingestion", None
+        data = json.loads(row[0])
+        if data["source"]["project"] != project:
+            return "reference_outside_project", None
+        if data.get("status") == "retired":
+            return "evidence_retired", None
+        tool = data["tools"].get(event["tool_call"])
+        if tool:
+            codex_parts.restore_fields(store.db, key, tool)
     executor = data["source"].get("executor")
     if tool and (outcome := _test_outcome(tool, data.get("_evidence_mode"), executor)) in {"completed", "failed"}:
         return outcome, _outcome_source(tool, data.get("_evidence_mode"))

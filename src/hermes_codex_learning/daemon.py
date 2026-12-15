@@ -30,7 +30,7 @@ from .review_receipt import ReviewWrites, receipt_text
 from .review_summary import capture_review_summary
 from .review_retries import ReviewRetryQueue
 from .store import Store, atomic_json, digest, dumps
-from . import codex_ingest, native_reads, turn_index
+from . import codex_ingest, codex_parts, native_reads, turn_index
 
 
 class Bridge:
@@ -781,6 +781,7 @@ class Bridge:
             # Never hold the hook writer lock while decoding the next history.
             key = row["id"]
             data = json.loads(self.store.db.execute("SELECT payload FROM turns WHERE id=?", (key,)).fetchone()[0])
+            codex_parts.restore(self.store.db, key, data)
             end_without_stop(data, "stale_timeout")
             encoded, revision = encode_turn(data)
             with self.store.db, turn_index.compact_header(self.store.db, key, data, encoded):
@@ -788,6 +789,7 @@ class Bridge:
                     "UPDATE turns SET payload=CAST(? AS TEXT),revision=?,stopped=COALESCE(stopped, ?) WHERE id=?",
                     (encoded, revision, now, key),
                 )
+                codex_parts.clear(self.store.db, key)
             reaped += 1
             del encoded, data
             if self._wake.is_set() or self.drain.is_set() or self.stop.is_set():
@@ -1759,6 +1761,9 @@ def run(settings: Settings, api, review_writes: ReviewWrites | None = None) -> i
         signal.signal(signum, lambda *_: (bridge.stop.set(), api.cancel()))
     try:
         bridge.loop()
+        if bridge.drain.is_set():
+            from .normalize import checkpoint_codex_turns
+            checkpoint_codex_turns(bridge.store)
     finally:
         server.shutdown()
         server.server_close()

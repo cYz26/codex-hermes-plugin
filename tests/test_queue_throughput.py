@@ -253,6 +253,140 @@ class ConsumptionTests(unittest.TestCase):
         self.assertEqual(self.observed[0][1]["status"], "completed")
         self.assertEqual(len(self.observed[0][1]["tools"]), 25)
 
+    def test_large_codex_append_is_incremental_and_restarts_with_exact_terminal_bytes(self):
+        large = "长📦" + "x" * (1 << 20)
+        self.event("UserPromptSubmit", prompt="Long")
+        self.event("PreToolUse", tool_name="exec_command", tool_use_id="job", tool_input={"cmd":large})
+        self.event("PostToolUse", tool_name="exec_command", tool_use_id="job", tool_response={"session_id":93})
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="other",
+                   tool_response={"exit_code":0, "output":large})
+        self.assertEqual(self.bridge.ingest(), 4)
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="small", tool_response={"exit_code":0})
+        self.assertEqual(self.bridge.ingest(), 1)
+        self.assertLess((self.store.root / "bridge.sqlite-wal").stat().st_size, 256 << 10)
+        self.store.close()
+        bridge = Bridge(self.bridge.settings, self.bridge.api)
+        self.addCleanup(bridge.store.close)
+        store = bridge.store
+        fields = dict(session_id="a", turn_id="t", bridge_host="host", cwd=str(self.home),
+                      bridge_project=str(self.home))
+        store.capture(dict(fields, hook_event_name="PostToolUse", tool_use_id="poll", tool_name="write_stdin",
+                           tool_input={"session_id":93}, tool_response={"exit_code":0, "output":"ok"}))
+        self.assertEqual(codex_ingest.fold_pending(store, lambda: False), 1)
+        stop = store.capture(dict(fields, hook_event_name="Stop", last_assistant_message="done"))
+        self.assertEqual(bridge.ingest(), 1)
+        self.assertEqual([v[2] for v in self.observed], [stop])
+        reference = Store(self.home / "reference")
+        self.addCleanup(reference.close)
+        for row in store.db.execute("SELECT * FROM events ORDER BY created,id"):
+            merge_event(reference, row)
+        expected = reference.db.execute("SELECT payload,revision FROM turns").fetchone()
+        actual = store.db.execute("SELECT payload,revision,observed_revision FROM turns").fetchone()
+        self.assertTrue(tuple(actual[:2]) == tuple(expected))
+        self.assertEqual(actual[1], actual[2])
+        self.assertFalse(store.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+
+    def test_large_codex_write_and_delivery_rollback_together(self):
+        self.event("UserPromptSubmit", prompt="Atomic")
+        self.bridge.ingest()
+        first = self.event("PostToolUse", tool_name="Bash", tool_use_id="a",
+                           tool_response={"exit_code":0,"output":"x" * (1 << 20)})
+        self.db.execute("""CREATE TEMP TRIGGER fail_part BEFORE UPDATE OF delivered ON events
+                           BEGIN SELECT RAISE(ABORT,'rollback'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "rollback"):
+            self.bridge.ingest()
+        self.assertFalse(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        self.assertEqual([x["id"] for x in self.store.pending()], [first])
+        self.assertFalse(json.loads(self.db.execute("SELECT payload FROM turns").fetchone()[0])["tools"])
+        self.db.execute("DROP TRIGGER fail_part")
+        self.assertEqual(self.bridge.ingest(), 1)
+        self.assertTrue(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        self.event("Interrupt")
+        self.bridge.ingest()
+        self.assertEqual(self.observed[0][1]["status"], "interrupted")
+        self.assertFalse(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+
+    def test_large_prompt_can_be_checkpointed_for_an_older_worker(self):
+        from hermes_codex_learning import console
+        prompt = "评估" * (1 << 19)
+        self.event("UserPromptSubmit", prompt=prompt)
+        self.tools(1)
+        self.bridge.ingest()
+        self.assertLess(self.db.execute("SELECT length(payload) FROM turns").fetchone()[0], 16384)
+        self.assertEqual(self.db.execute("SELECT has_user FROM turn_facts").fetchone()[0], 1)
+        # Exercise the workbench read without re-scanning the original prompt.
+        with patch.object(console, "_extract_task_and_quote", return_value=("ok", None, None)) as extract:
+            item = {"source": {"project": str(self.home), "host": "host", "chat":"a", "turn":"t"},
+                    "capture": {"body_retained": True}}
+            console._enrich_turns_context(self.bridge.settings, self.store, [item])
+            self.assertTrue(extract.call_args.args[1] == prompt)
+            self.assertEqual(item["context"]["tool_count"], 1)
+        prior = self.db.execute("SELECT activity FROM turns").fetchone()[0]
+        normalize.checkpoint_codex_turns(self.store)
+        payload, revision, activity = self.db.execute("SELECT payload,revision,activity FROM turns").fetchone()
+        self.assertTrue(json.loads(payload)["user"] == prompt)
+        self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), revision)
+        self.assertEqual(activity, prior)
+        self.assertFalse(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        self.assertFalse(self.observed)
+
+    def test_open_parts_preserve_feedback_timeout_and_late_stop(self):
+        from hermes_codex_learning.feedback import test_references
+        self.event("UserPromptSubmit", prompt="Testing")
+        result = {"exit_code":0, "output":"x" * (1 << 20)}
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="test", bridge_action="test",
+                   tool_input={"command":"pytest", "flags":"x" * 4096}, tool_response=result)
+        self.bridge.ingest()
+        self.assertEqual(test_references(self.store, str(self.home), "a", "t")[0]["outcome"], "completed")
+        self.assertTrue(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        with self.db:
+            self.db.execute("UPDATE turns SET activity=0")
+        self.assertEqual(self.bridge.reap_stale_turns(), 1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        data = json.loads(self.db.execute("SELECT payload FROM turns").fetchone()[0])
+        self.assertTrue(data["tools"]["test"]["result"] == result)
+        self.event("Stop", last_assistant_message="late")
+        self.bridge.ingest()
+        self.assertEqual(len(self.observed), 1)
+        self.assertTrue(self.observed[0][1]["tools"][0]["result"] == result)
+
+    def test_missing_part_leaves_terminal_pending_and_cannot_reach_native(self):
+        self.event("UserPromptSubmit", prompt="Testing")
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="bad",
+                   tool_response={"exit_code":0, "output":"x" * (1 << 20)})
+        self.bridge.ingest()
+        with self.db:
+            self.db.execute("UPDATE codex_open_parts SET body=x'00'")
+        terminal = self.event("Stop", last_assistant_message="end")
+        with self.assertRaisesRegex(ValueError, "corrupt"):
+            self.bridge.ingest()
+        self.assertEqual([r["id"] for r in self.store.pending()], [terminal])
+        self.assertFalse(self.observed)
+
+    def test_shared_body_replacement_and_read_snapshot_during_terminal(self):
+        from hermes_codex_learning import codex_parts
+        from hermes_codex_learning.store import ReadStore
+        self.event("UserPromptSubmit", prompt="Repeated")
+        repeated = {"exit_code":0, "output":"x" * (1 << 20)}
+        for call in ("x", "y"):
+            self.event("PostToolUse", tool_name="Bash", tool_use_id=call, tool_response=repeated)
+        self.bridge.ingest()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM codex_open_parts").fetchone()[0], 1)
+        self.event("PostToolUse", tool_name="Bash", tool_use_id="x", tool_response={"exit_code":1})
+        self.bridge.ingest()
+        reader = ReadStore(self.store.root)
+        self.addCleanup(reader.close)
+        with codex_parts.snapshot(reader.db):
+            key, body = reader.db.execute("SELECT id,payload FROM turns").fetchone()
+            self.event("Stop", last_assistant_message="End")
+            self.bridge.ingest()
+            data = codex_parts.restore(reader.db, key, json.loads(body))
+            self.assertEqual(data["tools"]["x"]["result"], {"exit_code":1})
+            self.assertTrue(data["tools"]["y"]["result"] == repeated)
+        self.assertFalse(reader.db.execute("SELECT 1 FROM codex_open_parts").fetchone())
+        self.assertTrue(self.observed[0][1]["tools"][1]["result"] == repeated)
+
     def test_codex_capture_keeps_up_during_a_blocking_review_without_native_reentry(self):
         def review(handle, intent, **kwargs):
             self.event("SessionStart", turn=None)

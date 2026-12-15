@@ -89,6 +89,12 @@ class Store:
             CREATE TABLE IF NOT EXISTS turns (
               id TEXT PRIMARY KEY, payload TEXT NOT NULL, revision TEXT NOT NULL,
               observed_revision TEXT, stopped REAL, activity REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS codex_open_parts (
+              turn_id TEXT NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
+              PRIMARY KEY(turn_id,digest));
+            CREATE TRIGGER IF NOT EXISTS codex_open_parts_delete AFTER DELETE ON turns BEGIN
+              DELETE FROM codex_open_parts WHERE turn_id=OLD.id;
+            END;
             CREATE TABLE IF NOT EXISTS notices (
               seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
               payload TEXT NOT NULL, created REAL NOT NULL);
