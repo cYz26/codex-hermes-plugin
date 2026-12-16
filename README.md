@@ -2,7 +2,7 @@
 
 Codex 和 Claude Code 使用各自的宿主插件，共用一个 Hermes 学习服务。服务从获准的执行证据学习，向同一工作区召回项目记忆，并在发布检查通过后共享通用技能。插件和服务应部署在实际执行任务的宿主上：本地 macOS 使用 launchd，Linux／SSH 使用 systemd。
 
-当前源码版本为 **0.12.0**。固定原生版本及补丁见[兼容清单](./patches/compatibility.json)。面向 **Hermes v1.0.0** 的适配更新了[原生复盘、技能整理与效果反馈](./docs/NATIVE-FIRST-OPTIMIZATION.zh-CN.md)。已安装服务的能力取决于实际加载的构建和补丁。
+当前插件版本为 **0.12.0**。已适配 **Hermes v1.0.4**，可跟随本机官方安装，验证通过后使用相同的上游提交和 Python 依赖环境。学习补丁只应用于后台的独立源码目录。详见[升级流程](./docs/UPDATES.zh-CN.md)和[兼容清单](./patches/compatibility.json)。v1.0.0 引入的[原生复盘、技能整理与效果反馈](./docs/NATIVE-FIRST-OPTIMIZATION.zh-CN.md)继续保留。
 
 0.11.0 整合 [Codex 与原生 Hermes 共用学习服务](./docs/SHARED-LEARNING.zh-CN.md)、**Hermes v0.23.2** 兼容适配、后台进程待退出回合观察、精确版本发布审查与只读日审，并完成云端开发机与跨端维护修复：企业出口代理与 GitHub 限流恢复、原生更新重入保护、分版本 site 适配与受管 CLI 绑定、企业专用环境下的共享学习边界保护，以及 macOS Python 3.9 通知接收器兼容。见 [0.11.0 发布说明](./docs/RELEASE-0.11.0.zh-CN.md)。
 

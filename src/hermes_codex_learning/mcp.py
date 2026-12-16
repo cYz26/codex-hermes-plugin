@@ -79,11 +79,16 @@ def handle(message: dict, settings: Settings) -> dict | None:
 
 
 def main() -> int:
-    settings = Settings.load()
+    config = Settings.configuration_path()
+    settings = Settings.load(config)
     for line in sys.stdin:
         message = {}
         try:
             message = json.loads(line)
+            # A stdio connection can outlive a worker upgrade. Keep the same
+            # profile, but re-read its atomically published runtime binding.
+            if message.get("method") == "tools/call" and message.get("params", {}).get("name") in {"update_status", "update_check"}:
+                settings = Settings.load(config)
             result = handle(message, settings)
             if result is None:
                 continue

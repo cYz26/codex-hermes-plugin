@@ -1,6 +1,6 @@
 # 文档索引
 
-当前源码版本为 **0.12.0**，同时包含本地 macOS 和云端 Linux／SSH 适配。固定原生版本及补丁以[兼容清单](../patches/compatibility.json)为准。参阅[原生复盘、技能整理与效果反馈](./NATIVE-FIRST-OPTIMIZATION.zh-CN.md)了解 v1.0.0 适配的启用条件。真实验收记录保留当时的版本和范围。
+当前插件版本为 **0.12.0**，同时包含本地 macOS 和云端 Linux／SSH 适配。参阅[升级流程](./UPDATES.zh-CN.md)了解 Hermes v1.0.4 及后续版本的自动跟随。固定原生版本及补丁以[兼容清单](../patches/compatibility.json)为准。真实验收记录保留当时的版本和范围。
 
 ## 平台入口
 
@@ -34,7 +34,7 @@
 | [自动反馈学习验证](./AUTOMATIC-FEEDBACK-VALIDATION.zh-CN.md) | 原生合同、真实模型合成实验与实际 Desktop 验收的边界 |
 | [企业专用环境学习](./ENTERPRISE-LEARNING.zh-CN.md) | 企业正文学习、配置绑定与企业内共享 |
 | [全局流程学习](./WORKFLOW-METADATA.zh-CN.md) | 固定流程投影、受限 review 和版本凭证 |
-| [更新流程](./UPDATES.zh-CN.md) | 候选验证、v0.23.1 适配、切换与回退 |
+| [更新流程](./UPDATES.zh-CN.md) | v1.0.4 适配、官方源码与依赖同步、候选验证、切换与回退 |
 | [兼容清单](../patches/compatibility.json) | 固定基线、补丁和原生测试集合 |
 | [插件图标](./design/hermes-learning-icon/README.md) | 源稿与标识出处 |
 

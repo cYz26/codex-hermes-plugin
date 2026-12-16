@@ -100,6 +100,34 @@ def git(source: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+def clone_checkout(official: Path, source: Path) -> None:
+    """Seed a fresh candidate with independent copy-on-write files, never App state."""
+    from .supervisor import _clone_file
+
+    # Only this commit's tracked regular files. Let Git materialize a checkout
+    # with symlinks/submodules, or a filesystem without copy-on-write support.
+    entries = git(source, "ls-tree", "-rz", "FETCH_HEAD").split("\0")[:-1]
+    if not entries or any(not entry.startswith(("100644 blob ", "100755 blob ")) for entry in entries):
+        return
+    parents = set()
+    for index, entry in enumerate(entries):
+        path = Path(entry.split("\t", 1)[1])
+        if path.is_absolute() or ".." in path.parts or ".git" in path.parts:
+            raise UpdateError("Invalid path in official checkout")
+        target = source / path
+        if target.parent not in parents:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            parents.add(target.parent)
+        if not _clone_file(official / path, target):
+            if index == 0:
+                return
+            raise UpdateError("File cloning became unavailable during checkout")
+    # A new index has no cached file stats. Force a byte check against the
+    # fetched Git objects before any patch, build, or candidate code runs.
+    git(source, "read-tree", "FETCH_HEAD")
+    git(source, "update-index", "--refresh")
+
+
 def catalog(root: Path = ROOT) -> dict:
     index = read_json(root / "patches/compatibility.json")
     if not index or index.get("schema") != 1 or index.get("learning_api") != 1:
@@ -399,8 +427,10 @@ class Updater:
                             assessment = {"state": "mechanism_review_required", "reason": "Cannot assess upstream mechanism changes",
                                           "error": f"{type(exc).__name__}: {exc}"}
                         state = assessment["state"]
-                if ((state == "current" and official_commit_id == recipes[current]["base_commit"])
-                        or (state == "available" and official_commit_id == recipes[tag]["base_commit"])):
+                # A desktop update can publish HEAD before its dependency generation.
+                # Don't spend an adapter attempt until that installation is usable.
+                if (official_commit_id and installed == tag and
+                        (tag == current or state in {"available", "mechanism_review_required", "adaptation_required"})):
                     from .official_runtime import inspect_official
 
                     try:
@@ -415,15 +445,14 @@ class Updater:
                             state, tag = "available", current
                 result.update(state=state, current=current, latest=release,
                               last_successful_check=result["checked_at"])
-                if state in {"available", "adaptation_required"} and version(tag) > version(current):
+                if state in {"available", "adaptation_required", "mechanism_review_required"}:
                     result["target"] = tag
-                elif state == "available":
-                    result["target"] = tag
-                if state == "current" and self.settings.source.parent.parent == self.directory / "candidates":
+                if (state == "current" and tag == current and tag in recipes
+                        and self.settings.source.parent.parent == self.directory / "candidates"):
                     active = self.runtime_info(self.settings.source)
                     if active["recipe"] != recipes[tag]["recipe"]:
                         result.update(state="available", target=tag, reason="Reviewed same-version learning adapter changed")
-                if assessment:
+                if assessment and state != "official_pending":
                     result.update(assessment=assessment, reason=assessment["reason"])
                 if state == "waiting_for_official":
                     result["target"] = tag
@@ -442,6 +471,30 @@ class Updater:
         return {**env, **self.settings.network_environment, "HERMES_HOME": str(home),
                 "HERMES_RUNTIME_DIR": str(tools), "GIT_TERMINAL_PROMPT": "0",
                 "PYTHONDONTWRITEBYTECODE": "1"}
+
+    @staticmethod
+    def configure_contracts(env: dict, interpreter: Path) -> None:
+        # The MCP manifests invoke python3 by name. launchd can otherwise select
+        # the system Python (3.9 on macOS) even inside a 3.14 verifier process.
+        # Keep the venv path intact, including when its interpreter is a symlink.
+        python3 = interpreter.with_name("python3")
+        if not python3.is_file() or not python3.samefile(interpreter) or not os.access(python3, os.X_OK):
+            raise UpdateError("Candidate verification requires python3 from the selected test environment")
+        env["HERMES_PYTHON"] = str(interpreter)
+        env["PATH"] = str(interpreter.parent) + os.pathsep + (env.get("PATH") or os.defpath)
+
+    @staticmethod
+    def native_contracts(source: Path, env: dict, log: Path, tests: list[str]) -> None:
+        # The upstream per-file watchdog and our whole-suite deadline are
+        # independent. Keep both bounded, and never retry a test assertion here.
+        argv = ["bash", "scripts/run_tests.sh", "-j", "2", *tests]
+        test_env = {**env, "HERMES_TEST_FILE_TIMEOUT": "600"}
+        try:
+            run_command(argv, cwd=source, env=test_env, log=log, timeout=1200)
+        except subprocess.TimeoutExpired:
+            with log.open("a") as stream:
+                stream.write("\nNative suite timed out after 1200s. Retrying the full suite once.\n")
+            run_command(argv, cwd=source, env=test_env, log=log, timeout=3600)
 
     def prepare(self, tag: str, *, official_source: Path | None = None,
                 upgrade_official: bool | None = None, preflight=False, _recipe: dict | None = None) -> dict:
@@ -517,6 +570,8 @@ class Updater:
                         if attempt == 2 or fetch_from != UPSTREAM:
                             raise
                         time.sleep(attempt + 1)
+                if binding:
+                    clone_checkout(official_source, source)
                 command("checkout", ["git", "-C", source, "checkout", "--detach", "FETCH_HEAD"])
                 if git(source, "rev-parse", "HEAD") != recipe["base_commit"]:
                     raise UpdateError("Official tag moved: fetched commit differs from approved recipe")
@@ -556,11 +611,12 @@ class Updater:
                     interpreter = runtime / "bin/python"
                 if binding:
                     record["fallback_python"] = str(interpreter)
-                env["HERMES_PYTHON"] = str(interpreter)
+                self.configure_contracts(env, interpreter)
                 if not recipe["native_tests"] or any(not (source / test).is_file() for test in recipe["native_tests"]):
                     raise UpdateError("Required native learning regression is missing")
-                command("native-contracts", ["bash", "scripts/run_tests.sh", "-j", "2", *recipe["native_tests"]],
-                        cwd=source, timeout=1200)
+                self.native_contracts(source, env, folder / "native-contracts.log", recipe["native_tests"])
+                record["gates"].append("native-contracts")
+                atomic_json(self.directory / "candidate.json", record)
                 if self.settings.site_manifest:
                     from .site_updates import prepare_site
                     prepare_site(self, recipe, record, interpreter, command)
@@ -705,15 +761,23 @@ class Updater:
         self.notice(result)
         if self.settings.update_mode != "auto":
             return result
-        if (self.settings.auto_adapt and not installed_only and
+        if (self.settings.auto_adapt and
                 result["state"] in {"adaptation_required", "mechanism_review_required"}
                 and result.get("latest", {}).get("tag")):
             from .adaptation import Adapter
-            adapted = Adapter(self).run(result["latest"]["tag"])
+            # The installed App may be ahead of the worker but behind GitHub.
+            # Follow that exact version first, even during an installed-only probe.
+            target = result.get("target", result["latest"]["tag"])
+            adapted = Adapter(self).run(target)
             self.notice(adapted)
             if adapted["state"] != "verified":
                 return adapted
-            return self.cycle(config=config)
+            # Re-read the binding once. A stale receipt or a moving checkout
+            # must not recurse into adaptation or advance a different release.
+            result = self.check(installed_only=True) if installed_only else self.check()
+            self.notice(result)
+            if result.get("target", result.get("latest", {}).get("tag")) != target:
+                return result
         preflight = result["state"] == "waiting_for_official" and self.settings.upgrade_official and config is not None
         if result["state"] != "available" and not preflight:
             return result

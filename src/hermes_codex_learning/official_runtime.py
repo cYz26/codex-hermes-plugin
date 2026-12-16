@@ -96,18 +96,6 @@ def lease_official_python(python: Path) -> None:
         os.close(lock)
 
 
-def installation_identity(source: Path) -> tuple[str, int | None]:
-    from .updates import git
-
-    key = hashlib.sha256(str(source).encode()).hexdigest()[:16]
-    facts = source.parent / "installs" / key / "facts.json"
-    try:
-        publication = facts.stat().st_mtime_ns
-    except FileNotFoundError:
-        publication = None
-    return git(source, "rev-parse", "HEAD"), publication
-
-
 def verify_update_target(target, tag: str, commit: str):
     if (target.channel != "stable" or target.repository.lower() != "nousresearch/hermes-agent"
             or target.ahead or target.commit != commit or target.version != tag.removeprefix("v")):

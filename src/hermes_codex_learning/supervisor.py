@@ -387,10 +387,21 @@ class Supervisor:
             transaction.update(site_publication="pending", site_error=type(exc).__name__)
         atomic_json(path, transaction)
 
+    def _check_updates(self, updater: Updater, installed_only: bool):
+        try:
+            result = updater.cycle(installed_only=installed_only, config=self.config)
+            # A failed release lookup must not hide a locally published App update.
+            if not installed_only and updater.settings.official_source and result["state"] == "check_failed":
+                installed_only = True
+                updater.cycle(installed_only=True, config=self.config)
+        except Exception as exc:
+            path = updater.directory / "official-status.json" if installed_only else updater.status_path
+            atomic_json(path, {"state": "check_failed", "checked_at": time.time(),
+                               "error": f"{type(exc).__name__}: {exc}"})
+
     def run(self):
         thread = None
         observed_official = None
-        next_official_probe = 0.0
         next_worker_probe = 0.0
         next_site_probe = 0.0
         with exclusive(self.updater.directory / "supervisor.lock"):
@@ -432,30 +443,18 @@ class Supervisor:
                                 pending = updater.directory / "request.json"
                                 if pending.exists():
                                     pending.replace(updater.directory / "failed-request.json")
+                            # Activation may have changed the binding used by the next check.
+                            continue
                         checked = read_json(updater.status_path, {}).get("checked_at", 0)
                         enabled = updater.settings.update_mode != "off"
                         remote_due = enabled and time.time() - checked >= updater.settings.update_interval
-                        installed_due = False
-                        if enabled and updater.settings.official_source and not remote_due and time.monotonic() >= next_official_probe:
-                            from .official_runtime import installation_identity
-
-                            next_official_probe = time.monotonic() + 30
-                            try:
-                                identity = installation_identity(updater.settings.official_source)
-                                previous_check = read_json(updater.directory / "official-status.json", {})
-                                installed_due = (identity != observed_official or previous_check.get("state") == "official_pending")
-                                observed_official = identity
-                            except (OSError, UpdateError):
-                                observed_official = None  # Retry after an official checkout move finishes.
+                        # A scheduled release check already inspects the installation.
+                        # Only startup or a newly enabled binding needs a separate check.
+                        official = updater.settings.official_source if enabled else None
+                        installed_due = official is not None and official != observed_official
+                        observed_official = official
                         if remote_due or installed_due:
-                            def cycle(updater=updater, installed_only=installed_due):
-                                try:
-                                    updater.cycle(installed_only=installed_only, config=self.config)
-                                except Exception as exc:
-                                    path = updater.directory / "official-status.json" if installed_only else updater.status_path
-                                    atomic_json(path, {"state": "check_failed", "checked_at": time.time(),
-                                                "error": f"{type(exc).__name__}: {exc}"})
-                            thread = threading.Thread(target=cycle, daemon=True)
+                            thread = threading.Thread(target=self._check_updates, args=(updater, not remote_due), daemon=True)
                             thread.start()
                     self.stop.wait(2)
             finally:

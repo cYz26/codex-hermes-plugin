@@ -1,5 +1,8 @@
+import io
+import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,6 +142,138 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(result["target"], "v0.23.0")
         self.assertEqual(result["official"]["stamp"], "published")
 
+    def run_update_schedule(self, *, ticks, last_remote, offline=False, mode="auto"):
+        config = self.home / "bridge.json"
+        atomic_json(config, {"home": str(self.home), "project": str(self.root), "source": str(self.root / "old"),
+                             "python": sys.executable, "updates": {"mode": mode, "official_source": str(self.root)}})
+        worker = SimpleNamespace(process=SimpleNamespace(poll=lambda: None), stop=lambda: None)
+        owner = Supervisor(config, worker=worker)
+        atomic_json(owner.updater.status_path, {"checked_at": last_remote})
+        calls = []
+        clock = SimpleNamespace(time=lambda: ticks[0], monotonic=lambda: ticks[0])
+
+        def check(updater, *, installed_only, config):
+            calls.append((clock.time(), installed_only))
+            if installed_only:
+                result = {"state": "official_pending", "checked_at": clock.time()}
+                atomic_json(updater.directory / "official-status.json", result)
+            else:
+                result = {"state": "check_failed" if offline else "current", "checked_at": clock.time()}
+                atomic_json(updater.status_path, result)
+            return result
+
+        def tick(_):
+            ticks.pop(0)
+            if not ticks:
+                owner.stop.set()
+
+        def inline(*, target, args=(), **kwargs):
+            return SimpleNamespace(start=lambda: target(*args), is_alive=lambda: False)
+
+        with patch("hermes_codex_learning.capture_health.watch"), \
+                patch.object(supervisor, "time", clock), patch.object(owner.stop, "wait", tick), \
+                patch.object(supervisor.threading, "Thread", side_effect=inline), patch.object(Updater, "cycle", check), \
+                patch("hermes_codex_learning.updates.git", return_value="same") as git:
+            owner.run()
+        git.assert_not_called()
+        return calls
+
+    def test_startup_checks_local_then_daily_check_includes_installed_even_if_pending(self):
+        start = 100000
+        ticks = [start, start + 30, start + 60, start + 86399, start + 86400, start + 86430]
+        self.assertEqual(self.run_update_schedule(ticks=ticks, last_remote=start),
+                         [(start, True), (start + 86400, False)])
+
+    def test_due_on_startup_coalesces_checks_and_offline_still_checks_local_once(self):
+        self.assertEqual(self.run_update_schedule(ticks=[100000, 100030], last_remote=0), [(100000, False)])
+        self.assertEqual(self.run_update_schedule(ticks=[100000, 100030], last_remote=0, offline=True),
+                         [(100000, False), (100000, True)])
+        self.assertEqual(self.run_update_schedule(ticks=[100000, 200000], last_remote=0, mode="off"), [])
+
+    def test_new_installed_release_runs_adapter_then_rechecks_only_that_install(self):
+        updater = Updater(replace(self.settings, official_source=self.root / "hermes-agent", auto_adapt=True))
+        target = "v1.99.0"
+        research = {"state": "mechanism_review_required", "current": "v1.0.0", "target": target,
+                    "latest": {"tag": target}, "official": {"tag": target, "commit": "a"*40}}
+        available = {**research, "state": "available"}
+        with patch.object(updater, "check", side_effect=[research, available]) as check, \
+                patch("hermes_codex_learning.adaptation.Adapter.run", return_value={"state": "verified"}) as adapt, \
+                patch.object(updater, "notice"), patch.object(updater, "request") as request, \
+                patch.object(updater, "prepare", return_value={"state": "ready"}) as prepare:
+            updater.cycle(installed_only=True, config=self.home / "bridge.json")
+        adapt.assert_called_once_with(target)
+        self.assertEqual([call.kwargs for call in check.call_args_list], [{"installed_only": True}]*2)
+        prepare.assert_called_once_with(target)
+        request.assert_called_once_with("apply", automatic=True)
+
+    def test_installed_tag_wins_over_newer_remote_when_learning_has_fallen_behind(self):
+        updater = Updater(replace(self.settings, official_source=self.root / "official", auto_adapt=True))
+        commit = "a"*40
+        with patch.object(updater, "current", return_value="v1.0.0"), \
+                patch("hermes_codex_learning.updates.git", side_effect=[commit, "v1.99.0"]), \
+                patch("hermes_codex_learning.official_runtime.inspect_official",
+                      return_value={"python": "/published/python", "stamp": "ready"}):
+            result = updater.check(fetch=lambda _: {"tag": "v1.99.1"}, compare=lambda *_: {"files": []})
+        self.assertEqual(result["target"], "v1.99.0")
+        with patch.object(updater, "check", return_value=result), patch.object(updater, "notice"), \
+                patch("hermes_codex_learning.adaptation.Adapter.run", return_value={"state": "plan_required"}) as adapt, \
+                patch.object(updater, "request") as request:
+            updater.cycle()
+        adapt.assert_called_once_with("v1.99.0")
+        request.assert_not_called()
+
+    def test_unknown_install_waits_for_dependencies_and_does_not_start_adapter(self):
+        updater = Updater(replace(self.settings, official_source=self.root / "official", auto_adapt=True))
+        with patch.object(updater, "current", return_value="v1.0.0"), \
+                patch("hermes_codex_learning.updates.git", side_effect=["a"*40, "v1.99.0"]), \
+                patch("hermes_codex_learning.official_runtime.inspect_official", side_effect=UpdateError("pending")):
+            result = updater.check(installed_only=True, compare=lambda *_: {"files": []})
+        self.assertEqual(result["state"], "official_pending")
+
+    def test_installed_probe_cannot_automatically_downgrade_a_verified_worker(self):
+        updater = Updater(replace(self.settings, official_source=self.root / "official"))
+        source = updater.directory / "candidates/v1.0.4-test/source"
+        updater.settings = replace(updater.settings, source=source)
+        recipes = catalog()
+        older = recipes["v1.0.0"]
+        with patch.object(updater, "runtime_info", return_value=recipes["v1.0.4"]), \
+                patch("hermes_codex_learning.updates.git", return_value=older["base_commit"]), \
+                patch("hermes_codex_learning.official_runtime.inspect_official",
+                      return_value={"python": "/older/python", "stamp": "older"}), \
+                patch.object(updater, "prepare") as prepare, patch.object(updater, "notice"):
+            result = updater.cycle(installed_only=True)
+        self.assertNotIn("target", result)
+        prepare.assert_not_called()
+
+    def test_mcp_reports_new_runtime_after_a_config_switch_on_the_same_connection(self):
+        from hermes_codex_learning import mcp
+        config = self.home / "bridge.json"
+        message = {"method": "tools/call", "params": {"name": "update_status"}}
+        def switch():
+            for index in (1, 2):
+                atomic_json(config, {"home": str(self.home), "project": str(self.root),
+                                     "source": str(self.root / str(index)), "python": sys.executable})
+                yield json.dumps({**message, "id": index}) + "\n"
+        lines = switch()
+        first = next(lines)
+        output = io.StringIO()
+        with patch.dict(os.environ, {"HERMES_LEARNING_CONFIG": str(config)}), \
+                patch.object(sys, "stdin", itertools.chain([first], lines)), patch.object(sys, "stdout", output):
+            mcp.main()
+        sources = [json.loads(line)["result"]["structuredContent"]["active_source"]
+                   for line in output.getvalue().splitlines()]
+        self.assertEqual(sources, [str(self.root / "1"), str(self.root / "2")])
+
+    def test_unrecognised_install_cannot_repeat_adaptation_or_activate(self):
+        updater = Updater(replace(self.settings, official_source=self.root / "official", auto_adapt=True))
+        result = {"state": "adaptation_required", "target": "v1.99.0", "latest": {"tag": "v1.99.0"}}
+        with patch.object(updater, "check", return_value=result), patch.object(updater, "notice"), \
+                patch("hermes_codex_learning.adaptation.Adapter.run", return_value={"state": "verified"}) as adapt, \
+                patch.object(updater, "request") as request:
+            self.assertEqual(updater.cycle(installed_only=True)["state"], "adaptation_required")
+        adapt.assert_called_once()
+        request.assert_not_called()
+
     def test_native_installation_waits_for_dependency_publication(self):
         updater = Updater(replace(self.settings, official_source=self.root / "hermes-agent"))
         commit = catalog()["v0.23.0"]["base_commit"]
@@ -206,6 +341,42 @@ class UpdateTests(unittest.TestCase):
         self.assertNotIn("PYTHONPATH", env)
         self.assertEqual(env["HERMES_HOME"], str(self.root / "fixture"))
 
+    def test_contract_children_select_candidate_python_even_under_minimal_launchd_path(self):
+        old = self.root / "system"
+        old.mkdir()
+        (old / "python3").write_text("#!/bin/sh\nexit 64\n")
+        (old / "python3").chmod(0o700)
+        venv = self.root / "test venv" / "bin"
+        venv.mkdir(parents=True)
+        (venv / "python").symlink_to(sys.executable)
+        (venv / "python3").symlink_to("python")
+        with patch.dict(os.environ, {"PATH": str(old), "PYTHONHOME": "/foreign"}):
+            env = self.updater.environment(self.root / "fixture")
+            self.updater.configure_contracts(env, venv / "python")
+            self.assertEqual(os.environ["PATH"], str(old))
+        self.assertNotIn("PYTHONHOME", env)
+        output = subprocess.check_output(["python3", "-B", "-c", "import sys,sqlite3,tomllib; print(sys.executable)"],
+                                         env=env, text=True)
+        self.assertEqual(shutil.which("python3", path=env["PATH"]), str(venv / "python3"))
+        self.assertTrue(Path(output.strip()).samefile(venv / "python3"))
+        self.assertEqual(env["HERMES_PYTHON"], str(venv / "python"))
+
+    def test_native_timeout_retries_full_suite_once_without_weakening_contracts(self):
+        tests = ["tests/agent/test_curator.py", "tests/agent/test_learning_native_loop.py"]
+        timeout = subprocess.TimeoutExpired("run_tests.sh", 1200)
+        with patch("hermes_codex_learning.updates.run_command", side_effect=[timeout, None]) as run:
+            self.updater.native_contracts(self.root, {}, self.root / "native.log", tests)
+        first, second = run.call_args_list
+        self.assertEqual(first.args[0][-len(tests):], tests)
+        self.assertEqual(second.args[0], first.args[0])
+        self.assertGreater(second.kwargs["timeout"], first.kwargs["timeout"])
+        self.assertGreater(int(second.kwargs["env"]["HERMES_TEST_FILE_TIMEOUT"]), 300)
+        for error, calls in [(UpdateError("test failure"), 1), (timeout, 2)]:
+            with patch("hermes_codex_learning.updates.run_command", side_effect=error) as run:
+                with self.assertRaises(type(error)):
+                    self.updater.native_contracts(self.root, {}, self.root / "native.log", tests)
+            self.assertEqual(run.call_count, calls)
+
     def test_status_does_not_export_private_settings_from_transaction(self):
         atomic_json(self.updater.directory / "transaction.json", {
             "state": "committed", "before": {"network_environment": {"HTTPS_PROXY": "private-credential"}},
@@ -231,6 +402,33 @@ class UpdateTests(unittest.TestCase):
         (source / "unexpected.py").write_text("new module\n")
         with self.assertRaises(UpdateError):
             source_seal(source, recipe)
+
+    def test_shared_checkout_copies_only_git_files_and_verifies_cloned_bytes(self):
+        from hermes_codex_learning.updates import clone_checkout
+        repo = self.root / "official"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        (repo / "file name").write_text("upstream")
+        subprocess.run(["git", "-C", repo, "add", "."], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "base"], check=True)
+        (repo / "untracked").write_text("private")
+        for mode in ("supported", "fallback", "changed"):
+            checkout = self.root / mode
+            subprocess.run(["git", "init", "-q", checkout], check=True)
+            subprocess.run(["git", "-C", checkout, "fetch", "-q", repo, "HEAD"], check=True)
+            with patch.object(supervisor, "_clone_file", side_effect=shutil.copy2 if mode != "fallback" else None,
+                              return_value=False):
+                if mode == "changed":
+                    (repo / "file name").write_text("drift")
+                    with self.assertRaises(UpdateError):
+                        clone_checkout(repo, checkout)
+                    continue
+                clone_checkout(repo, checkout)
+            subprocess.run(["git", "-C", checkout, "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+            self.assertFalse((checkout / "untracked").exists())
+            self.assertEqual((checkout / "file name").read_text(), "upstream")
+            (checkout / "file name").write_text("worker")
+            self.assertEqual((repo / "file name").read_text(), "upstream")
 
     def test_catalog_checks_real_patch_bytes(self):
         self.assertIn("v0.22.7", catalog())

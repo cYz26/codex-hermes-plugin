@@ -344,7 +344,12 @@ verification must pass. Existing failed verification details are in {folder / 'v
                         verify_updater_contract(source, commit, recipe)
                         # The executable verifier and test list come from updater.root,
                         # never from the maintenance job's edited workspace.
-                        verification = updater.prepare(tag, preflight=bool(updater.settings.official_source), _recipe=recipe)
+                        # A preflight is only needed before moving the official checkout.
+                        # If the App already moved, verify the published generation once.
+                        # prepare() checks the binding again before and after the tests.
+                        official = updater.settings.official_source
+                        preflight = official is not None and git(official, "rev-parse", "HEAD") != commit
+                        verification = updater.prepare(tag, preflight=preflight, _recipe=recipe)
                         atomic_json(folder / "verification.json", verification)
                         if verification["state"] != "ready":
                             raise UpdateError(verification.get("error", "Independent verification failed"))

@@ -130,6 +130,26 @@ echo '{"classification":"plan_required","reason":"fixture"}' > "$6"
         self.assertEqual(verify.call_count, 2)
         self.assertFalse((updater.directory / "request.json").exists())
 
+    def test_installed_commit_uses_official_environment_without_an_extra_preflight(self):
+        updater = self.updater()
+        updater.settings = replace(updater.settings, official_source=self.root / "official")
+        adapter = Adapter(updater)
+        commit = "b"*40
+        with patch("hermes_codex_learning.adaptation.maintenance_cli", return_value="codex"), \
+             patch("hermes_codex_learning.adaptation.official_commit", return_value=commit), \
+             patch("hermes_codex_learning.adaptation.git", return_value=commit), \
+             patch.object(updater, "current", return_value="v0.23.0"), \
+             patch.object(updater, "recipes", return_value={"v0.23.0": {"base_commit": "a"*40}}), \
+             patch.object(adapter, "sources", return_value=self.root / "source"), \
+             patch.object(adapter, "invoke", return_value={"classification": "compatible"}), \
+             patch("hermes_codex_learning.adaptation.validate_recipe", return_value={"recipe": "fixture"}), \
+             patch("hermes_codex_learning.adaptation.verify_updater_contract"), \
+             patch.object(updater, "prepare", return_value={"state": "ready", "gates": ["runtime-smoke"]}) as verify:
+            result = adapter.run(self.tag)
+        self.assertEqual(result["state"], "verified")
+        verify.assert_called_once_with(self.tag, preflight=False, _recipe={"recipe": "fixture"})
+        self.assertFalse((updater.directory / "request.json").exists())
+
     def test_site_only_adapter_preserves_reviewed_release_and_verifies_site_patch(self):
         commit = "3b421578588243f920886e6fe79a6faa87ea026e"
         for root in (self.trusted, self.workspace):

@@ -1,12 +1,26 @@
 # Hermes 主动检查与受验证升级
 
-本插件默认每天检查 Hermes 官方稳定版。候选通过原生学习合同、外围回归、worker 启动与 stdio MCP 检查后，在当前复盘结束时切换。从 0.3.1 起可绑定 Hermes App 的官方安装，共用它发布的 Python 依赖环境。
+学习服务启动时检查绑定的本机 Hermes 安装，默认每 24 小时同时检查本机安装和官方稳定版。启动时若已到周期，只运行一次合并检查。远端查询失败时仍会单独核对本机安装。候选通过原生学习合同、外围回归、worker 启动与 stdio MCP 检查后，在当前复盘结束时切换。从 0.3.1 起可绑定 Hermes App 的官方安装，共用它发布的 Python 依赖环境。
+
+## v1.0.4 与自动跟随
+
+[v1.0.4 清单](../patches/v1.0.4/manifest.json)固定官方提交 `3158e0779add50282a6fa69e16e4eb2a26a9a623`、Learning API v1 的 25 个文件及原生更新器校验值。App 和学习服务各有源码目录，升级完成后两者的 Git HEAD 一致，学习补丁只应用于学习目录。后台进程租用 App 当前发布的 Python 依赖环境。独立测试环境同时保留作回退。
+
+使用 `updates.official_source` 指定官方安装根目录。启用 `mode=auto` 和 `auto_adapt=true` 后，监督进程会为尚未收录的新稳定版启动适配。另设 `upgrade_official=true` 后，学习服务也可在独立预检通过后发起官方更新。检查和执行可分别使用以下命令。
+
+```sh
+scripts/bridge update check --installed --settings /ABS/pilot/bridge.json
+scripts/bridge update run --installed --settings /ABS/pilot/bridge.json
+scripts/bridge update status --settings /ABS/pilot/bridge.json
+```
+
+检查本机安装时，目标是实际安装的提交。未知版本可能需要联网核对上游。判断升级是否完成时，查看 `check` 和 `official_check` 中时间较新的安装记录，核对提交、`candidate` 的版本及验证记录、`transaction.state` 和在线 `worker_health` 的源码与解释器路径。对照 Desktop 的 `install-stamp.json` 和 Gateway 的 `code_sha`。旧的适配任务和错误有自己的时间与构建摘要，不能单独证明当前版本。新版 MCP 客户端每次查询更新状态时都会重新读取当前配置，已连接的旧客户端可能保留启动时的路径。
 
 ## v0.23.1 适配
 
 主分支保留 Hermes v0.23.1 的兼容入口。[适配清单](../patches/v0.23.1/manifest.json)固定官方提交、源码树和 14 个适配文件的哈希，复用 v0.23.0 的 Learning API v1 补丁及无人值守复盘保护。上游传入复盘会话标识并新增 Curator 完成钩子，其原生触发与存储语义继续保留。
 
-原 0.3.3 适配的临时会话库验证了 schema 32→33 迁移，以及 v0.23.0 重新打开后读取和追加已有会话。学习服务继续使用复盘边界切换及快照回退。由插件主动发起官方更新的宿主校验仍绑定 v0.23.0。此前适配见 [v0.23.0 核对记录](./UPGRADE-v0.23.0.zh-CN.md)。
+原 0.3.3 适配的临时会话库验证了 schema 32→33 迁移，以及 v0.23.0 重新打开后读取和追加已有会话。当时由插件主动发起官方更新的宿主校验绑定 v0.23.0。此前适配见 [v0.23.0 核对记录](./UPGRADE-v0.23.0.zh-CN.md)。
 
 ## 策略与入口
 
@@ -16,7 +30,7 @@
 ```sh
 scripts/bridge update status
 scripts/bridge update check
-scripts/bridge update prepare --version v0.23.0
+scripts/bridge update prepare --version v1.0.4
 scripts/bridge update apply
 scripts/bridge update rollback
 scripts/bridge update policy --mode check
@@ -35,12 +49,12 @@ scripts/bridge update apply
 
 绑定后两种升级入口共存：
 
-- **插件发起**。启用 `upgrade_official` 与 `auto` 后，插件先验证新稳定版和补丁，再通过 Hermes 原生 updater 升级官方基座。原生 updater 在选定提交时核对它与候选完全相同，频道目标发生变化便停止。当前自动发起支持已审查的 v0.23.0 原生 updater。后续版本需在适配时核对原生升级接口。
-- **App 或官方 CLI 发起**。监督进程启动时检查本地官方基座，并每 30 秒检查官方源码或依赖发布是否变化。官方依赖就绪后在该环境启动候选，验证通过再切换学习服务。只检查本机可运行 `scripts/bridge update check --installed`，立即执行相应验证与排队可运行 `scripts/bridge update run --installed`。
+- **插件发起的更新**先验证稳定版与补丁，再调用 Hermes 原生更新器。版本清单固定原生更新接口的文件摘要。若官方稳定频道的实际目标与预检提交不一致，停止升级。官方依赖发布后立即验证实际运行环境并安排同步，无需等待下一次周期检查。
+- **App 或官方 CLI 发起的更新**在学习服务启动或下次周期检查时跟进。若依赖尚未就绪，进入 `official_pending`，等待下次检查。需要提前同步时可运行上面的 `update run --installed` 命令。App 比学习后台更新时优先适配 App 已安装的版本，即使远端已有更新的稳定版。适配器直接验证该安装，发布后复核目标及候选，再排队切换。目标漂移、验证失败和需要重新设计的变更都会阻止切换。
 
 官方更新和学习切换分别记录。App 已更新但补丁或学习流程尚待适配时，学习服务继续运行已验证的版本。原生 PM 若在服务停止期间回收旧依赖，恢复时可以用同一源码视图的已测试私有环境启动。旧版本保留作回退点。
 
-本机已将 v0.23.0 学习服务切到官方依赖环境，并读回 worker 持有的原生租约。官方更新入口通过了目标一致与目标漂移的演练。本次官方版本已是 v0.23.0，未发生跨版本的 App 升级。见 [0.3.1 验收记录](../evidence/updates/v0.3.1.json)。
+早期验收曾将 v0.23.0 学习服务切到官方依赖环境，并读回 worker 持有的原生租约。官方更新入口通过了目标一致与目标漂移的演练。当时官方版本已是 v0.23.0，未发生跨版本的 App 升级。见 [0.3.1 验收记录](../evidence/updates/v0.3.1.json)。
 
 自动适配优先使用 `hook.codex_monitor_cli` 指定的绝对路径，让只带系统 PATH 的后台服务也能找到 Codex CLI。未配置时才在 PATH 中查找 `codex`。如果找不到可执行文件，状态会显示 `cli_unavailable`，本次跳过源码下载和适配作业。修复路径后，下次自动检查会重新检测，已有的人工审核和失败保护仍然有效。
 
@@ -48,13 +62,17 @@ scripts/bridge update apply
 
 用户选择了自动验证后升级，同时要求：**新版自进化机制有较大变化、需要重新设计整套流程时，先提示并商定修改升级方案。** 自动更新策略不包含对这类重设计的预先授权。
 
-未适配版本会比较原生 review、触发计数、记忆/技能工具、Curator、插件 API 和数据实现。关键文件移除/改名、较大的改动量或多个关键组件同时变化，会保守标记 `plan_required`。这是需要人工分析的信号，不是程序对语义破坏的最终判断。比较缺失、截断或较小但未审查的机制变化标记 `mechanism_review_required`，不能当成兼容通过。
+未适配版本会比较原生 review、触发计数、记忆/技能工具、Curator、插件 API 和数据实现。涉及关键文件或比较不完整时，先标记 `mechanism_review_required`。自动适配可继续核查完整源码。确认需要重新设计时，进入 `plan_required` 并等待商定方案。
 
 遇到重设计，由维护技能说明：官方变化和证据、现有采集→触发→复盘→写入→维护→召回各环节的影响、建议替代流程、数据迁移及回退方案、验证边界。与用户商定后再改流程、补丁和适配记录。未商定时，旧学习服务照常运行，新版不进入构建与激活。
 
 `patches/compatibility.json` 索引确切 tag/commit/补丁/文件哈希及必需回归；对应 manifest 的 `mechanism_review` 记录人工审查结论。小幅兼容变更使用 `compatible`；重设计完成后使用 `adapted`，并以 `agreed_plan` 引用实际商定的方案。缺失结论或 `redesign_required` 均不能准备或激活。不能根据版本号、补丁应用成功或单独的 release notes 声称兼容。
 
 ## 验证和切换
+
+在支持写时复制的 Mac 上，从官方安装准备候选时只克隆目标提交跟踪的普通文件，并用全新的 Git 索引复核内容。未跟踪的配置、构建产物、凭据和 App 本地目录不会复制到候选。其他文件系统使用普通 Git 检出。
+
+验证子进程优先使用本次测试环境的 `python3`，避免 launchd 的最小 `PATH` 选中缺少 `tomllib` 的系统解释器。此设置仅在验证阶段生效。原生回归每个文件的时限为 600 秒，整套首次运行的时限为 1,200 秒。只有整套命令超时会在同一候选中重跑一次全部文件，第二次时限为 3,600 秒。断言失败仍会阻止该候选通过。
 
 1. 只发现官方非预发布稳定 tag，按数字比较版本。网络失败保留当前环境并按周期重试。
 2. 在学习 home 旁的私有 `updates/` 目录准备候选。核对官方提交、补丁及完整补丁文件哈希。原生 PM 从冻结锁文件构建测试环境，共用模式另外用官方安装的已发布依赖环境验证启动。
