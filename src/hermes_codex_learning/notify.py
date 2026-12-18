@@ -22,7 +22,7 @@ PROPOSAL_DIRECTORIES = {"memory": "memory", "user": "memory", "skills": "skills"
 
 
 def notification_scope(event: dict) -> str:
-    if (event["kind"] in {"publication.applied", "publication.pending"}
+    if (event["kind"] in {"approval.digest", "publication.applied", "publication.pending"}
             or (event["kind"] == APPROVAL_REQUIRED and event.get("approval_subject") == "publication")):
         return "global"
     return "project" if event.get("project") else "system"
@@ -161,7 +161,9 @@ def update_notice_state(event: dict) -> str | None:
 
 def should_notify(event: dict) -> bool:
     kind = event.get("kind")
-    if kind in {APPROVAL_REQUIRED, APPROVAL_RECEIPTS_ATTENTION, CAPTURE_WARNING}:
+    if kind == APPROVAL_REQUIRED and event.get("daily"):
+        return False
+    if kind in {APPROVAL_REQUIRED, APPROVAL_RECEIPTS_ATTENTION, CAPTURE_WARNING, "approval.digest"}:
         return True
     if kind == "update.notice":
         return update_notice_state(event) in IMPORTANT_UPDATE_STATES
@@ -174,7 +176,7 @@ def should_notify(event: dict) -> bool:
 
 
 def notification_events(event: dict):
-    if reminder := event.get("approval_notice"):
+    if (reminder := event.get("approval_notice")) and not reminder.get("daily"):
         yield reminder
     if should_notify(event):
         yield event

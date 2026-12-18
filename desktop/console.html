@@ -315,6 +315,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); font-size: 13
           <option value="manual">manual（人工确认）</option>
           <option value="smart">smart（基线智能）</option>
           <option value="autonomous">autonomous（自主审查）</option>
+          <option value="tiered">tiered（仅第一档自动共享）</option>
         </select>
         <button id="selftest-btn" type="button">运行隔离自检</button>
       </div>
@@ -665,7 +666,7 @@ const proposalStateLabels = {
   already_applied: "新内容已存在", unsupported: "需原生终端审核",
 };
 const memoryActionLabels = {add: "新增记忆", patch: "修订记忆", replace: "替换记忆", remove: "删除记忆"};
-const decisionLabels = {approve: "批准", reject: "丢弃", approve_generic: "批准共享", keep_project: "保留在项目", rollback: "撤回"};
+const decisionLabels = {approve: "批准", reject: "丢弃", approve_generic: "批准共享", approve_similar: "批准并委托同类", keep_project: "保留在项目", rollback: "撤回"};
 const decisionStateLabels = {
   applied: "已生效", approved: "已批准", rejected: "已丢弃", published: "已共享", kept_in_project: "已保留在项目",
   rolled_back: "已撤回", withheld: "已拦截", pending: "待处理", failed: "失败", stale: "已过期",
@@ -1365,6 +1366,7 @@ function renderCandidate(group, c, focus) {
   const top = el("div", undefined, "between");
   top.append(el("strong", c.name), idLabel(c.version, "pill accent mono"));
   item.append(top);
+  if (c.tier_label) item.append(el("p", c.tier_label + " · 共享不授予执行权。每次操作仍须取得明确授权。"));
   if (c.reason) item.append(el("p", c.reason, "muted"));
   for (const res of c.resources || []) {
     const cacheKey = JSON.stringify([group.project, c.name, c.revision, res.path]);
@@ -1422,7 +1424,17 @@ function renderCandidate(group, c, focus) {
     if (!confirm("确认将技能 " + c.name + " 保留在本项目内、不跨项目共享？")) return;
     await submit("publication_keep", "已将候选保留在本项目", keepBtn);
   };
-  btns.append(shareBtn, keepBtn);
+  shareBtn.disabled = !!c.needs_authority;
+  btns.append(shareBtn);
+  if (c.can_delegate) {
+    const delegate = el("button", "批准并让同类以后自动处理");
+    delegate.onclick = async () => {
+      if (!confirm("批准 " + c.name + "（" + shortId(c.version) + "），并委托此技能同一来源的第一档本地操作？第二、三档仍需人工批准。")) return;
+      await submit("publication_delegate", "已登记本技能的第一档委托，等待后台发布检查", delegate);
+    };
+    btns.append(delegate);
+  }
+  btns.append(keepBtn);
   item.append(btns);
   return item;
 }
@@ -1500,6 +1512,20 @@ function renderApprovals(data) {
     }
     if (!proposals.length && !candidates.length) card.append(el("p", "该项目当前没有待审的记忆或共享候选。", "muted small-text"));
 
+    for (const rule of pub.local_rules || []) {
+      const row = el("div", undefined, "rollback-row");
+      row.append(el("span", rule.name + " · 同来源第一档" + (rule.state === "manual" ? "已收紧，需人工批准" : "已委托自动处理")));
+      if (rule.state === "automatic") {
+        const restrict = el("button", "改回人工审批", "small");
+        restrict.onclick = async () => {
+          if (!confirm("将 " + rule.name + " 同来源的第一档操作改回人工审批？已共享版本保持不变。")) return;
+          await runAction({action: "publication_restrict", project: group.project, name: rule.name, revision: rule.revision},
+            "后续同类操作将交给你审批", null, restrict);
+        };
+        row.append(restrict);
+      }
+      card.append(row);
+    }
     if (pub.rollbacks?.length) {
       card.append(el("h3", "可撤回的自动共享版本（" + pub.rollbacks.length + "）", "section-title"));
       for (const rb of pub.rollbacks) {
@@ -1513,7 +1539,7 @@ function renderApprovals(data) {
         info.append(name, note);
         const btn = el("button", "撤回自动共享", "danger small");
         btn.onclick = async () => {
-          if (!confirm("确认撤回技能 " + rb.name + " 的自动共享版本 " + shortId(rb.version) + "？")) return;
+          if (!confirm("确认撤回技能 " + rb.name + " 的自动共享版本 " + shortId(rb.version) + "？同来源的第一档操作将改为人工审批。")) return;
           await runAction({action: "publication_rollback", project: group.project, name: rb.name, revision: rb.revision}, "已撤回自动共享版本", null, btn);
         };
         row.append(info, btn);

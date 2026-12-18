@@ -25,6 +25,7 @@ from .notify import (
     APPROVAL_REQUIRED, approval_is_pending, approval_notice, macos_notification, message, notification_events,
 )
 from .publication_guardian import PublicationGuardian
+from . import publication_tiers as tiers
 from .review_deadline import run_review
 from .review_receipt import ReviewWrites, receipt_text
 from .review_summary import capture_review_summary
@@ -84,6 +85,13 @@ class Bridge:
         reminder = approval_notice(self.settings, event)
         if reminder:
             event = {**event, "approval_notice": reminder}
+        if ((reminder or event["kind"] == APPROVAL_REQUIRED) and self.settings.notification_digest_enabled
+                and self.store.get("publication-policy-v1", {}).get("mode") == tiers.MODE
+                and not event.get("blocking")):
+            if reminder:
+                event["approval_notice"] = {**reminder, "daily": True}
+            else:
+                event = {**event, "daily": True}
         event = {**event, "message": message(event)}
         if calls is not None:
             event["receipt"] = receipt_text(event, calls, event["finished_at"], started_at=event["started_at"])
@@ -661,6 +669,8 @@ class Bridge:
                 event = {**result, "id": attempt_id + ":result", "kind": "review.finished", **provenance,
                          "reason": intent.get("reason"), "started_at": started_at, "finished_at": finished_at,
                          "applied_entities": sorted(set(applied_entities)), "review_summary": summary["text"]}
+                if summary.get("memory_refusals"):
+                    event["memory_refusals"] = summary["memory_refusals"]
                 if retry_available:
                     event["retry"] = self.retry_queue.record(intent, {**result, "id": attempt_id}, local)
                 if result["run_status"] in {"failed", "interrupted"}:
@@ -904,7 +914,8 @@ class Bridge:
         publications = self.store.get("publications-v1", {})
         self.publication_guardian.poll(self.store)
         active_policy = publication_guardian.policy(self.store)
-        automatic = publication_review.enabled(self.settings) and active_policy["mode"] in ("smart", "autonomous")
+        automatic = publication_review.enabled(self.settings) and active_policy["mode"] in ("smart", "autonomous", tiers.MODE)
+        tiered = automatic and active_policy["mode"] == tiers.MODE
         old_decisions = self.store.get("publication-decisions", {})
         rollbacks = self.store.get(publication_review.ROLLBACKS, {})
         publication_reviews = self.store.get("publication-reviews-v1", {})
@@ -924,6 +935,8 @@ class Bridge:
         if not self.settings.data_policy:
             publication_inputs.extend((active_policy, publication_guardian.POLICY_VERSION,
                                        publication_review.REVIEW_HISTORY_VERSION, rollbacks))
+        if tiered:
+            publication_inputs.append(self.store.get(tiers.RULES, {}))
         publication_key = digest(publication_inputs)
         # poll() invalidates the key on completion. While a review is busy or
         # settling, leave the full catalog untouched unless another input changed.
@@ -955,6 +968,12 @@ class Bridge:
                     if not self.settings.data_policy:
                         reviewed = publication_review.review_for_version(self.store, candidate, reviewed)
                     disposition = publication_review.disposition(reviewed, candidate)
+                    unchanged = bool(previous) and candidate == publication_review.identity(
+                        name, previous["artifact"], previous["sources"])
+                    if tiered and not unchanged and disposition == publication_review.APPROVE and (
+                            reviewed.get("tier_generation") != active_policy["generation"]):
+                        # A legacy approval cannot bypass the new authorization invariant.
+                        disposition = None
                     intent = self.store.get('native-candidate-intents', {}).get(name, {})
                     native_review_candidate = (
                         trusted_local or (self.settings.review_protocol == "native" and bool(enterprise))
@@ -992,7 +1011,7 @@ class Bridge:
                             decision = {**decision, "automatic_review": previous["check"]["automatic_review"]}
                         from .workflow import PROJECT as WORKFLOW_PROJECT
                         attestation = self.store.get('workflow-skill-attestations', {}).get(name, {})
-                        if (origins == [WORKFLOW_PROJECT] and name.startswith('workflow-')
+                        if ((not tiered or unchanged) and origins == [WORKFLOW_PROJECT] and name.startswith('workflow-')
                                 and attestation.get('version') == value['version']):
                             assessment = {'allowed': True, 'basis': 'native_workflow_review_without_task_content'}
                         semantic = self.store.get("semantic-skill-attestations", {}).get(name, {})
@@ -1002,7 +1021,7 @@ class Bridge:
                         public_revision = (previous.get("artifact",{}).get("version") == semantic.get("prior_published_version")
                                            and bool(semantic.get("prior_published_version"))
                                            and set(origins) <= set(previous.get("sources",[])) | {semantic.get("project")})
-                        if (evidence_ok and semantic.get("version") == value["version"] and (origins == [semantic.get("project")] or public_revision)
+                        if ((not tiered or unchanged) and evidence_ok and semantic.get("version") == value["version"] and (origins == [semantic.get("project")] or public_revision)
                                 and semantic.get("classification") in {"public", "synthetic"}):
                             assessment = {"allowed":True, "basis":"scoped_assessed_native_review"}
                         if not assessment["allowed"]:
@@ -1018,8 +1037,9 @@ class Bridge:
                         decision = {'allowed': False, 'reason': publication_review.KEPT_REASON,
                                     'review_hash': reviewed['review_hash']}
                     needs_review = (decision.get('reason') == publication_review.UNASSESSED and not self.settings.data_policy
-                                    and len(origins) == 1 and self.settings.project_for(origins[0]) == origins[0]
-                                    and publications.get(name, {}).get('artifact', {}).get('version') != value['version'])
+                                    and (len(origins) == 1 or (tiered and bool(origins)))
+                                    and all(self.settings.project_for(p) == p for p in origins)
+                                    and (not unchanged if tiered else previous.get('artifact', {}).get('version') != value['version']))
                     if self.settings.quality_checks and (decision["allowed"] or needs_review):
                         key = "quality:" + digest([name, value["version"]])
                         proof = self.store.get(key, {})
@@ -1040,6 +1060,10 @@ class Bridge:
                         decision = {"allowed":False,"reason":"host_validation_failed"}
                     if value["version"] in rollbacks.get(name, {}):
                         decision = {"allowed": False, "reason": publication_review.ROLLED_BACK}
+                    if tiered and decision.get("reason") in {"host_validation_failed", publication_review.ROLLED_BACK,
+                                                            "executable_resource_needs_validation", "credential_material"}:
+                        decision.update(review_tier=3, review_category="withdrawn" if decision["reason"] in {
+                            "host_validation_failed", publication_review.ROLLED_BACK} else "unsafe")
                     decision["version"] = value["version"]
                     if needs_review and decision.get("reason") == publication_review.UNASSESSED:
                         key = duplicate_key(value)
@@ -1050,6 +1074,16 @@ class Bridge:
                         elif automatic:
                             outcome = self.publication_guardian.assess(
                                 self.settings, self.store, active_policy, name, value, origins, previous)
+                            if tiered and outcome:
+                                if outcome["verdict"] == "APPROVE" and (outcome.get("tier") != 1
+                                        or not outcome.get("quote") or tiers.needs_authority(resources, outcome.get("category"))):
+                                    outcome = tiers.manual("unsafe", reason="uncertain")
+                                if outcome.get("tier"):
+                                    decision.update(review_tier=outcome["tier"], review_category=outcome["category"],
+                                                    review_epoch=active_policy["generation"], review_sources=sorted(origins),
+                                                    review_impact=outcome.get("impact"), review_merged=bool(outcome.get("merged")))
+                                    if outcome["verdict"] == "ESCALATE":
+                                        decision["needs_authority"] = tiers.needs_authority(resources, outcome["category"])
                             if outcome is None:
                                 decision["reason"] = publication_guardian.WAITING
                             elif outcome["verdict"] == "APPROVE":
@@ -1057,13 +1091,13 @@ class Bridge:
                                 decision.update(allowed=True, basis="independent_shared_skill_review",
                                                 automatic_review={k: outcome[k] for k in (
                                                     "id", "baseline_version", "previous_version", "policy_version",
-                                                    "reason", "at", "model") if k in outcome})
+                                                    "reason", "at", "model", "tier", "category", "quote", "rule_digest") if k in outcome})
                             elif outcome["verdict"] == "DENY":
                                 decision.update(reason=publication_review.AUTOMATIC_KEEP, review_reason=outcome["reason"],
                                                 review_id=outcome["id"], review_at=outcome["at"])
                             elif outcome["verdict"] in {"REVISE", "HOLD"}:
                                 state = "retry_scheduled" if outcome.get("retry_at") else "awaiting_source_revision"
-                                if outcome["verdict"] == "REVISE":
+                                if outcome["verdict"] == "REVISE" and len(origins) == 1:
                                     try:
                                         state = publication_followup.queue_revision(self, origins[0], value, outcome)
                                     except (OSError, ValueError):
@@ -1124,8 +1158,16 @@ class Bridge:
             aliases = {name: target for name, target in aliases.items() if target in publications}
             for name, decision in decisions.items():
                 scopes = index.get("skills", {}).get(name, {}).get("projects", [])
-                if len(scopes) == 1:
-                    publication_followup.carry_issue(decision, old_decisions.get(name, {}), scopes[0],
+                if len(scopes) == 1 or (tiered and scopes):
+                    prior = old_decisions.get(name, {})
+                    if tiered and (prior.get("review_epoch") != active_policy["generation"]
+                                   or prior.get("review_sources") != sorted(scopes)):
+                        prior = {}
+                    if tiered and decision.get("reason") == publication_guardian.WAITING:
+                        for key in ("review_epoch", "review_sources"):
+                            if key in prior:
+                                decision[key] = prior[key]
+                    publication_followup.carry_issue(decision, prior, scopes[0],
                                                      publication_reviews.get(name, {}).get("review_hash"))
             with self.store.db:
                 self.store.db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
@@ -1137,7 +1179,7 @@ class Bridge:
                         publication_review.KEPT_REASON, publication_review.AUTOMATIC_KEEP, publication_review.ROLLED_BACK,
                         publication_guardian.WAITING, publication_followup.BACKGROUND}
                         or (automatic and decision.get("reason") == "project_private_material")
-                        or decision.get("reason", "").startswith("duplicate_of:") or len(sources) != 1):
+                        or decision.get("reason", "").startswith("duplicate_of:") or not sources or (not tiered and len(sources) != 1)):
                     continue
                 if identifier := decision.get("review_candidate"):
                     mark = "publication-reminder-issued:" + name
@@ -1166,13 +1208,17 @@ class Bridge:
             key = "publication-notified:" + name
             if self.store.get(key) != version:
                 check = "自主判断通过" if item.get("check", {}).get("automatic_review") else "通过"
+                auto = item.get("check", {}).get("automatic_review") or {}
                 self.emit({"id": "published:" + digest([name, version]), "kind": "publication.applied", "name": name,
+                           "version": version, "automatic": bool(auto), "tier": auto.get("tier"),
+                           "review_reason": auto.get("reason"),
                            "receipt": f"通用技能：{name}\n版本：{version}\n共享检查：{check}"})
                 self.store.set(key, version)
         # Only the small catalog belongs in hook caches, never whole skill bodies.
         from .policy import publication_catalog
         visible = publication_catalog(publications, aliases)
-        withheld = {(row[0],row[1]) for row in self.store.db.execute("SELECT name,version FROM withheld_versions")}
+        withheld = {(row[0],row[1]) for row in self.store.db.execute(
+            "SELECT name,version FROM withheld_versions WHERE evidence NOT LIKE 'rollback:%'")}
         catalog = []
         for item in context.get("skills", []):
             name = item["name"]
@@ -1390,7 +1436,7 @@ class Bridge:
                             raise ValueError("请选择来源项目和技能。")
                         return {"discussion": publication_discussion.history(store, project, target[0], limit=100)}
                     return publication_review.preview_file(self.settings, store, project, *target, params.get("file"))
-            if action in (publication_review.APPROVE, publication_review.KEEP, publication_discussion.COMMENT):
+            if action in (publication_review.APPROVE, publication_review.KEEP, tiers.DELEGATE, publication_discussion.COMMENT):
                 with self.publication_lock, StoreConnection(self.settings) as store:
                     if not self.resume.is_set() or self.drain.is_set():
                         raise RuntimeError("学习服务正在更新，请稍后刷新审批页。")
@@ -1400,11 +1446,13 @@ class Bridge:
                     if action == publication_discussion.COMMENT:
                         self.publication_responder.wake(self.settings, store)
                     return result
-            if action == "rollback":
+            if action in ("rollback", "restrict_similar"):
                 from .policy import publication_catalog
                 with self.publication_lock, StoreConnection(self.settings) as store:
                     if not self.resume.is_set() or self.drain.is_set():
                         raise RuntimeError("学习服务正在更新，请稍后操作。")
+                    if action == "restrict_similar":
+                        return publication_review.restrict_rule(self.settings, store, project, *target)
                     result = publication_review.rollback(self.settings, store, project, *target)
                     cache = self.settings.state / "context.json"
                     try:

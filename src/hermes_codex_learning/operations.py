@@ -55,7 +55,7 @@ def add_parsers(commands):
     publication = commands.add_parser("publication-review", help="Review project-scoped skill sharing candidates")
     publication.add_argument("--settings")
     publication.add_argument("--cwd", required=True)
-    publication.add_argument("action", choices=("list", "file", "comment", "history", "approve_generic", "keep_project", "rollback"))
+    publication.add_argument("action", choices=("list", "file", "comment", "history", "approve_generic", "approve_similar", "keep_project", "restrict_similar", "rollback"))
     publication.add_argument("--name")
     publication.add_argument("--revision")
     publication.add_argument("--file")
@@ -129,7 +129,7 @@ def execute(args):
         params = {"cwd": args.cwd, "action": args.action, "name": args.name, "revision": args.revision, "file": args.file}
         if args.comment_stdin or args.comment is not None:
             from .review_discussion import MAX_COMMENT, clean_comment
-            if args.action not in {"comment", "approve_generic", "keep_project"}:
+            if args.action not in {"comment", "approve_generic", "approve_similar", "keep_project"}:
                 raise ValueError("这个操作不接收审批意见。")
             params["comment"] = clean_comment(sys.stdin.read(MAX_COMMENT + 1) if args.comment_stdin else args.comment,
                                                required=args.action == "comment")

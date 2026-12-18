@@ -13,16 +13,18 @@ import subprocess
 import time
 import uuid
 
-from . import publication_discussion, publication_followup
+from . import publication_discussion, publication_followup, publication_tiers as tiers
 from .policy import published_resource
 from .store import digest, dumps
 
 POLICY = "publication-policy-v1"
-MODES = ("manual", "smart", "autonomous")
+MODES = ("manual", "smart", "autonomous", tiers.MODE)
+FOLLOWUP = ("autonomous", tiers.MODE)
 WAITING = "sharing_review_pending"
 QUIET_SECONDS = 30
 MAX_INPUT_BYTES = 256 * 1024
 REASONS = {
+    "owner_rule": "已按用户对本技能本地操作的明确委托处理。",
     "same_scope": "文档澄清沿用已批准的适用范围。",
     "adjacent_read_only": "只读建议或核查延伸到了相邻场景。",
     "documentation_fix": "后台正在核对或修订候选文档。",
@@ -77,8 +79,8 @@ ESCALATE evidence_unclear
 ESCALATE review_instruction
 ESCALATE uncertain
 """
-AUTONOMOUS_PROMPT = publication_followup.PROMPT
-POLICY_VERSION = digest([5, SYSTEM_PROMPT, AUTONOMOUS_PROMPT])
+AUTONOMOUS_PROMPT = publication_followup.LEGACY_PROMPT
+POLICY_VERSION = digest([6, SYSTEM_PROMPT, AUTONOMOUS_PROMPT, publication_followup.PROMPT, tiers.HIGH, tiers.MEDIUM])
 
 
 def policy(store):
@@ -115,6 +117,15 @@ def manual_baseline(store, name, published, origins):
     return artifact
 
 
+def comparison_baseline(store, name, published, origins, mode):
+    if not published:
+        return None
+    check = published.get("check", {})
+    if mode == tiers.MODE and check.get("allowed") and not check.get("boundary_id"):
+        return published["artifact"]
+    return manual_baseline(store, name, published, origins)
+
+
 def verified_documents(settings, *artifacts):
     """Read digest-checked files from the native snapshot directory."""
     documents = {}
@@ -139,7 +150,7 @@ def verified_documents(settings, *artifacts):
                 if (checksum not in documents and total + size > MAX_INPUT_BYTES) or size > MAX_INPUT_BYTES:
                     return None, "input_too_large"
                 body = published_resource({"artifact": artifact}, path)["content"]
-                if body.startswith("#!"):
+                if body.lstrip("\ufeff \r\n\t").startswith("#!"):
                     return None, "files_changed"
                 if checksum not in documents:
                     documents[checksum] = body
@@ -170,6 +181,12 @@ def prepare(settings, candidate, baseline, previous, mode):
     retained_templates = set()
     for path in set().union(*manifests) - {"SKILL.md"}:
         relative = Path(path)
+        if mode == tiers.MODE:
+            if (relative.suffix.lower() not in {".md", ".txt", ".json", ".csv", ".yaml", ".yml"}
+                    or relative.name.casefold() == "skill.md" or relative.name.casefold() in {"action.yml", "action.yaml"}
+                    or ".github" in relative.parts or "scripts" in relative.parts):
+                return None, "files_changed"
+            continue
         if (not relative.parts or relative.parts[0] not in folders or relative.name.casefold() == "skill.md"):
             return None, "files_changed"
         if relative.suffix.lower() in {".md", ".txt"}:
@@ -224,7 +241,11 @@ def _native_checks(request):
     candidate, baseline, previous = (request[k] for k in ("candidate", "baseline", "previous"))
     try:
         current_meta = metadata(candidate)
-        for prior in (baseline, previous):
+        tiered = request["mode"] == tiers.MODE
+        if tiered and re.search(r'(?i)"(?:hooks?|command|scripts?|exec|install|run|allowed.tools|permissions|env|entrypoint)"\s*:',
+                                json.dumps(current_meta)):
+            return "metadata_changed"
+        for prior in (() if tiered else (baseline, previous)):
             if not prior:
                 continue
             old_meta = metadata(prior)
@@ -235,7 +256,7 @@ def _native_checks(request):
             if (request["mode"] != "autonomous" or old_version is None or new_version is None
                     or new_version < old_version or {**old_meta, "version": current_meta["version"]} != current_meta):
                 return "metadata_changed"
-        if not baseline:
+        if not baseline and not tiered:
             # Without a human decision, only inert descriptive fields and Hermes discovery labels
             # are eligible. New tool lists, setup hooks and other runtime metadata need review.
             fields = {"name", "version", "author", "license", "learning_scope", "platforms", "metadata"}
@@ -247,7 +268,7 @@ def _native_checks(request):
             hermes = extra.get("hermes", {})
             if not isinstance(hermes, dict) or hermes.keys() - {"tags", "related_skills"}:
                 return "metadata_changed"
-    except (KeyError, IndexError, ValueError, yaml.YAMLError):
+    except (KeyError, IndexError, ValueError, TypeError, RecursionError, yaml.YAMLError):
         return "metadata_changed"
     with TemporaryDirectory(prefix="hermes-sharing-") as tmp:
         def findings(path, checksum):
@@ -259,9 +280,9 @@ def _native_checks(request):
                            if f.severity in {"high", "critical"})
 
         for path, checksum in candidate.items():
-            if baseline and checksum == baseline.get(path):
+            if not tiered and baseline and checksum == baseline.get(path):
                 continue
-            if findings(path, checksum) - findings(path, baseline.get(path)):
+            if findings(path, checksum) - (Counter() if tiered else findings(path, baseline.get(path))):
                 return "native_scan"
     return None
 
@@ -269,7 +290,9 @@ def _native_checks(request):
 def native_verdict(request):
     if reason := _native_checks(request):
         return {"verdict": "ESCALATE", "reason": reason}
-    if request["mode"] == "autonomous":
+    if request["mode"] == tiers.MODE and request.get("scan_only"):
+        return {"scan": "passed"}
+    if request["mode"] in FOLLOWUP:
         return publication_followup.classify(request)
     from agent.auxiliary_client import call_llm
 
@@ -299,17 +322,51 @@ def run_auxiliary(settings, request):
     process = subprocess.run([str(settings.interpreter), "-I", "-B", str(entry), str(settings.source)],
                              input=dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              env={**os.environ, **settings.native_environment()},
-                             timeout=80 if request.get("mode") in {"autonomous", "scope_audit", "scope_audit_check",
+                             timeout=80 if request.get("mode") in {*FOLLOWUP, "scope_audit", "scope_audit_check",
                                                                    "publication_discussion", "memory_discussion",
                                                                    "memory_compaction", "memory_housekeeping",
                                                                    "project_memory_admission"} else 45, check=True)
     return json.loads(process.stdout)
 
 
+def tiered_review(settings, request):
+    floor, category = tiers.assessment(request)
+    if floor == 3:
+        result = tiers.manual(category)
+    elif request.get("scan_only"):
+        # Scan changed bytes, but never ask the model to re-decide or
+        # authorize an unresolved human question.
+        scan = run_auxiliary(settings, request)
+        if scan != {"scan": "passed"}:
+            return tiers.manual("unsafe", reason=scan.get("reason", "native_scan"))
+        return request["pending_issue"]
+    else:
+        result = publication_followup.review(settings, request, run_auxiliary)
+
+    # In the single-owner native store the only automatic edit permitted
+    # before a manual decision is the fixed prerequisite. No model text,
+    # arbitrary changes or automatic publish ticket may cross this path.
+    if (result["verdict"] != "ESCALATE" or tiers.guarded(request)
+            or result["category"] in {"injection", "weakened", "executable", "withdrawn", "unsafe", "read_only"}
+            or len(request.get("source_ids", ())) != 1 or not getattr(settings, "uses_scoped_storage", False)):
+        return result
+    try:
+        edits = [tiers.authority_edit(request)]
+        amended, _ = publication_followup.amended(request, edits)
+        if run_auxiliary(settings, {**amended, "scan_only": True}) != {"scan": "passed"}:
+            return tiers.manual("unsafe", reason="native_scan")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return result
+    return {**result, "verdict": "REVISE", "reason": "documentation_fix", "edits": edits,
+            "verified_files": amended["candidate"], "verified_reason": result["reason"], "manual_after_edit": True}
+
+
 def run_guardian(settings, request):
-    unavailable = {"verdict": "HOLD" if request.get("mode") == "autonomous" else "ESCALATE",
+    unavailable = {"verdict": "HOLD" if request.get("mode") in FOLLOWUP else "ESCALATE",
                    "reason": "review_unavailable"}
     try:
+        if request.get("mode") == tiers.MODE:
+            return tiered_review(settings, request)
         if request.get("mode") == "autonomous":
             return publication_followup.review(settings, request, run_auxiliary)
         result = run_auxiliary(settings, request)
@@ -341,7 +398,7 @@ class PublicationGuardian:
             try:
                 outcome = dict(future.result())
             except Exception:
-                outcome = {"verdict": "HOLD" if ticket["mode"] == "autonomous" else "ESCALATE",
+                outcome = {"verdict": "HOLD" if ticket["mode"] in FOLLOWUP else "ESCALATE",
                            "reason": "review_unavailable"}
             now = time.time()
             if outcome.get("verdict") == "HOLD":
@@ -365,50 +422,63 @@ class PublicationGuardian:
         from .publication_review import identity
 
         mode = active_policy["mode"]
-        if mode not in ("smart", "autonomous"):
+        tiered = mode == tiers.MODE
+        if mode not in (*FOLLOWUP, "smart"):
             raise ValueError("Automatic review is disabled")
         if not published and mode == "smart":
             return {"verdict": "ESCALATE", "reason": "first_publication"}
-        if len(origins) != 1 or (published and published.get("sources") != origins):
+        if not origins or (not tiered and (len(origins) != 1 or (published and published.get("sources") != origins))):
             return {"verdict": "ESCALATE", "reason": "source_changed"}
         if published and published.get("check", {}).get("boundary_id"):
-            return {"verdict": "ESCALATE", "reason": "source_changed"}
-        baseline = manual_baseline(store, name, published, origins) if published else None
+            return tiers.manual("unsafe", reason="source_changed") if tiered else {
+                "verdict": "ESCALATE", "reason": "source_changed"}
+        baseline = comparison_baseline(store, name, published, origins, mode)
         previous = published["artifact"] if published else None
         expected_baseline = (published or {}).get("check", {}).get("automatic_review", {}).get("baseline_version")
         versions = [a["version"] for a in (value, baseline, previous) if a is not None]
         placeholders = ",".join("?" for _ in versions)
         rollbacks = store.get("publication-rollbacks-v1", {}).get(name, {})
-        if ((not baseline and (mode == "smart" or expected_baseline))
+        if ((not tiered and not baseline and (mode == "smart" or expected_baseline))
                 or any(version in rollbacks for version in versions)
                 or store.db.execute(f"SELECT 1 FROM withheld_versions WHERE name=? AND version IN ({placeholders})",
                                     (name, *versions)).fetchone()):
+            if tiered:
+                return tiers.manual("withdrawn", reason="no_approved_baseline")
             return {"verdict": "ESCALATE", "reason": "no_approved_baseline"}
         ticket = {"candidate": identity(name, value, origins), "mode": mode,
                   "baseline_version": baseline["version"] if baseline else None,
                   "previous_version": previous["version"] if previous else None, "policy_version": POLICY_VERSION,
                   "generation": active_policy["generation"]}
         operator = store.get("publication-reviews-v1", {}).get(name, {}).get("review_hash")
-        if mode == "autonomous":
+        if tiered:
+            rule = tiers.rule(store, name, origins)
+            ticket["rule_digest"] = digest(rule)
+        if mode in FOLLOWUP:
             ticket["last_operator_review"] = operator
-        feedback = publication_discussion.learning_cases(store, origins[0], name, exclude_version=value["version"])
+        feedback = publication_discussion.learning_cases(store, origins[0], name, exclude_version=value["version"]) if len(origins) == 1 else []
         if feedback:
             ticket["feedback_digest"] = digest(feedback)
         identifier = digest([ticket, baseline and baseline["files"], previous and previous["files"]])
         key = "publication-guardian:" + identifier
         repaired = store.get("publication-corrected:" + digest([origins[0], name, value["version"]]))
-        if repaired and mode == "autonomous":
+        if repaired and mode in FOLLOWUP:
             parent = store.get("publication-guardian:" + repaired, {})
             if (parent.get("verdict") == "REVISE" and parent.get("verified_files") == value["files"]
                     and parent.get("candidate", {}).get("sources") == origins
+                    and parent.get("rule_digest") == ticket.get("rule_digest")
+                    and (not tiered or parent.get("tier") == 1 or parent.get("manual_after_edit"))
                     and parent.get("feedback_digest") == ticket.get("feedback_digest")
                     and all(parent.get(field) == ticket[field] for field in (
                         "generation", "policy_version", "previous_version", "baseline_version", "last_operator_review"))):
-                _, reason = prepare(settings, value, baseline, previous, mode)
+                checked, reason = prepare(settings, value, baseline, previous, mode)
                 if reason:
-                    return {"verdict": "ESCALATE", "reason": reason}
+                    return tiers.manual("unsafe", reason=reason) if tiered else {"verdict": "ESCALATE", "reason": reason}
                 if not store.get(key):
-                    store.set(key, {**ticket, "verdict": "APPROVE", "reason": parent["verified_reason"],
+                    manual = parent.get("manual_after_edit")
+                    store.set(key, {**ticket, "verdict": "ESCALATE" if manual else "APPROVE",
+                                    "reason": parent["verified_reason"],
+                                    **({"impact": tiers.impact(checked)} if manual else {}),
+                                    **{k: parent[k] for k in ("tier", "category", "quote", "issue", "question") if k in parent},
                                     "model": parent.get("verifier"), "revision_of": repaired,
                                     "evidence": parent.get("evidence", []), "at": time.time()})
         saved = store.get(key, {})
@@ -416,7 +486,7 @@ class PublicationGuardian:
             if saved["verdict"] in {"APPROVE", "DENY", "REVISE"}:
                 _, reason = prepare(settings, value, baseline, previous, mode)
                 if reason:
-                    return {"verdict": "ESCALATE", "reason": reason}
+                    return tiers.manual("unsafe", reason=reason) if tiered else {"verdict": "ESCALATE", "reason": reason}
             return {**saved, "id": identifier}
         observed, _ = self.observed.get(name, (None, 0))
         if observed != identifier:
@@ -425,13 +495,28 @@ class PublicationGuardian:
             return None
         request, reason = prepare(settings, value, baseline, previous, mode)
         if reason:
-            result = {"verdict": "ESCALATE", "reason": reason}
+            result = tiers.manual("executable" if reason == "files_changed" else "unsafe", reason=reason) if tiered else {
+                "verdict": "ESCALATE", "reason": reason}
             store.set(key, {**ticket, **result, "at": time.time()})
             return result
         request["source_ids"] = [digest(source) for source in origins]
         if feedback:
             request["approval_feedback"] = feedback
         prior = store.get("publication-decisions", {}).get(name, {})
+        if tiered:
+            if rule:
+                request["local_rule"] = rule["state"]
+            ticket["impact"] = tiers.impact(request)
+            if (prior.get("review_candidate") and prior.get("review_issue")
+                    and prior.get("review_epoch") == active_policy["generation"]
+                    and prior.get("last_operator_review") == operator and prior.get("review_sources") == sorted(origins)
+                    and prior.get("review_impact") == ticket["impact"]
+                    and prior.get("review_tier") in (1, 2, 3)):
+                request["scan_only"] = True
+                request["pending_issue"] = {
+                    "verdict": "ESCALATE", "reason": prior["review_reason"], "issue": prior["review_issue"],
+                    "question": prior["review_question"], "tier": prior["review_tier"],
+                    "category": prior["review_category"], "merged": True}
         if (mode == "autonomous" and prior.get("review_scope") == origins[0]
                 and prior.get("last_operator_review") == operator and prior.get("review_issue")):
             request["open_issue"] = {"issue": prior["review_issue"], "question": prior.get("review_question", "")}

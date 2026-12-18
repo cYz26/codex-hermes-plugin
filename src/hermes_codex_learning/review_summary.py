@@ -177,7 +177,8 @@ def install_summary_capture(runtime, settings=None) -> None:
                 if automatic and parent._memory_enabled:
                     from .memory_admission import GUIDANCE as MEMORY_GUIDANCE, admit_writes
                     prompt += MEMORY_GUIDANCE
-                    guards.enter_context(admit_writes(settings, project, history))
+                    refusals = collector.current.setdefault("memory_refusals", []) if collect else None
+                    guards.enter_context(admit_writes(settings, project, history, audit_log=refusals))
             yield prompt + SUMMARY_PROMPT if collect else prompt
         if collect:
             collector.current["text"] = _final_summary(st.result)

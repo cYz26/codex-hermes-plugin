@@ -366,6 +366,19 @@ const tick = () => new Promise(r => setImmediate(r));
   assert(document.getElementById('tab-approvals-badge').hidden);
   assert.strictEqual(calls.filter(c => c.method === 'POST' && JSON.parse(c.body).action === 'memory_reject').length, 1);
 
+  approvals.publication_policy = 'tiered';
+  approvals.groups[0].publication.candidates = [
+    {name:'local', version:'v1', revision:'e'.repeat(64), tier_label:'第一档', can_delegate:true, resources:[]},
+    {name:'platform', version:'v2', revision:'f'.repeat(64), tier_label:'第二档', can_delegate:false, resources:[]},
+  ];
+  tabs[1].onclick(); await tick(); await tick();
+  const delegates = buttons('批准并让同类以后自动处理');
+  assert.strictEqual(delegates.length, 1);
+  assert(fullText(appBox).includes('第二档'));
+  await delegates[0].onclick();
+  assert(calls.some(c => c.method === 'POST' && JSON.parse(c.body).action === 'publication_delegate'
+    && JSON.parse(c.body).name === 'local' && JSON.parse(c.body).revision === 'e'.repeat(64)));
+
   // Switch to knowledge & reports tabs
   tabs[2].onclick(); await tick(); await tick();
   assert(fullText(document.getElementById('knowledge-skills')).includes('demo-skill'));

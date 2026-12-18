@@ -138,7 +138,10 @@ def notice_presentation(event: dict) -> dict | None:
         return {**review_presentation(event), "subtitle": subtitle}
 
     name = brief(event.get("name") or "", 120)
-    if kind == "approval.required":
+    if kind == "approval.digest":
+        title, body, tone = "每日审批汇总", event["message"], "warning"
+        sections = [section("待审批", event["receipt"])]
+    elif kind == "approval.required":
         shared = event.get("approval_subject") == "publication"
         title = "⚠️ 全局待审批" if shared else "⚠️ 项目待审批"
         count = len(event.get("pending_entities", []))

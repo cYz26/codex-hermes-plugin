@@ -566,7 +566,8 @@ function renderPublicationCards(candidates) {
   if (key === publicationListKey) return;
   const cards = new Map();
   for (const candidate of candidates) {
-    const explanation = candidate.reason || "请核对全部文件，确认内容可供其他项目使用。";
+    const explanation = (candidate.tier_label ? candidate.tier_label + " · 共享不授予执行权，每次操作仍须取得明确授权。" : "")
+      + (candidate.reason || "请核对全部文件，确认内容可供其他项目使用。");
     const existing = publicationCards.get(candidate.revision);
     if (existing) {
       existing.reason.textContent = explanation;
@@ -606,7 +607,14 @@ function renderPublicationCards(candidates) {
     const keep = node("button", "保留在本项目");
     approve.onclick = () => decidePublication(approve, candidate, "approve_generic", input);
     keep.onclick = () => decidePublication(keep, candidate, "keep_project", input);
-    controls.append(approve, keep);
+    approve.disabled = !!candidate.needs_authority;
+    controls.append(approve);
+    if (candidate.can_delegate) {
+      const delegate = node("button", "批准并让同类以后自动处理");
+      delegate.onclick = () => decidePublication(delegate, candidate, "approve_similar", input);
+      controls.append(delegate);
+    }
+    controls.append(keep);
     card.append(files, thread);
     if (candidate.can_comment) card.append(label);
     card.append(controls);
@@ -768,8 +776,9 @@ function opinion(input) {
   return {comment, request_id:input.dataset.requestId};
 }
 function decidePublication(button, candidate, action, input) {
-  const approve = action === "approve_generic";
-  const prompt = (approve ? "批准这个版本供其他项目使用？" : "将这个版本保留在本项目？")
+  const delegate = action === "approve_similar";
+  const approve = delegate || action === "approve_generic";
+  const prompt = (delegate ? "批准本次共享并委托此技能同一来源的第一档本地操作？第二、三档仍需人工批准。" : approve ? "批准这个版本供其他项目使用？" : "将这个版本保留在本项目？")
     + "\n" + candidate.name + "\n" + candidate.version;
   if (!confirm(prompt)) return message("已取消，未提交决定。");
   perform(button, approve ? "正在提交批准…" : "正在保留…", "/api/decision",

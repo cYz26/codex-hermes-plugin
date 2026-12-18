@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from .policy import published_resource, sharing_check
-from . import publication_discussion as discussion
+from . import publication_discussion as discussion, publication_tiers as tiers
 from .review_discussion import clean_comment, message_id
 from .store import digest, dumps
 
@@ -55,6 +55,9 @@ def enabled(settings):
 def pending(settings, store, project, *, name=None):
     if not enabled(settings):
         return
+    from .publication_guardian import policy
+    active = policy(store)
+    tiered = active["mode"] == tiers.MODE
     decisions = store.get('publication-decisions', {})
     sources = store.get('knowledge-index-v1', {}).get('skills', {})
     artifacts = store.get('artifact-read-cache', {})
@@ -64,15 +67,25 @@ def pending(settings, store, project, *, name=None):
         decision = decisions.get(skill, {})
         origins = sources.get(skill, {}).get('projects', [])
         value = artifacts.get(skill, {}).get('artifact')
-        if (origins != [project] or not value or decision.get('reason') != UNASSESSED
+        if (not origins or origins[0] != project or (not tiered and origins != [project])
+                or (tiered and decision.get("review_epoch") != active["generation"])
+                or not value or decision.get('reason') != UNASSESSED
                 or not decision.get('review_candidate')):
             continue
         candidate = identity(skill, value, origins)
         previous = publications.get(skill, {}).get('artifact', {})
-        if (decision['review_candidate'] != digest(candidate) or previous.get('version') == value['version']
-                or disposition(reviews.get(skill), candidate)):
+        review = reviews.get(skill, {})
+        processed = disposition(review, candidate)
+        if (decision['review_candidate'] != digest(candidate)
+                or (previous.get('version') == value['version'] and
+                    (not tiered or publications[skill]["sources"] == origins))
+                or (processed and (not tiered or processed == KEEP or review.get("tier_generation") == active["generation"]))):
             continue
-        revision = digest([candidate, previous.get('version'), previous.get('files')])
+        binding = [candidate, previous.get('version'), previous.get('files')]
+        if tiered:
+            binding.extend([active["generation"], decision["review_tier"], decision["review_category"],
+                            tiers.rule(store, skill, origins)])
+        revision = digest(binding)
         yield candidate, revision, value, previous
 
 
@@ -98,6 +111,13 @@ def list_pending(settings, store, project):
             item['reason'] = REASONS.get(reason, reason)
         if question := decisions[candidate['name']].get('review_question'):
             item['reason'] = question
+        decision = decisions[candidate["name"]]
+        if tier := decision.get("review_tier"):
+            item.update(tier=tier, tier_label=tiers.LABELS[tier], category=decision["review_category"],
+                        can_delegate=tier == 1 and not decision.get("needs_authority"),
+                        needs_authority=decision.get("needs_authority", False))
+            if item["needs_authority"]:
+                item["reason"] = item.get("reason", "") + " 请先在来源技能正文首行补上以下前提，再提交新版本。\n" + tiers.AUTHORITY
         item['can_comment'] = True
         thread = discussion.history(store, project, candidate['name'], topic=discussion.topic_for(store, candidate))
         if thread:
@@ -107,7 +127,7 @@ def list_pending(settings, store, project):
     reviews = store.get('publication-reviews-v1', {})
     recent = []
     for name, review in sorted(reviews.items(), key=lambda item: item[1]['at'], reverse=True):
-        if review['project'] != project or review['sources'] != [project]:
+        if review['project'] != project or project not in review['sources']:
             continue
         version = review['version']
         checked = decisions.get(name, {})
@@ -148,6 +168,9 @@ def list_pending(settings, store, project):
                            'reason': REASONS.get(reason, reason), 'at': decision.get('review_at', 0),
                            'review_id': decision.get('review_id')})
     result = {'candidates': candidates, 'decisions': sorted(recent, key=lambda item: item['at'], reverse=True)[:10]}
+    rules = [rule for rule in store.get(tiers.RULES, {}).values() if rule["sources"] and rule["sources"][0] == project]
+    if rules:
+        result["local_rules"] = [dict(rule, revision=digest(rule)) for rule in rules]
     rollbacks = [target for name, published in publications.items()
                  if (target := rollback_target(store, name, published, project))]
     if rollbacks:
@@ -162,26 +185,44 @@ def list_pending(settings, store, project):
 def rollback_target(store, name, publication, project):
     auto = publication.get('check', {}).get('automatic_review')
     if (not isinstance(auto, dict) or not auto.get('id') or 'previous_version' not in auto
-            or publication.get('sources') != [project]):
+            or not publication.get("sources") or publication["sources"][0] != project
+            or (publication["sources"] != [project] and auto.get("tier") != 1)):
         return None
     version = publication['artifact']['version']
     previous = auto['previous_version'] or None
     versions = store.get(ROLLBACKS, {}).get(name, {})
+    if previous == version and auto.get("tier") == 1:
+        # A source-only change has no distinct bytes to restore.
+        previous = None
     if version in versions or previous == version:
         return None
     previous_identity = None
     if previous:
         old = store.get('publication-history:' + name, {}).get(previous, {})
-        if (old.get('sources') != [project] or old.get('artifact', {}).get('version') != previous
+        if ((old.get("sources") != [project] and auto.get("tier") != 1)
+                or old.get('artifact', {}).get('version') != previous
                 or old.get('check', {}).get('allowed') is not True or previous in versions
                 or store.get('lifecycle-withheld', {}).get(name)
                 or store.db.execute('SELECT 1 FROM shared_skill_removals WHERE name=?', (name,)).fetchone()
                 or store.db.execute('SELECT 1 FROM withheld_versions WHERE name=? AND version=?',
                                     (name, previous)).fetchone()):
             return None
-        previous_identity = identity(name, old['artifact'], [project])
+        previous_identity = identity(name, old['artifact'], old['sources'])
     return {'name': name, 'version': version, 'previous_version': previous, 'automatic_review': auto['id'],
-            'revision': digest([identity(name, publication['artifact'], [project]), previous_identity, auto['id']])}
+            'revision': digest([identity(name, publication['artifact'], publication['sources']), previous_identity, auto['id']])}
+
+
+def restrict_rule(settings, store, project, name, revision):
+    if not enabled(settings) or not isinstance(name, str) or not isinstance(revision, str):
+        raise ValueError(STALE)
+    with store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        for rule in store.get(tiers.RULES, {}).values():
+            if (rule["name"] == name and rule["sources"][:1] == [project]
+                    and rule["state"] == "automatic" and digest(rule) == revision):
+                tiers.set_rule(store, rule, "manual", "operator-restriction:" + revision)
+                return {"name": name, "local_rule": "manual"}
+        raise ValueError(STALE)
 
 
 def rollback(settings, store, project, name, revision):
@@ -213,12 +254,18 @@ def rollback(settings, store, project, name, revision):
         else:
             del publications[name]
         result = {**target, 'state': 'rolled_back', 'project': project, 'at': time.time()}
+        # Withholding, policy tightening and restoring the publication commit together.
+        evidence = "rollback:" + revision
+        store.db.execute("INSERT OR IGNORE INTO withheld_versions VALUES (?,?,?)",
+                         (name, target["version"], evidence))
+        tiers.set_rule(store, identity(name, publication["artifact"], publication["sources"]), "manual", evidence)
         rollbacks = store.get(ROLLBACKS, {})
         rollbacks.setdefault(name, {})[target['version']] = result
         history[target['version']] = {**publication, 'retired_at': result['at']}
         decisions = store.get('publication-decisions', {})
         if decisions.get(name, {}).get('version') == target['version']:
-            decisions[name] = {'allowed': False, 'reason': ROLLED_BACK, 'version': target['version']}
+            decisions[name] = {'allowed': False, 'reason': ROLLED_BACK, 'version': target['version'],
+                               'review_tier': 3, 'review_category': 'withdrawn'}
         aliases = {alias: source for alias, source in store.get('publication-aliases', {}).items()
                    if source != name}
         updates = {'publications-v1': publications, history_key: history, ROLLBACKS: rollbacks,
@@ -276,6 +323,9 @@ def record(store, project, review, *, dry_run=False):
     name, version = review['name'], review['version']
     saved = approvals.get(name)
     decision = disposition(saved, {key: review[key] for key in ('name', 'version', 'files', 'sources')})
+    if (decision == APPROVE and review.get("tier_generation")
+            and saved.get("tier_generation") != review["tier_generation"]):
+        decision = None
     if decision and decision != review['decision']:
         raise ValueError('这个版本已处理，请刷新查看结果。')
     review_hash = saved['review_hash'] if decision else digest(review)
@@ -296,7 +346,7 @@ def record(store, project, review, *, dry_run=False):
 
 
 def decide(settings, store, project, name, revision, decision, read_current, *, comment=None, request_id=None):
-    if decision not in (APPROVE, KEEP, discussion.COMMENT):
+    if decision not in (APPROVE, KEEP, tiers.DELEGATE, discussion.COMMENT):
         raise ValueError('需要明确批准共享或保留在本项目。')
     if not enabled(settings):
         raise ValueError('当前部署未启用个人技能共享审批。')
@@ -318,16 +368,30 @@ def decide(settings, store, project, name, revision, decision, read_current, *, 
                 'SELECT 1 FROM withheld_versions WHERE name=? AND version=?', (name, candidate['version'])).fetchone()):
             raise ValueError(STALE)
         if text:
-            from .publication_guardian import manual_baseline
+            from .publication_guardian import comparison_baseline, policy
             published = store.get('publications-v1', {}).get(name)
-            baseline = manual_baseline(store, name, published, [project]) if published else None
+            baseline = comparison_baseline(store, name, published, candidate["sources"], policy(store)["mode"])
             discussion.append(store, project, candidate, revision, identifier, decision, text, previous, baseline)
         if decision == discussion.COMMENT:
             return {'state': 'comment_saved', 'answer_state': 'queued', 'message_id': identifier,
                     'name': name, 'version': candidate['version']}
-        result = record(store, project, {**candidate, 'decision': decision,
+        from .publication_guardian import policy
+        active = policy(store)
+        check = store.get("publication-decisions", {}).get(name, {})
+        delegate = decision == tiers.DELEGATE
+        if delegate and (active["mode"] != tiers.MODE or check.get("review_tier") != 1):
+            raise ValueError("只能委托同一来源技能中第一档的本地操作。")
+        extra = {}
+        if active["mode"] == tiers.MODE:
+            if decision != KEEP and check.get("needs_authority"):
+                raise ValueError("共享不授予执行权，请先补齐逐次授权前提。")
+            extra.update(tier_generation=active["generation"], tier=check["review_tier"], delegate=delegate)
+        result = record(store, project, {**candidate, **extra, 'decision': APPROVE if delegate else decision,
                                           'note': text or 'Operator decision in scoped publication review',
                                           'evidence': 'desktop-publication-review:' + revision})
+        if delegate:
+            tiers.set_rule(store, candidate, "automatic", result["review_hash"])
+            result["local_rule"] = "automatic"
         if text:
             result['message_id'] = identifier
         return result
@@ -351,4 +415,7 @@ def submit(settings, store, project, review, *, dry_run=True):
         if project not in origins or not value or not disposition(review, identity(review['name'], value, origins)):
             raise ValueError('Candidate version, files or source projects changed; review the current candidate')
         verify_candidate(settings, store, review['name'], value, origins)
+        from .publication_guardian import policy
+        if policy(store)["mode"] == tiers.MODE:
+            raise ValueError("分档模式请通过最新审批卡核对版本与逐次授权前提。")
         return record(store, project, review, dry_run=dry_run)

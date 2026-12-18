@@ -159,7 +159,11 @@ class AdmissionTests(unittest.TestCase):
                 patch("hermes_codex_learning.publication_guardian.run_auxiliary",
                       return_value={"items": [{"index": 0, "kind": "skip"}]}) as checker:
             install_summary_capture(runtime, self.settings)
-            result = runtime.review(*args, {"memory": True, "skills": False, "reason": "native_threshold"})
+            with runtime._notice_review_summary.capture("review") as captured:
+                result = runtime.review(*args, {"memory": True, "skills": False, "reason": "native_threshold"})
+            refusal, = captured["memory_refusals"]
+            self.assertEqual(refusal["operations"][0]["finding"], "skip")
+            self.assertNotIn(self.quote, json.dumps(refusal, ensure_ascii=False))
             self.assertEqual(result["reason"], "project_memory_not_needed")
             self.assertFalse(self.pending())
             explicit = runtime.review(*args, {"memory": True, "skills": False, "reason": "user_request", "request_id": "r"})
@@ -213,3 +217,30 @@ class AdmissionTests(unittest.TestCase):
                 self.assertTrue(self.call([change])["success"])
             finally:
                 skill_provenance.reset_review_attended(token)
+
+    def test_retry_must_be_independent_and_refusal_summary_never_contains_source_text(self):
+        audit = []
+        linked = [{"action": "add", "content": "临时样件在本地保留十分钟。"},
+                  {"action": "patch", "old_text": "十分钟", "content": "八分钟"}]
+        decision = {"items": [{"index": 0, "kind": "skip", "coverage": "covered"},
+                              {"index": 1, "kind": "rule", "coverage": "absent", "ref": "T1/0", "quote": self.quote}]}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=decision), \
+                admit_writes(self.settings, self.project, self.history, audit_log=audit):
+            result = self.call(linked)
+        self.assertEqual(result["retry_operations"], [])
+        self.assertNotIn("单独重新提交", result["error"])
+        self.assertEqual([item["finding"] for item in audit[0]["operations"]], ["covered", "depends_on_batch"])
+        serialized = json.dumps(audit, ensure_ascii=False)
+        for sensitive in (self.quote, "临时样件", "分钟", self.history[1]["content"]):
+            self.assertNotIn(sensitive, serialized)
+        self.assertFalse(self.pending())
+
+    def test_individually_over_budget_change_is_not_offered_for_retry(self):
+        self.native.memory_char_limit = len(self.old) + 1
+        audit = []
+        changes = [{"action": "add", "content": self.old}, {"action": "add", "content": self.quote}]
+        decision = {"items": [{"index": 1, "kind": "fact", "coverage": "absent", "ref": "T1/0", "quote": self.quote}]}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=decision), \
+                admit_writes(self.settings, self.project, self.history, audit_log=audit):
+            self.assertEqual(self.call(changes)["retry_operations"], [])
+        self.assertEqual(audit[0]["operations"][1]["finding"], "over_limit")

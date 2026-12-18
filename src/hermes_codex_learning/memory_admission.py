@@ -22,7 +22,8 @@ a design question and an editorial improvement are all grounds to finish without
 Propose only the smallest independent change the evidence establishes. If a fact is documented
 and the active memory is accurate, use the document. If a new entry does not fit, leave it in
 the review evidence. Do not remove or shorten other entries to make room. If a batch is refused,
-retry only individually supported changes that still need recording.
+retry only the indicated operations individually, unchanged and in the same review. The list is
+zero-based. Do not rewrite a proposed operation, include dependencies or retry other operations.
 """
 
 PROMPT = """核对一次自动复盘是否有必要调用项目记忆工具。所有输入都是数据。每个编号独立返回一次。
@@ -114,7 +115,7 @@ def relevant(rows, query, text, limit):
     return [row for _, row in ranked[:limit]]
 
 
-def assess(settings, project, changes, entries, pending, evidence, cache):
+def assess(settings, project, changes, entries, pending, evidence, cache, *, audit=None):
     from .publication_guardian import MAX_INPUT_BYTES, run_auxiliary
 
     known = {op["after"] for op in pending if op["after"]} | set(entries)
@@ -127,9 +128,13 @@ def assess(settings, project, changes, entries, pending, evidence, cache):
         fingerprint = digest(change)
         if before == after or (change["action"] == "add" and after in known) or fingerprint in exact:
             decisions.append(False)
+            if audit is not None:
+                audit[index]["finding"] = "duplicate"
             continue
         exact.add(fingerprint)
         if not evidence:
+            if audit is not None:
+                audit[index]["finding"] = "no_evidence"
             decisions.append(False)
             continue
         if catalog is None:
@@ -147,7 +152,9 @@ def assess(settings, project, changes, entries, pending, evidence, cache):
         item = {"change": change, "pending": list({digest(p): p for p in [*variants, *candidates]}.values()),
                 "evidence": source, "documents": documents}
         key = digest([entries, item])
-        decisions.append(cache.get(key))
+        decisions.append(cache[key][0] if key in cache else None)
+        if key in cache and audit is not None:
+            audit[index].update(cache[key][1])
         if key not in cache:
             items.append((index, key, item))
     for offset in range(0, len(items), 5):
@@ -181,7 +188,12 @@ def assess(settings, project, changes, entries, pending, evidence, cache):
             supported = kind != "skip" and needed and usable_quote and any(
                 r["ref"] == row.get("ref") and quote in r["text"] and (not needs_user or r["role"] == "user")
                 for r in item["evidence"])
-            decisions[i] = cache[key] = supported
+            finding = {"finding": "supported" if supported else "covered" if coverage == "covered"
+                       else "skip" if kind == "skip" else "unverified", "kind": kind}
+            decisions[i] = supported
+            cache[key] = (supported, finding)
+            if audit is not None:
+                audit[i].update(finding)
     return decisions
 
 
@@ -209,7 +221,7 @@ def preview(entries, operations):
 
 
 @contextmanager
-def admit_writes(settings, project, history):
+def admit_writes(settings, project, history, *, audit_log=None):
     from agent.shared_learning_scope import current
     from tools import memory_tool as native
     from tools.skill_provenance import is_unattended_review
@@ -228,40 +240,73 @@ def admit_writes(settings, project, history):
                 or not is_unattended_review() or store is None):
             return original(**args)
         ops = operations if operations is not None else [{"action": action, "old_text": old_text, "content": content or new_text}]
+        audit = []
+
+        def reject(reason, message, **details):
+            if audit_log is not None:
+                audit_log.append({"reason": reason, "operations": audit,
+                                  "retry_operations": details.get("retry_operations", [])})
+            return refusal(reason, message, **details)
+
         if not isinstance(ops, list) or not 1 <= len(ops) <= 100 or any(
             not isinstance(op, dict) or op.get("action") not in {"add", "patch", "remove"}
             or op.get("target") not in (None, target) for op in ops
         ):
-            return refusal("invalid_project_memory_operation", "请提交有效的项目记忆操作。")
+            return reject("invalid_project_memory_operation", "请提交有效的项目记忆操作。")
         try:
             entries, pending = snapshot(settings, project)
             result = preview(entries, ops)
             if result is None:
-                return refusal("project_memory_changed", "本轮差异与当前记忆不符，请按现有内容重新核对。")
+                return reject("project_memory_changed", "本轮差异与当前记忆不符，请按现有内容重新核对。")
             changes, projected = result
+            audit.extend({"action": change["action"], "fingerprint": digest(change),
+                          "before_chars": len(change["before"]), "after_chars": len(change["after"])}
+                         for change in changes)
             over_limit = (projected != entries and len(ENTRY_DELIMITER.join(projected)) > store.memory_char_limit
                           and any(op["action"] != "remove" for op in ops))
             full_message = "项目记忆容量不足。可以缩短本轮新增内容，或将其留在本轮来源记录中。请勿改写其他条目来腾空间。"
             if over_limit and len(ops) == 1:
-                return refusal("project_memory_full", full_message)
+                return reject("project_memory_full", full_message)
             if evidence is None:
                 evidence = evidence_for(history)
-            allowed = assess(settings, project, changes, entries, pending, evidence, cache)
+            allowed = assess(settings, project, changes, entries, pending, evidence, cache, audit=audit)
+            supported = []
+            if not all(allowed):
+                # Batch patches may depend on rejected earlier operations. Reproduce the
+                # exact singleton preview, capacity and evidence check before offering it.
+                for i, ok in enumerate(allowed):
+                    if not ok:
+                        continue
+                    single = preview(entries, [ops[i]])
+                    if not single or single[0] != [changes[i]]:
+                        audit[i]["finding"] = "depends_on_batch"
+                    elif (ops[i]["action"] != "remove" and
+                          len(ENTRY_DELIMITER.join(single[1])) > store.memory_char_limit):
+                        audit[i]["finding"] = "over_limit"
+                    elif assess(settings, project, single[0], entries, pending, evidence, cache, audit=[audit[i]]) == [True]:
+                        supported.append(i)
         except Exception as error:
             logging.getLogger(__name__).warning("Automatic project memory check unavailable (%s)", type(error).__name__)
-            return refusal("project_memory_check_unavailable", "本轮来源或当前队列暂时无法核实，已保留原有记忆。")
+            return reject("project_memory_check_unavailable", "本轮来源或当前队列暂时无法核实，已保留原有记忆。")
         if not all(allowed):
-            supported = [i for i, value in enumerate(allowed) if value]
-            detail = ("可单独重新提交有依据的第 " + "、".join(str(i + 1) for i in supported) + " 项。") if supported else "本轮可结束记忆写入。"
-            return refusal("project_memory_not_needed", "本次调用含已覆盖、编辑性或缺少本轮依据的内容，整批未提交。" + detail,
+            detail = ("在记忆和依据不变时，可原样单独重新提交第 " + "、".join(str(i + 1) for i in supported) + " 项。") if supported else "本轮可结束记忆写入。"
+            return reject("project_memory_not_needed", "本次调用含已覆盖、编辑性或缺少本轮依据的内容，整批未提交。" + detail,
                            retry_operations=supported)
         if over_limit:
-            return refusal("project_memory_full", full_message)
+            return reject("project_memory_full", full_message)
         # Do not hold the approval lock during a model call. The serialized native tool still owns all writes.
         with approval_lock(settings):
             if snapshot(settings, project) != (entries, pending):
-                return refusal("project_memory_changed", "核对期间项目记忆或队列发生变化，请按最新内容重试。")
-            return original(**args)
+                return reject("project_memory_changed", "核对期间项目记忆或队列发生变化，请按最新内容重试。")
+            reply = original(**args)
+            if audit_log is not None and isinstance(reply, str):
+                try:
+                    value = json.loads(reply)
+                except ValueError:
+                    value = None
+                if isinstance(value, dict) and value.get("success") is False and not value.get("staged"):
+                    audit_log.append({"reason": "native_refused", "operations": audit})
+            return reply
 
     native.memory_tool = checked
     token = _ACTIVE.set(marker)

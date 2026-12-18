@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 LOCAL_AGENT = "com.cy.hermes-codex-learning.pilot"
-PUBLICATION_DECISIONS = ("approve_generic", "keep_project")
+PUBLICATION_DECISIONS = ("approve_generic", "approve_similar", "keep_project")
 
 
 class BridgeReviews:

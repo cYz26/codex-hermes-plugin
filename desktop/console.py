@@ -34,8 +34,8 @@ HEX8 = re.compile(r"^[a-f0-9]{8}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ATTEMPT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 TIMELINE_KINDS = frozenset({"all", "review", "publication", "retry", "update", "recall"})
-PUBLICATION_ACTIONS = frozenset({"approve_generic", "keep_project", "rollback", "comment"})
-POLICY_MODES = frozenset({"manual", "smart", "autonomous"})
+PUBLICATION_ACTIONS = frozenset({"approve_generic", "approve_similar", "keep_project", "restrict_similar", "rollback", "comment"})
+POLICY_MODES = frozenset({"manual", "smart", "autonomous", "tiered"})
 SESSION_COOKIE = "hermes_console_session"
 SESSION_TTL = 30 * 86400
 TICKET_TTL = 60
@@ -273,7 +273,7 @@ class BridgeConsole:
             raise RuntimeError("当前学习服务未启用通用技能审批")
         args = ["publication-review", action, "--cwd", project, "--name=" + name, "--revision", revision]
         if comment is not None:
-            if action == "rollback" or not isinstance(comment, str) or not comment.strip() or len(comment) > 2000:
+            if action in {"rollback", "restrict_similar"} or not isinstance(comment, str) or not comment.strip() or len(comment) > 2000:
                 raise ValueError("审批意见应为 1 至 2000 字。")
             if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id):
                 raise ValueError("审批意见请求标识无效。")
@@ -284,7 +284,7 @@ class BridgeConsole:
         args = ["publication-policy"]
         if mode is not None:
             if mode not in POLICY_MODES:
-                raise ValueError("共享策略仅支持 manual、smart 或 autonomous")
+                raise ValueError("共享策略仅支持 manual、smart、autonomous 或 tiered")
             args.append(mode)
         return self._run(args, retryable=mode is None)
 
@@ -709,18 +709,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 result = backend.approve_memory_item(payload["project"], payload["id"], payload["revision"], payload["operation"])
             elif action == "memory_prune" and set(payload) == {"action", "project", "revision"}:
                 result = backend.approvals_prune(payload["project"], payload["revision"])
-            elif action in {"publication_approve", "publication_keep", "publication_rollback"} and set(payload) == {
+            elif action in {"publication_approve", "publication_delegate", "publication_keep", "publication_restrict", "publication_rollback"} and set(payload) == {
                 "action", "project", "name", "revision"
             }:
                 mapping = {
-                    "publication_approve": "approve_generic",
+                    "publication_approve": "approve_generic", "publication_delegate": "approve_similar",
                     "publication_keep": "keep_project",
+                    "publication_restrict": "restrict_similar",
                     "publication_rollback": "rollback",
                 }
                 result = backend.publication_action(payload["project"], mapping[action], payload["name"], payload["revision"])
-            elif action in {"publication_comment", "publication_approve", "publication_keep"} and set(payload) == {
+            elif action in {"publication_comment", "publication_approve", "publication_delegate", "publication_keep"} and set(payload) == {
                     "action", "project", "name", "revision", "comment", "request_id"}:
-                mapping = {"publication_comment": "comment", "publication_approve": "approve_generic",
+                mapping = {"publication_comment": "comment", "publication_approve": "approve_generic", "publication_delegate": "approve_similar",
                            "publication_keep": "keep_project"}
                 result = backend.publication_action(payload["project"], mapping[action], payload["name"], payload["revision"],
                                                     comment=payload["comment"], request_id=payload["request_id"])

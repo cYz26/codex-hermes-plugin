@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import time
 from collections import Counter
 from datetime import date, datetime, time as local_time, timedelta
@@ -18,10 +19,12 @@ DIGEST_AT = local_time(9, 30)
 LAST_REPORT_DATE = "notification-digest:last-date"
 
 
-def render(day, timezone, events):
+def render(day, timezone, events, *, commands=None):
     from .memory_housekeeping import LABELS
     reviews, kinds, projects = Counter(), Counter(), Counter()
     housekeeping = Counter()
+    automatic = []
+    refusals = skipped = 0
     document_sources = set()
     unresolved_housekeeping = 0
     scheduled_retries, shared_skills = set(), set()
@@ -37,6 +40,8 @@ def render(day, timezone, events):
             unresolved_housekeeping += 1
         if kind == "review.finished":
             reviews[event.get("run_status")] += 1
+            refusals += len(event.get("refused") or [])
+            skipped += int(bool(event.get("no_change")))
             if project := event.get("project"):
                 projects[project] += 1
             applied = event.get("applied_entities")
@@ -52,6 +57,8 @@ def render(day, timezone, events):
             recovered += 1
         if kind == "publication.applied" and event.get("name"):
             shared_skills.add(brief(event["name"]))
+            if event.get("automatic"):
+                automatic.append(event)
 
     lines = [f"# Hermes 自进化日报 · {day}", "", f"统计时区为 {timezone}。", ""]
     if not kinds:
@@ -63,6 +70,7 @@ def render(day, timezone, events):
     ) if reviews[status])
     lines.append(f"- 复盘 {reviews.total()} 轮，记录到 {changes} 项生效变更。" + (f"{outcomes}。" if outcomes else ""))
     lines.append(f"- 待审批提醒 {approvals} 条，重要异常或升级提醒 {important} 条。")
+    lines.append(f"- 复盘未变更 {skipped} 轮，被拒绝的写入 {refusals} 次。")
     if housekeeping or kinds["memory.housekeeping"] or kinds["memory.housekeeping.deferred"]:
         details = [f"{kind} {count} 项" for kind, count in housekeeping.items()]
         if kinds["memory.housekeeping.deferred"]:
@@ -80,10 +88,68 @@ def render(day, timezone, events):
         lines.append(f"- 安排自动重试 {len(scheduled_retries)} 次，重试后完成 {recovered} 轮。")
     if kinds["update.notice"]:
         lines.append(f"- 学习运行时更新记录 {kinds['update.notice']} 条。")
+    if automatic:
+        from .publication_guardian import REASONS
+        from .publication_tiers import LABELS
+        lines.extend(("", "## 当日自动生效的共享版本", "",
+                      "共享不授予执行权。可在审批页点「撤回自动共享」，或在插件目录执行对应命令。", ""))
+        for item in automatic:
+            name, version = item["name"], item["version"]
+            tier = LABELS.get(item.get("tier"), "自动审查")
+            lines.append(f"- {tier} · {brief(name, 120)} · {brief(version, 64)} · "
+                         + REASONS.get(item.get("review_reason"), "通过共享检查。"))
+            command = (commands or {}).get((name, version))
+            if command:
+                lines.extend(("", "  ```sh", "  " + command, "  ```", ""))
+            else:
+                lines.append("  该版本已被替代、撤回或无法直接恢复，请在审批页核对当前版本。")
     if projects:
         lines.extend(("", "## 复盘项目", ""))
         lines.extend(f"- {brief(project, 120)} · {count} 轮" for project, count in projects.most_common(8))
     return "\n".join(lines) + "\n"
+
+
+def rollback_commands(store):
+    from .publication_review import rollback_target
+    commands = {}
+    for name, publication in store.get("publications-v1", {}).items():
+        sources = publication.get("sources", [])
+        if not sources or not (target := rollback_target(store, name, publication, sources[0])):
+            continue
+        args = ["scripts/bridge", "publication-review", "rollback", "--cwd=" + sources[0],
+                "--name=" + name, "--revision", target["revision"]]
+        if not any("\n" in arg or "\r" in arg or "```" in arg for arg in args):
+            commands[name, target["version"]] = shlex.join(args)
+    return commands
+
+
+def pending_digest(settings, store, today):
+    """One live snapshot even after downtime. Old versions and settled cards drop out."""
+    from .notices import publish
+    from .notify import approval_is_pending
+    from .publication_tiers import LABELS
+    identifier = "approval-digest:" + today.isoformat()
+    decisions = store.get("publication-decisions", {})
+    pending = {}
+    for (raw,) in store.db.execute(
+            "SELECT payload FROM notices WHERE json_extract(payload,'$.daily')=1 "
+            "OR json_extract(payload,'$.approval_notice.daily')=1 ORDER BY seq"):
+        event = json.loads(raw)
+        reminder = event.get("approval_notice") or event
+        if not approval_is_pending(settings, store, reminder):
+            continue
+        if reminder.get("approval_subject") == "publication":
+            name = reminder["name"]
+            tier = decisions.get(name, {}).get("review_tier")
+            detail = f"{LABELS.get(tier, '共享')} · {brief(name, 120)}"
+        else:
+            detail = "项目审批 · " + brief(reminder.get("project", ""), 120)
+        pending[reminder["id"]] = detail
+    if pending:
+        message = f"今日待审批 {len(pending)} 项，请在审批页核对最新版本。"
+        event = {"id": identifier, "kind": "approval.digest", "message": message,
+                 "receipt": message + "\n" + "\n".join(pending.values())}
+        publish(settings, store.notice(event))
 
 
 def write_due(settings, store, *, now=None):
@@ -91,6 +157,12 @@ def write_due(settings, store, *, now=None):
         return
     zone = ZoneInfo(settings.notification_digest_timezone) if settings.notification_digest_timezone else None
     local = datetime.fromtimestamp(time.time() if now is None else now, zone)
+    from .publication_tiers import MODE
+    reminder_day = "approval-digest:last-date"
+    if (local.time() >= DIGEST_AT and store.get("publication-policy-v1", {}).get("mode") == MODE
+            and store.get(reminder_day) != local.date().isoformat()):
+        pending_digest(settings, store, local.date())
+        store.set(reminder_day, local.date().isoformat())
     previous_day = local.date() - timedelta(days=1)
     due = previous_day if local.time() >= DIGEST_AT else previous_day - timedelta(days=1)
     last = store.get(LAST_REPORT_DATE)
@@ -111,7 +183,8 @@ def write_due(settings, store, *, now=None):
         from .memory_housekeeping import digest_events
         report = render(day, settings.notification_digest_timezone or "宿主本地时区",
                         chain((json.loads(row[0]) for row in rows),
-                              digest_events(store, start, end, settings.memory_housekeeping_projects)))
+                              digest_events(store, start, end, settings.memory_housekeeping_projects)),
+                        commands=rollback_commands(store))
         atomic_text(folder / f"{day}.md", report)
         atomic_text(folder / "latest.md", report)
         store.set(LAST_REPORT_DATE, day.isoformat())

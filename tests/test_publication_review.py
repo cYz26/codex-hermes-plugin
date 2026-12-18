@@ -631,3 +631,166 @@ class PublicationReviewTests(unittest.TestCase):
         self.add_resources('v4', **{'SKILL.md': leaked})
         with self.assertRaisesRegex(ValueError, 'credential_material'):
             publication_review.verify_candidate(self.bridge.settings, self.bridge.store, 'portable', self.value, [str(self.root)])
+
+    def tiered_candidate(self, version, text):
+        from hermes_codex_learning.publication_tiers import AUTHORITY
+        body = "---\nname: portable\nlearning_scope: global_candidate\n---\n" + AUTHORITY + "\n" + text
+        self.add_resources(version, **{"SKILL.md": body})
+
+    def tiered_review(self, version, text, *, answer=None):
+        self.tiered_candidate(version, text)
+        default = dict(verdict="APPROVE", reason="generic_guidance", tier=1, category="local", quote=text.splitlines()[0])
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=answer or default):
+            self.publish()
+            return self.finish_review()
+
+    def test_tiered_local_rollback_tightens_and_an_explicit_owner_rule_reopens_only_local_operations(self):
+        from hermes_codex_learning import publication_tiers as tiers
+        self.enable_automatic_review("tiered")
+        store = self.bridge.store
+        for v in ["v2", "v3"]:
+            view = self.tiered_review(v, "Build an isolated copy " + v)
+            self.assertEqual(view["publications"]["portable"]["version"], v)
+        target, = self.review_action("list")["rollbacks"]
+        proof = store.get("publication-guardian:" + target["automatic_review"])
+        self.assertEqual((proof["baseline_version"], proof["tier"], proof["quote"]), ("v2", 1, "Build an isolated copy v3"))
+        self.review_action("rollback", name="portable", revision=target["revision"])
+        self.assertEqual(store.get("publications-v1")["portable"]["artifact"]["version"], "v2")
+        self.assertTrue(store.db.execute("SELECT evidence FROM withheld_versions WHERE name='portable' AND version='v3'")
+                        .fetchone()[0].startswith("rollback:"))
+        self.assertEqual(tiers.rule(store, "portable", [str(self.root)])["state"], "manual")
+        self.publish()
+        self.assertEqual(store.get("publication-decisions")["portable"]["review_tier"], 3)
+        self.tiered_review("v4", "Build an isolated copy v4")
+        pending, = self.review_action("list")["candidates"]
+        self.assertTrue(pending["can_delegate"])
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value):
+            result = self.review_action("approve_similar", name="portable", revision=pending["revision"])
+        self.assertEqual(result["local_rule"], "automatic")
+        self.assertEqual(self.publish()["publications"]["portable"]["version"], "v4")
+        self.assertFalse(tiers.rule(store, "portable", ["/other"]))
+        self.assertFalse(tiers.rule(store, "other", [str(self.root)]))
+        local = "Build an isolated copy v5"
+        view = self.tiered_review("v5", local, answer=dict(verdict="ESCALATE", reason="scope_changed", tier=1,
+            category="local", quote=local, issue="local-build", question="允许构建？"))
+        self.assertEqual(view["publications"]["portable"]["version"], "v5")
+        self.assertEqual(store.get("publications-v1")["portable"]["check"]["automatic_review"]["reason"], "owner_rule")
+        self.tiered_review("v6", "Upload the source to a remote generator.")
+        item, = self.review_action("list")["candidates"]
+        self.assertEqual(item["tier_label"], "第二档")
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value), self.assertRaises(ValueError):
+            self.review_action("approve_similar", name="portable", revision=item["revision"])
+        self.assertEqual(store.get("publications-v1")["portable"]["artifact"]["version"], "v5")
+        rule, = self.review_action("list")["local_rules"]
+        self.review_action("restrict_similar", name="portable", revision=rule["revision"])
+        self.assertEqual(tiers.rule(store, "portable", [str(self.root)])["state"], "manual")
+        with self.assertRaises(ValueError):
+            self.review_action("restrict_similar", name="portable", revision=rule["revision"])
+
+    def test_tiered_pending_issue_rescans_only_and_daily_digest_is_unique(self):
+        from hermes_codex_learning import notification_digest as daily
+        from datetime import datetime, timedelta
+        self.enable_automatic_review("tiered")
+        store = self.bridge.store
+        action = "Upload the package to the platform."
+        self.tiered_review("v2", action)
+        old, = self.review_action("list")["candidates"]
+        self.tiered_candidate("v3", action + "\nCompare local checksums.")
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value={"scan": "passed"}) as scan:
+            self.publish()
+            self.finish_review()
+        self.assertTrue(scan.call_args.args[1]["scan_only"])
+        current, = self.review_action("list")["candidates"]
+        self.assertNotEqual(old["revision"], current["revision"])
+        self.assertEqual(current["tier"], 2)
+        self.assertEqual(self.approval_notice_count(), 1)
+        with self.assertRaises(ValueError):
+            self.review_action("approve_generic", name="portable", revision=old["revision"])
+        queue = NoticeQueue(self.settings.state)
+        self.addCleanup(queue.close)
+        self.assertEqual(queue.db.execute("SELECT count(*) FROM notices").fetchone()[0], 0)
+        at = (datetime.now() + timedelta(days=1)).replace(hour=12).timestamp()
+        for _ in range(2):
+            daily.write_due(self.bridge.settings, store, now=at)
+        self.assertEqual([json.loads(row[0])["kind"] for row in queue.db.execute("SELECT payload FROM notices")],
+                         ["approval.digest"])
+        self.tiered_review("v4", action + "\nSet up a scheduled job.")
+        danger, = self.review_action("list")["candidates"]
+        self.assertEqual(danger["tier_label"], "第三档")
+        self.assertFalse(danger["can_delegate"])
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value), self.assertRaises(ValueError):
+            self.review_action("approve_similar", name="portable", revision=danger["revision"])
+        self.bridge.rpc("publication_policy", {"mode": "autonomous"})
+        with self.assertRaises(ValueError):
+            self.review_action("approve_similar", name="portable", revision=danger["revision"])
+
+    def test_failed_host_application_automatically_restores_the_last_version(self):
+        from hermes_codex_learning.normalize import merge_event
+        from hermes_codex_learning.notification_digest import rollback_commands
+        self.enable_automatic_review("tiered")
+        store = self.bridge.store
+        for version in ("v2", "v3"):
+            self.tiered_review(version, "Build isolated copy " + version)
+        self.assertIn("publication-review rollback", rollback_commands(store)["portable", "v3"])
+        project = str(self.root)
+        store.set("issued-delivery:fixture", {"name": "portable", "version": "v3", "project": project,
+                  "source_event": ["chat", "turn", "load"]})
+        common = dict(cwd=project, bridge_project=project, session_id="chat", turn_id="turn")
+        for kind, fields in [("UserPromptSubmit", {"prompt": "Check the fixture"}),
+                             ("PostToolUse", dict(tool_use_id="test", tool_name="Bash",
+                              tool_input={"command": "npm test"}, tool_response={"exit_code": 1}))]:
+            identifier = store.capture({**common, "hook_event_name": kind, **fields})
+            merge_event(store, store.db.execute("SELECT * FROM events WHERE id=?", (identifier,)).fetchone())
+        receipt = self.bridge.rpc("record_application", dict(cwd=project, delivery_token="fixture", stage="verified",
+            source_events=[dict(chat="chat", turn="turn", tool_call="test")]))
+        self.assertEqual(receipt["validation"], "host_test_failed")
+        self.assertEqual(self.publish()["publications"]["portable"]["version"], "v2")
+        self.assertEqual(store.get("publication-decisions")["portable"]["review_tier"], 3)
+        self.assertEqual(store.db.execute("SELECT evidence FROM withheld_versions WHERE version='v3'").fetchone()[0],
+                         receipt["id"])
+        self.tiered_review("v4", "Build isolated copy v4")
+        card, = self.review_action("list")["candidates"]
+        self.assertTrue(card["can_delegate"])
+
+    def test_verified_guard_only_write_preserves_the_owner_decision_on_new_bytes(self):
+        from hermes_codex_learning import publication_followup, publication_tiers
+        from hermes_codex_learning.store import digest
+        self.enable_automatic_review("tiered")
+        self.bridge.settings = replace(self.bridge.settings, scoped_storage=True)
+        text = "Upload the report to the platform."
+        self.add_resources("v2", **{"SKILL.md": self.value["content"] + text})
+        verdict = dict(verdict="ESCALATE", reason="permissions_changed", issue="external-report",
+                       tier=2, category="external", question="确认允许向平台上传报告？", quote=text)
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                   side_effect=[verdict, {"scan": "passed"}]), \
+             patch.object(publication_followup, "queue_revision", return_value="queued") as enqueue:
+            self.publish()
+            self.finish_review()
+        outcome = enqueue.call_args.args[-1]
+        self.assertTrue(outcome["manual_after_edit"])
+        patch_args = publication_followup.revision_arguments(self.value, outcome)
+        body = patch_args["operations"][0]["content"]
+        self.assertIn(publication_tiers.AUTHORITY, body)
+        self.add_resources("v3", **{"SKILL.md": body})
+        self.bridge.store.set("publication-corrected:" + digest([str(self.root), "portable", "v3"]), outcome["id"])
+        self.assertNotIn("portable", self.publish()["publications"])
+        card, = self.review_action("list")["candidates"]
+        self.assertEqual((card["tier"], card["needs_authority"], card["can_delegate"]), (2, False, False))
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value):
+            self.review_action("approve_generic", name="portable", revision=card["revision"])
+        self.assertEqual(self.publish()["publications"]["portable"]["version"], "v3")
+        self.assertNotIn("local_rules", self.review_action("list"))
+
+    def test_tiered_without_human_baseline_or_same_source_still_checks_the_content(self):
+        self.enable_automatic_review("tiered")
+        v2 = self.tiered_review("v2", "Build isolated report v2")
+        self.assertIn("portable", v2["publications"])
+        other = str(self.root.parent / (self.root.name + "-other-source"))
+        self.context["bridge_provenance"]["skills"]["portable"]["projects"] = [str(self.root), other]
+        self.bridge.store.set("knowledge-index-v1", self.context["bridge_provenance"])
+        v3 = self.tiered_review("v3", "Build isolated report v3")
+        self.assertEqual(v3["publications"]["portable"]["version"], "v3")
+        target, = self.review_action("list")["rollbacks"]
+        self.review_action("rollback", name="portable", revision=target["revision"])
+        restored = self.bridge.store.get("publications-v1")["portable"]
+        self.assertEqual((restored["artifact"]["version"], restored["sources"]), ("v2", [str(self.root)]))
