@@ -28,6 +28,7 @@ from .publication_review import (
     UNASSESSED,
     enabled as publication_review_enabled,
     list_pending as list_publication_pending,
+    revision_reason,
 )
 from .review_retries import ReviewRetryQueue
 from .review_summary import summary_text
@@ -941,7 +942,9 @@ def knowledge(settings: Settings, store: ReadStore, *, project: str | None = Non
         state = _skill_publication_state(name, publications, pub_decisions)
         reason_code = decision.get("review_reason") or decision.get("reason")
         reason = GUARDIAN_REASONS.get(reason_code, reason_code) if isinstance(reason_code, str) else None
-        if decision.get("review_candidate") and decision.get("review_question"):
+        if decision.get("reason") == BACKGROUND:
+            reason = revision_reason(decision)
+        elif decision.get("review_candidate") and decision.get("review_question"):
             reason = decision["review_question"]
         if review.get("decision") == KEEP and review.get("version") == artifact.get("version") and state != "published":
             state = "kept_in_project"

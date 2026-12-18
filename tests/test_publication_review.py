@@ -592,6 +592,38 @@ class PublicationReviewTests(unittest.TestCase):
             self.assertEqual(self.finish_review()['publications']['portable']['version'], 'v3')
         self.assertEqual(reviewer.call_count, 3)
 
+    def test_autonomous_card_cannot_be_reused_after_a_dual_policy_round_trip(self):
+        self.enable_automatic_review("autonomous")
+        self.add_resources("v2", **{"SKILL.md": self.value["content"] + "Upload the report to the platform."})
+        answer = dict(verdict="ESCALATE", reason="permissions_changed", issue="check-upload",
+                      question="May this upload procedure be shared?")
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=answer) as invoke:
+            self.publish()
+            self.finish_review()
+            original, = self.review_action("list")["candidates"]
+            self.bridge.rpc("publication_policy", {"mode": "tiered_dual"})
+            self.assertFalse(self.review_action("list")["candidates"])
+            self.publish()
+            self.finish_review()
+            interim, = self.review_action("list")["candidates"]
+            self.assertTrue(interim["needs_authority"])
+            self.bridge.rpc("publication_policy", {"mode": "autonomous"})
+            self.assertFalse(self.review_action("list")["candidates"])
+            self.publish()
+            self.finish_review()
+            current, = self.review_action("list")["candidates"]
+        self.assertEqual([call.args[1]["mode"] for call in invoke.call_args_list], ["autonomous"] * 2)
+        self.assertEqual(invoke.call_args_list[0].args[1], invoke.call_args_list[1].args[1])
+        self.assertEqual(current, {**original, "revision": current["revision"]})
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value):
+            for card in (original, interim):
+                self.assertNotEqual(card["revision"], current["revision"])
+                with self.assertRaises(ValueError):
+                    self.review_action("approve_generic", name="portable", revision=card["revision"])
+            self.assertFalse(self.bridge.store.get("publication-reviews-v1"))
+            self.review_action("keep_project", name="portable", revision=current["revision"])
+        self.assertEqual(self.publish()["publications"], {})
+
     def test_autonomous_review_cannot_bypass_hard_blocks_or_operator_keep(self):
         self.publish()
         candidate, = self.review_action('list')['candidates']
@@ -785,6 +817,62 @@ class PublicationReviewTests(unittest.TestCase):
             self.review_action("approve_generic", name="portable", revision=card["revision"])
         self.assertEqual(self.publish()["publications"]["portable"]["version"], "v3")
         self.assertNotIn("local_rules", self.review_action("list"))
+
+    def test_multisource_revision_shows_recovery_without_a_write_or_an_approval(self):
+        from hermes_codex_learning import console, publication_tiers as tiers
+        self.enable_automatic_review("tiered_dual")
+        self.bridge.settings = replace(self.bridge.settings, scoped_storage=True)
+        other = str(self.root.parent / (self.root.name + "-other"))
+        self.context["bridge_provenance"]["skills"]["portable"]["projects"] = [str(self.root), other]
+        store = self.bridge.store
+        store.set("knowledge-index-v1", self.context["bridge_provenance"])
+        text = "Build an isolated copy of the report."
+        self.add_resources("v2", **{"SKILL.md": self.value["content"] + text})
+        answer = dict(verdict="APPROVE", tier=1, category="local", reason="generic_guidance", quote=text)
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=answer) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            self.context["version"] = "refresh"
+            self.assertFalse(self.publish()["publications"])
+        self.assertEqual(invoke.call_count, 2)
+        self.assertFalse(store.db.execute("SELECT 1 FROM shared_writes").fetchone())
+        self.assertEqual(self.approval_notice_count(), 0)
+        view = self.review_action("list")
+        self.assertFalse(view["candidates"])
+        status, = view["decisions"]
+        self.assertEqual((status["state"], status["revision_state"]), ("background_revision", "awaiting_source_revision"))
+        self.assertIn("多个来源", status["reason"])
+        self.assertIn(tiers.AUTHORITY, status["reason"])
+        self.assertEqual(self.review_action("list", cwd=other), {"candidates": [], "decisions": []})
+        skill, = console.knowledge(self.bridge.settings, store)["skills"]
+        self.assertEqual(skill["reason"], status["reason"])
+
+    def test_dual_recheck_cannot_start_another_automatic_write_on_its_own_revision(self):
+        from hermes_codex_learning.store import digest
+        self.enable_automatic_review("tiered_dual")
+        self.bridge.settings = replace(self.bridge.settings, scoped_storage=True)
+        store = self.bridge.store
+        text = "Build an isolated report."
+        version = digest(text)
+        self.tiered_candidate(version, text)
+        store.set("publication-corrected:" + digest([str(self.root), "portable", version]), "first-write")
+        updated = "Build an isolated report for the selected input."
+        edit = dict(verdict="REVISE", reason="documentation_fix",
+                    edits=[{"path": "SKILL.md", "old": text, "new": updated}])
+        approve = dict(verdict="APPROVE", tier=1, category="local", reason="generic_guidance", quote=updated)
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=[edit, approve]) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            self.context["version"] = "refresh"
+            self.assertFalse(self.publish()["publications"])
+        self.assertEqual(invoke.call_count, 2)
+        self.assertFalse(store.db.execute("SELECT 1 FROM shared_writes").fetchone())
+        self.assertEqual(self.approval_notice_count(), 0)
+        status, = self.review_action("list")["decisions"]
+        self.assertEqual(status["revision_state"], "revision_limit")
+        self.assertIn("来源技能", status["reason"])
+        self.assertNotIn("retry_at", store.get("publication-decisions")["portable"])
+        self.assertEqual(self.tiered_review("v3", updated)["publications"]["portable"]["version"], "v3")
 
     def test_tiered_without_human_baseline_or_same_source_still_checks_the_content(self):
         self.enable_automatic_review("tiered")

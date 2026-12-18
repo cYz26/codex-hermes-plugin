@@ -1076,6 +1076,7 @@ class Bridge:
                             outcome = self.publication_guardian.assess(
                                 self.settings, self.store, active_policy, name, value, origins, previous)
                             if tiered and outcome:
+                                decision["review_sources"] = sorted(origins)
                                 paired = (active_policy["mode"] == tiers.DUAL and outcome.get("tier") == 2
                                           and outcome.get("reason") == "dual_approval")
                                 if outcome["verdict"] == "APPROVE" and ((outcome.get("tier") != 1 and not paired)
@@ -1085,9 +1086,9 @@ class Bridge:
                                     dual_approvals[name] = outcome
                                 if outcome.get("tier"):
                                     decision.update(review_tier=outcome["tier"], review_category=outcome["category"],
-                                                    review_epoch=active_policy["generation"], review_sources=sorted(origins),
+                                                    review_epoch=active_policy["generation"],
                                                     review_impact=outcome.get("impact"), review_merged=bool(outcome.get("merged")))
-                                    if outcome["verdict"] == "ESCALATE":
+                                    if outcome["verdict"] in {"ESCALATE", "REVISE"}:
                                         decision["needs_authority"] = tiers.needs_authority(resources, outcome["category"])
                             if outcome is None:
                                 decision["reason"] = publication_guardian.WAITING
@@ -1174,8 +1175,8 @@ class Bridge:
                 scopes = index.get("skills", {}).get(name, {}).get("projects", [])
                 if len(scopes) == 1 or (tiered and scopes):
                     prior = old_decisions.get(name, {})
-                    if tiered and (prior.get("review_epoch") != active_policy["generation"]
-                                   or prior.get("review_sources") != sorted(scopes)):
+                    if (prior.get("review_epoch") != active_policy["generation"]
+                            or (tiered and prior.get("review_sources") != sorted(scopes))):
                         prior = {}
                     if tiered and decision.get("reason") == publication_guardian.WAITING:
                         for key in ("review_epoch", "review_sources"):
@@ -1183,6 +1184,8 @@ class Bridge:
                                 decision[key] = prior[key]
                     publication_followup.carry_issue(decision, prior, scopes[0],
                                                      publication_reviews.get(name, {}).get("review_hash"))
+                    if not tiered and decision.get("review_scope"):
+                        decision["review_epoch"] = active_policy["generation"]
             with self.store.db:
                 if dual_approvals:
                     self.store.db.execute("BEGIN IMMEDIATE")

@@ -452,6 +452,10 @@ def revision_arguments(value, outcome):
     return {"name": name, "action": "patch", "operations": ops}
 
 
+def correction_key(project, name, version):
+    return "publication-corrected:" + digest([project, name, version])
+
+
 def queue_revision(bridge, project, value, outcome):
     """Submit one source-scoped, versioned native write. Old snapshots are never edited."""
     from . import shared_learning
@@ -463,6 +467,10 @@ def queue_revision(bridge, project, value, outcome):
     receipt = shared_learning.receipt(bridge.store, project, request_id)
     if receipt["state"] != "unknown":
         return receipt["state"]
+    # A fresh review of a native readback may approve or reject it, but its
+    # own output must not become an unbounded chain of new source writes.
+    if outcome.get("mode") == tiers.DUAL and bridge.store.get(correction_key(project, value["name"], value["version"])):
+        return "revision_limit"
     params = {"request_id": request_id, "operation": "skills", "base": value["version"],
               "args": revision_arguments(value, outcome),
               "surface": "publication_review", "turn": key}
@@ -499,8 +507,9 @@ def apply_revision(bridge, project, body):
                 or (policy["mode"] in tiers.MODES and (
                     (proof.get("tier") != 1 and not proof.get("manual_after_edit"))
                     or proof.get("rule_digest") != digest(tiers.rule(store, name, [project]))))
-                or (policy["mode"] == tiers.DUAL and proof.get("second_rule_digest") !=
-                    digest(tiers.rule(store, name, [project], "second")))
+                or (policy["mode"] == tiers.DUAL and (
+                    store.get(correction_key(project, name, version))
+                    or proof.get("second_rule_digest") != digest(tiers.rule(store, name, [project], "second"))))
                 or latest_review.get("review_hash") != proof.get("last_operator_review")
                 or publication_review.review_for_version(store, identity, latest_review)
                 or store.get("lifecycle-withheld", {}).get(name)
@@ -522,7 +531,7 @@ def apply_revision(bridge, project, body):
             actual = native_reads.skill(bridge.api, name=name)
             if actual["files"] != proof["verified_files"]:
                 return "uncertain", {"error": "Native readback differs from verified document revision"}
-            store.set("publication-corrected:" + digest([project, name, actual["version"]]), key)
+            store.set(correction_key(project, name, actual["version"]), key)
         return state, result
 
 

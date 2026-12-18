@@ -17,8 +17,8 @@ KEPT_REASON = 'operator_kept_in_project'
 AUTOMATIC_KEEP = 'automatic_kept_in_project'
 ROLLBACKS = 'publication-rollbacks-v1'
 ROLLED_BACK = 'publication_rolled_back'
-REVIEW_HISTORY_VERSION = 1
-STALE = '候选版本、文件或来源已变化，请刷新后重新审查。'
+REVIEW_HISTORY_VERSION = 2
+STALE = '候选版本、文件、来源或审批策略已变化，请刷新后重新审查。'
 
 
 def identity(name, value, origins):
@@ -68,7 +68,7 @@ def pending(settings, store, project, *, name=None):
         origins = sources.get(skill, {}).get('projects', [])
         value = artifacts.get(skill, {}).get('artifact')
         if (not origins or origins[0] != project or (not tiered and origins != [project])
-                or (tiered and decision.get("review_epoch") != active["generation"])
+                or decision.get("review_epoch") != active["generation"]
                 or not value or decision.get('reason') != UNASSESSED
                 or not decision.get('review_candidate')):
             continue
@@ -81,14 +81,32 @@ def pending(settings, store, project, *, name=None):
                     (not tiered or publications[skill]["sources"] == origins))
                 or (processed and (not tiered or processed == KEEP or review.get("tier_generation") == active["generation"]))):
             continue
-        binding = [candidate, previous.get('version'), previous.get('files')]
+        # Returning to the same policy and bytes must not revive an old approval card.
+        binding = [candidate, previous.get('version'), previous.get('files'), active["generation"]]
         if tiered:
-            binding.extend([active["generation"], decision["review_tier"], decision["review_category"],
+            binding.extend([decision["review_tier"], decision["review_category"],
                             tiers.rule(store, skill, origins)])
             if active["mode"] == tiers.DUAL:
                 binding.append(tiers.rule(store, skill, origins, "second"))
         revision = digest(binding)
         yield candidate, revision, value, previous
+
+
+def revision_reason(decision):
+    from .publication_guardian import REASONS
+    state = decision.get('revision_state')
+    if state == 'awaiting_source_revision' and decision.get('needs_authority'):
+        reason = '技能有多个来源，无法自动写回。' if len(decision.get("review_sources", [])) > 1 else '无法自动写回来源技能。'
+        return reason + "请在来源技能正文首行补上以下前提，再提交新版本。\n" + tiers.AUTHORITY
+    return {
+        'retry_scheduled': '后台将再次核对证据。',
+        'awaiting_source_revision': '等待来源补充可核验的证据或提交修订。',
+        'revision_limit': '自动写回后复审仍需修改，已停止自动写回。请修订来源技能并提交新版本。',
+        'conflict': '候选或审批状态已更新，旧修订已停止。',
+        'failed': '来源技能写回未完成，等待来源修订。',
+        'uncertain': '来源写回结果待核对。',
+        'pending_review': '来源技能已有原生写入提案。',
+    }.get(state, REASONS.get(decision.get('review_reason'), '后台修订'))
 
 
 def list_pending(settings, store, project):
@@ -152,18 +170,12 @@ def list_pending(settings, store, project):
             break
     sources = store.get('knowledge-index-v1', {}).get('skills', {})
     for name, decision in decisions.items():
-        if decision.get('reason') == BACKGROUND and sources.get(name, {}).get('projects') == [project]:
-            revision_state = decision.get('revision_state')
-            reason = {
-                'retry_scheduled': '后台将再次核对证据。',
-                'awaiting_source_revision': '等待来源补充可核验的证据或提交修订。',
-                'conflict': '候选或审批状态已更新，旧修订已停止。',
-                'failed': '来源技能写回未完成，等待来源修订。',
-                'uncertain': '来源写回结果待核对。',
-                'pending_review': '来源技能已有原生写入提案。',
-            }.get(revision_state, REASONS.get(decision.get('review_reason'), '后台修订'))
+        origins = sources.get(name, {}).get('projects', [])
+        if (decision.get('reason') == BACKGROUND and origins and origins[0] == project
+                and decision.get("review_sources", [project]) == sorted(origins)):
             recent.append({'name': name, 'version': decision['version'], 'state': 'background_revision',
-                           'reason': reason, 'revision_state': revision_state, 'at': decision.get('review_at', 0)})
+                           'reason': revision_reason(decision), 'revision_state': decision.get('revision_state'),
+                           'at': decision.get('review_at', 0)})
         if decision.get('reason') == AUTOMATIC_KEEP and sources.get(name, {}).get('projects') == [project]:
             reason = decision.get('review_reason', '')
             recent.append({'name': name, 'version': decision['version'], 'state': 'automatic_kept',

@@ -556,7 +556,7 @@ class PublicationGuardian:
             old_key, pending, _ = self.inflight
             if pending.get("pair_category") and pending["candidate"]["name"] == name and old_key != key:
                 pending["superseded"] = True
-        repaired = store.get("publication-corrected:" + digest([origins[0], name, value["version"]]))
+        repaired = store.get(publication_followup.correction_key(origins[0], name, value["version"]))
         # Dual mode always reviews actual new bytes. Never promote an earlier
         # revision verifier, even after a fixed authorization-only repair.
         if repaired and mode in FOLLOWUP and mode != tiers.DUAL:
@@ -632,7 +632,8 @@ class PublicationGuardian:
                     "verdict": "ESCALATE", "reason": prior["review_reason"], "issue": prior["review_issue"],
                     "question": prior["review_question"], "tier": prior["review_tier"],
                     "category": prior["review_category"], "merged": True}
-        if (mode == "autonomous" and prior.get("review_scope") == origins[0]
+        if (mode == "autonomous" and prior.get("review_epoch") == active_policy["generation"]
+                and prior.get("review_scope") == origins[0]
                 and prior.get("last_operator_review") == operator and prior.get("review_issue")):
             request["open_issue"] = {"issue": prior["review_issue"], "question": prior.get("review_question", "")}
             if len(prior.get("open_issues", {})) > 1:
