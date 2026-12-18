@@ -35,7 +35,7 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ATTEMPT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 TIMELINE_KINDS = frozenset({"all", "review", "publication", "retry", "update", "recall"})
 PUBLICATION_ACTIONS = frozenset({"approve_generic", "approve_similar", "keep_project", "restrict_similar", "rollback", "comment"})
-POLICY_MODES = frozenset({"manual", "smart", "autonomous", "tiered"})
+POLICY_MODES = frozenset({"manual", "smart", "autonomous", "tiered", "tiered_dual"})
 SESSION_COOKIE = "hermes_console_session"
 SESSION_TTL = 30 * 86400
 TICKET_TTL = 60
@@ -284,7 +284,7 @@ class BridgeConsole:
         args = ["publication-policy"]
         if mode is not None:
             if mode not in POLICY_MODES:
-                raise ValueError("共享策略仅支持 manual、smart、autonomous 或 tiered")
+                raise ValueError("共享策略仅支持 manual、smart、autonomous、tiered 或 tiered_dual")
             args.append(mode)
         return self._run(args, retryable=mode is None)
 

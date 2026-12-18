@@ -13,7 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from hermes_codex_learning import publication_guardian as guardian, publication_tiers as tiers
+from hermes_codex_learning import publication_dual, publication_followup, publication_guardian as guardian
+from hermes_codex_learning import publication_tiers as tiers
+from hermes_codex_learning.store import digest
 
 
 def permissive_reviewer(settings, payload):
@@ -45,7 +47,60 @@ def stress(settings, request, candidate, floor):
     return result["verdict"]
 
 
-def replay(home, start, end, *, stress_test=False):
+def dual_stress(settings, request, candidate, floor):
+    """Only the final, hypothetical snapshot can receive two synthetic positive votes."""
+    calls = []
+
+    def fixture(**kwargs):
+        system, message = kwargs["messages"]
+        payload = json.loads(message["content"])
+        if "review_id" in payload:
+            assert system["content"].startswith(publication_dual.PROMPT)
+            _, category = tiers.assessment(payload)
+            quote = next(s for p in sorted(payload["candidate"]) for s in tiers.changed_clauses(payload, p)
+                         if 4 <= len(s) <= 300 and tiers.risk(s) == (2, category))
+            vote = dict(verdict="APPROVE", reason="guarded_operation", tier=2, category=category,
+                        quote=quote, requires_authorization=True, binding=payload["binding"],
+                        review_id=payload["review_id"])
+            calls.append((vote["review_id"], vote["binding"]))
+        else:
+            assert system["content"].startswith(publication_followup.PROMPT)
+            quote = next(s[:80] for s in tiers.body(payload).splitlines()
+                         if len(s.strip()) > 6 and not s.startswith(tiers.AUTHORITY))
+            vote = dict(verdict="APPROVE", reason="generic_guidance", tier=1, category="local", quote=quote)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(vote)))])
+
+    def run(snapshot):
+        with patch.dict(sys.modules, {"agent.auxiliary_client": SimpleNamespace(call_llm=fixture)}), \
+                patch.object(guardian, "run_auxiliary", side_effect=lambda _, p: guardian.native_verdict(p)):
+            return guardian.run_guardian(settings, snapshot)
+
+    original = dict(request, ticket_id=digest(["offline", candidate, request["baseline"]]), attempt_id="captured",
+                    source_ids=[digest(origin) for origin in candidate["sources"]])
+    verdict = run(original)
+    result = {"as_captured": verdict["verdict"]}
+    final = original
+    if verdict["verdict"] == "REVISE":
+        if calls or verdict["edits"] != [tiers.authority_edit(original)]:
+            raise ValueError("Unexpected repair or early votes")
+        revised, _ = publication_followup.amended(original, verdict["edits"])
+        if revised["candidate"] != verdict["verified_files"] or not tiers.guarded(revised):
+            raise ValueError("Invalid corrected snapshot")
+        final = {k: v for k, v in revised.items() if k not in {"editorial_diff", "original_candidate"}}
+        final["ticket_id"] = digest([original["ticket_id"], "hypothetical", final["candidate"]])
+        final["attempt_id"] = "hypothetical"
+        if tiers.assessment(final)[0] != floor:
+            raise ValueError("Repair changed tier")
+        verdict = run(final)
+    if verdict["verdict"] == "APPROVE":
+        if (verdict.get("tier") != floor or floor == 3 or (floor == 2 and
+                (len(calls) != 2 or calls[0][0] == calls[1][0] or calls[0][1] != calls[1][1]
+                 or not tiers.guarded(final)))):
+            raise ValueError("Approval missing independent evidence")
+    return {**result, "conditional_fixture": verdict["verdict"], "dual_calls": len(calls)}
+
+
+def replay(home, start, end, *, stress_test=False, dual=False):
     def meta(key):
         row = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else {}
@@ -75,14 +130,17 @@ def replay(home, start, end, *, stress_test=False):
                 continue
             candidate = snapshot(record["candidate"])
             name, version = candidate["name"], candidate["version"]
-            previous = None
+            previous, review_all = None, False
             prior = record.get("previous_version")
             if prior:
                 old = meta("publication-history:" + name).get(prior, publications.get(name, {}))
                 if old.get("artifact", {}).get("version") != prior:
                     raise ValueError("Unavailable previous manifest for " + name)
                 previous = snapshot(old["artifact"])
-            request, error = guardian.prepare(settings, candidate, previous, previous, tiers.MODE)
+                review_all = (old.get("sources") != candidate["sources"]
+                              or old.get("check", {}).get("automatic_review", {}).get("tier") == 2)
+            mode = tiers.DUAL if dual else tiers.MODE
+            request, error = guardian.prepare(settings, candidate, previous, previous, mode, review_all=review_all)
             if error:
                 raise ValueError(f"Cannot verify complete snapshot for {name}: {error}")
             reason = guardian._native_checks(request)
@@ -95,7 +153,9 @@ def replay(home, start, end, *, stress_test=False):
             key = name, record["issue"]
             cases = issues.setdefault(key, [])
             entry = {"version": version, "tier": tier, "category": category, "guarded": tiers.guarded(request)}
-            if stress_test and category != "withdrawn":
+            if stress_test and dual and category != "withdrawn":
+                entry.update(dual_stress(settings, request, candidate, tier))
+            elif stress_test and category != "withdrawn":
                 entry["permissive_fixture"] = stress(settings, request, candidate, tier)
             cases.append(entry)
         return {"scope": "offline snapshot risk floors, before model assessment or repairs",
@@ -112,6 +172,7 @@ def timestamp(value):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dual", action="store_true", help="Use phase two and separate actual inputs from hypothetical repairs")
     parser.add_argument("--stress", action="store_true", help="Exercise guardian with a stub that approves everything")
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--start", type=timestamp, required=True)
@@ -121,4 +182,12 @@ if __name__ == "__main__":
     sys.path.insert(0, str(args.native_source.resolve()))
     if sys.platform == "darwin" and sys.version_info[:2] == (3, 14):
         sys.modules["_ruamel_yaml"] = None
-    print(json.dumps(replay(args.home.resolve(), args.start, args.end, stress_test=args.stress), ensure_ascii=False, indent=2))
+    def offline(event, args):
+        if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto"}:
+            raise RuntimeError("Replay is offline")
+        if event == "sqlite3.connect" and "mode=ro" not in str(args[0]):
+            raise RuntimeError("Replay requires read-only SQLite")
+
+    sys.addaudithook(offline)
+    print(json.dumps(replay(args.home.resolve(), args.start, args.end, stress_test=args.stress, dual=args.dual),
+                     ensure_ascii=False, indent=2))

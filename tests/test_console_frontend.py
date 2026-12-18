@@ -378,6 +378,12 @@ const tick = () => new Promise(r => setImmediate(r));
   await delegates[0].onclick();
   assert(calls.some(c => c.method === 'POST' && JSON.parse(c.body).action === 'publication_delegate'
     && JSON.parse(c.body).name === 'local' && JSON.parse(c.body).revision === 'e'.repeat(64)));
+  approvals.publication_policy = 'tiered_dual';
+  approvals.groups[0].publication.local_rules = [{name:'platform',class:'second',state:'manual'}];
+  tabs[1].onclick(); await tick(); await tick();
+  assert.strictEqual(document.getElementById('policy-select').value, 'tiered_dual');
+  assert(fullText(appBox).includes('同来源第二档已收紧'));
+  assert.strictEqual(buttons('批准并让同类以后自动处理').length, 1);
 
   // Switch to knowledge & reports tabs
   tabs[2].onclick(); await tick(); await tick();

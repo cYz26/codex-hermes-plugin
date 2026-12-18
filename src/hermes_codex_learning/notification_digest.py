@@ -93,7 +93,12 @@ def render(day, timezone, events, *, commands=None):
         from .publication_tiers import LABELS
         lines.extend(("", "## 当日自动生效的共享版本", "",
                       "共享不授予执行权。可在审批页点「撤回自动共享」，或在插件目录执行对应命令。", ""))
-        for item in automatic:
+        second_heading = False
+        for item in sorted(automatic, key=lambda row: row.get("tier") == 2):
+            if item.get("tier") == 2 and not second_heading:
+                lines.extend(("", "### 第二档 · 两次独立审查通过", "",
+                              "本节只记录文档共享。实际操作前仍须取得用户对本次操作的明确授权。", ""))
+                second_heading = True
             name, version = item["name"], item["version"]
             tier = LABELS.get(item.get("tier"), "自动审查")
             lines.append(f"- {tier} · {brief(name, 120)} · {brief(version, 64)} · "
@@ -127,10 +132,12 @@ def pending_digest(settings, store, today):
     """One live snapshot even after downtime. Old versions and settled cards drop out."""
     from .notices import publish
     from .notify import approval_is_pending
-    from .publication_tiers import LABELS
+    from .publication_tiers import DUAL, LABELS
     identifier = "approval-digest:" + today.isoformat()
     decisions = store.get("publication-decisions", {})
     pending = {}
+    dual = store.get("publication-policy-v1", {}).get("mode") == DUAL
+    markers = []
     for (raw,) in store.db.execute(
             "SELECT payload FROM notices WHERE json_extract(payload,'$.daily')=1 "
             "OR json_extract(payload,'$.approval_notice.daily')=1 ORDER BY seq"):
@@ -141,6 +148,11 @@ def pending_digest(settings, store, today):
         if reminder.get("approval_subject") == "publication":
             name = reminder["name"]
             tier = decisions.get(name, {}).get("review_tier")
+            if dual and tier == 2:
+                marker = "second-tier-reminded:" + reminder["id"]
+                if store.get(marker):
+                    continue
+                markers.append(marker)
             detail = f"{LABELS.get(tier, '共享')} · {brief(name, 120)}"
         else:
             detail = "项目审批 · " + brief(reminder.get("project", ""), 120)
@@ -150,6 +162,8 @@ def pending_digest(settings, store, today):
         event = {"id": identifier, "kind": "approval.digest", "message": message,
                  "receipt": message + "\n" + "\n".join(pending.values())}
         publish(settings, store.notice(event))
+        for marker in markers:
+            store.set(marker, identifier)
 
 
 def write_due(settings, store, *, now=None):
@@ -157,9 +171,9 @@ def write_due(settings, store, *, now=None):
         return
     zone = ZoneInfo(settings.notification_digest_timezone) if settings.notification_digest_timezone else None
     local = datetime.fromtimestamp(time.time() if now is None else now, zone)
-    from .publication_tiers import MODE
+    from .publication_tiers import MODES
     reminder_day = "approval-digest:last-date"
-    if (local.time() >= DIGEST_AT and store.get("publication-policy-v1", {}).get("mode") == MODE
+    if (local.time() >= DIGEST_AT and store.get("publication-policy-v1", {}).get("mode") in MODES
             and store.get(reminder_day) != local.date().isoformat()):
         pending_digest(settings, store, local.date())
         store.set(reminder_day, local.date().isoformat())

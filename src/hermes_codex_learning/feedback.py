@@ -389,10 +389,14 @@ def reconcile(store, *, identifier=None):
                                  (value["name"],value["version"],row["id"]))
                 from . import publication_tiers
                 published = store.get("publications-v1", {}).get(value["name"], {})
-                if (published.get("check", {}).get("automatic_review", {}).get("tier") == 1
-                        and published["artifact"]["version"] == value["version"]):
+                current = published.get("artifact", {}).get("version") == value["version"]
+                if not current:
+                    published = store.get("publication-history:" + value["name"], {}).get(value["version"], {})
+                tier = published.get("check", {}).get("automatic_review", {}).get("tier")
+                if (tier == 2 or (tier == 1 and current)) and published["artifact"]["version"] == value["version"]:
                     candidate = {"name": value["name"], "sources": published["sources"], "version": value["version"]}
-                    publication_tiers.set_rule(store, candidate, "manual", row["id"])
+                    publication_tiers.set_rule(store, candidate, "manual", row["id"],
+                                               group="second" if tier == 2 else "local")
                 for event in value["events"]:
                     store.db.execute("INSERT OR IGNORE INTO learning_signals VALUES (?,?,?,?)",
                                      (event["chat"],event["turn"],"skill_validation_failed",time.time()))

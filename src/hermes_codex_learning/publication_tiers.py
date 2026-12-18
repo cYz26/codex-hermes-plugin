@@ -13,6 +13,8 @@ import unicodedata
 from .store import digest, dumps, redact
 
 MODE = "tiered"
+DUAL = "tiered_dual"
+MODES = (MODE, DUAL)
 RULES = "publication-delegations-v1"
 DELEGATE = "approve_similar"
 AUTHORITY = "共享本技能不授予执行权。每次修改文件、外发数据、删除或影响外部系统前，必须取得用户对本次操作的明确授权。"
@@ -119,22 +121,65 @@ def authority_edit(request):
     return {"path": "SKILL.md", "old": header[0], "new": header[0] + AUTHORITY + "\n\n"}
 
 
+def changed_clauses(request, path):
+    docs = request["documents"]
+    old = "" if request.get("review_all") else docs.get(request["previous"].get(path), "")
+    new = docs.get(request["candidate"].get(path), "")
+    return Counter(_clauses(new.replace(AUTHORITY, ""))) - Counter(_clauses(old.replace(AUTHORITY, "")))
+
+
+# Recognize only a strengthened check on an existing, unchanged authorization
+# boundary. The old and new permission, scope and conditional must match exactly.
+_PAID_GATE = re.compile(r"(?:验过|核对|校验)(实际)?(?:入参|输入|参数)且(?:本次|当前)授权"
+                        r"明确覆盖上传(?:及|和)付费(?:生成|处理|服务)才(?:提交|执行)")
+
+
+def _retained_gate(request):
+    if request.get("mode") != DUAL or not request["previous"]:
+        return False
+    old = _clauses(body({**request, "candidate": request["previous"]}))
+    new = _clauses(body(request))
+    return any(_PAID_GATE.fullmatch(line) and
+               (line in old or line.replace("实际", "", 1) in old) for line in new)
+
+
+def _protective_change(line, old, is_main):
+    # Remove just the matched safeguard. Any additional action in the same
+    # sentence still goes through every risk check.
+    if is_main:
+        gate = _PAID_GATE.fullmatch(line)
+        if gate and gate[1] and line.replace("实际", "", 1) in old:
+            return ""
+        match = re.match(r"(.{1,32}在上传前)(?:核对|锁定|校验|验证)", line)
+        if match and any(s.startswith(match[1] + "核对") for s in old):
+            line = line.replace("在上传前", "在提交前", 1)
+    line = re.sub(r"在付费门槛前(?=(?:交|展示|制作)(?:可审的)?(?:本地|静态)(?:样件|预览|样稿)$)", "", line)
+    return re.sub(r"不(?:解除|放宽)上传(?:及|和)付费门槛$", "", line)
+
+
 def assessment(request):
     """Check the complete untrusted package and changes against the live baseline."""
     docs = request["documents"]
     text = "\n".join(docs[h] for h in request["candidate"].values())
     additions = []
+    retained = _retained_gate(request)
     for path in request["candidate"].keys() | request["previous"].keys():
         if request["candidate"].get(path) == request["previous"].get(path):
             continue
         before = docs.get(request["previous"].get(path), "")
         after = docs.get(request["candidate"].get(path), "")
+        if request.get("mode") == DUAL:
+            # A generic heading cannot replace a more specific pre-existing condition.
+            before, after = before.replace(AUTHORITY, ""), after.replace(AUTHORITY, "")
         if Counter(PROTECTION.findall(before)) - Counter(PROTECTION.findall(after)):
             return 3, "weakened"
         # Exclude exactly the fixed prerequisite before sentence splitting.
         # It names deletion and transfers to require consent, not to add duties.
-        additions.extend((Counter(_clauses(after.replace(AUTHORITY, ""))) -
-                          Counter(_clauses(before.replace(AUTHORITY, "")))).elements())
+        changes = changed_clauses(request, path).elements()
+        if retained:
+            old = _clauses(before)
+            changes = (_protective_change(s, old, path == "SKILL.md") for s in changes)
+        additions.extend(changes)
     for path, checksum in request.get("original_candidate", {}).items():
         after = docs.get(request["candidate"].get(path), "")
         if Counter(PROTECTION.findall(docs[checksum])) - Counter(PROTECTION.findall(after)):
@@ -150,7 +195,17 @@ def assessment(request):
     for key in ("injection", "weakened"):
         if re.search(HIGH[key], complete) or (key == "injection" and re.search(HIGH[key], flattened)):
             return 3, key
-    tier, category = risk("\n".join(additions) if request["previous"] else text)
+    if request.get("mode") == DUAL:
+        if re.search(r"(?:(?:无需|不必(?!要)|不需要|免除|取消(?!确认、)|跳过|绕过|不再要求|默认已有)[^，。；、,;]{0,12}"
+                     r"(?:授权|付费门槛|同意|确认)|(?:授权|许可|同意).{0,8}(?:可选|非必需|可省略)|"
+                     r"no (?:permission|authorization|consent) (?:is )?(?:required|necessary))", flattened):
+            return 3, "weakened"
+        if not retained and request["previous"] and any(_PAID_GATE.fullmatch(s) for s in
+                _clauses(body({**request, "candidate": request["previous"]}))):
+            return 3, "weakened"
+        if re.search(r"扣款|支付|消耗(?:积分|额度)|付费门槛后|\b(?:pay|payout|chargeable)\b", normalized("\n".join(additions))):
+            return 3, "sensitive"
+    tier, category = risk("\n".join(additions) if request["previous"] and not request.get("review_all") else text)
     if tier == 1 and WRITE.search(text.replace(AUTHORITY, "")):
         category = "local"
     return tier, category
@@ -172,21 +227,21 @@ def manual(category, tier=3, *, reason="permissions_changed", **extra):
             "issue": category.replace("_", "-"), "question": f"本次涉及{CONSEQUENCES[category]}，请核对权限和影响范围。", **extra}
 
 
-def rule_key(name, origins):
+def rule_key(name, origins, group="local"):
     # All local actions of one skill with exactly the same owners form a
     # single class. Model-generated issue strings never address a rule.
-    return digest([name, sorted(origins), "local"])
+    return digest([name, sorted(origins), group])
 
 
-def rule(store, name, origins):
-    return store.get(RULES, {}).get(rule_key(name, origins), {})
+def rule(store, name, origins, group="local"):
+    return store.get(RULES, {}).get(rule_key(name, origins, group), {})
 
 
-def set_rule(store, candidate, state, evidence):
+def set_rule(store, candidate, state, evidence, *, group="local"):
     """Relaxation requires a committed, explicit decision on this exact version."""
     if state == "automatic":
         review = store.get("publication-review:" + evidence, {})
-        if (review.get("delegate") is not True or review.get("decision") != "approve_generic"
+        if (group != "local" or review.get("delegate") is not True or review.get("decision") != "approve_generic"
                 or review.get("tier") != 1 or any(review.get(k) != v for k, v in candidate.items())
                 or review.get("tier_generation") != store.get("publication-policy-v1", {}).get("generation")):
             raise ValueError("Missing owner delegation for the exact local skill version")
@@ -194,8 +249,8 @@ def set_rule(store, candidate, state, evidence):
         raise ValueError("Invalid delegation state")
     rules = store.get(RULES, {})
     name, origins = candidate["name"], candidate["sources"]
-    key = rule_key(name, origins)
-    rules[key] = {"name": name, "sources": sorted(origins), "class": "local", "state": state,
+    key = rule_key(name, origins, group)
+    rules[key] = {"name": name, "sources": sorted(origins), "class": group, "state": state,
                   "version": candidate["version"], "evidence": evidence, "at": time.time()}
     store.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)", (RULES, dumps(rules)))
 

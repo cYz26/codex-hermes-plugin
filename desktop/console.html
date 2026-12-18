@@ -316,6 +316,7 @@ summary { cursor: pointer; font-weight: 500; color: var(--accent); font-size: 13
           <option value="smart">smart（基线智能）</option>
           <option value="autonomous">autonomous（自主审查）</option>
           <option value="tiered">tiered（仅第一档自动共享）</option>
+          <option value="tiered_dual">tiered_dual（第二档需两次独立审查通过）</option>
         </select>
         <button id="selftest-btn" type="button">运行隔离自检</button>
       </div>
@@ -1514,7 +1515,8 @@ function renderApprovals(data) {
 
     for (const rule of pub.local_rules || []) {
       const row = el("div", undefined, "rollback-row");
-      row.append(el("span", rule.name + " · 同来源第一档" + (rule.state === "manual" ? "已收紧，需人工批准" : "已委托自动处理")));
+      const tier = rule.class === "second" ? "第二档" : "第一档";
+      row.append(el("span", rule.name + " · 同来源" + tier + (rule.state === "manual" ? "已收紧，需人工批准" : "已委托自动处理")));
       if (rule.state === "automatic") {
         const restrict = el("button", "改回人工审批", "small");
         restrict.onclick = async () => {

@@ -57,7 +57,7 @@ def pending(settings, store, project, *, name=None):
         return
     from .publication_guardian import policy
     active = policy(store)
-    tiered = active["mode"] == tiers.MODE
+    tiered = active["mode"] in tiers.MODES
     decisions = store.get('publication-decisions', {})
     sources = store.get('knowledge-index-v1', {}).get('skills', {})
     artifacts = store.get('artifact-read-cache', {})
@@ -85,6 +85,8 @@ def pending(settings, store, project, *, name=None):
         if tiered:
             binding.extend([active["generation"], decision["review_tier"], decision["review_category"],
                             tiers.rule(store, skill, origins)])
+            if active["mode"] == tiers.DUAL:
+                binding.append(tiers.rule(store, skill, origins, "second"))
         revision = digest(binding)
         yield candidate, revision, value, previous
 
@@ -186,12 +188,12 @@ def rollback_target(store, name, publication, project):
     auto = publication.get('check', {}).get('automatic_review')
     if (not isinstance(auto, dict) or not auto.get('id') or 'previous_version' not in auto
             or not publication.get("sources") or publication["sources"][0] != project
-            or (publication["sources"] != [project] and auto.get("tier") != 1)):
+            or (publication["sources"] != [project] and auto.get("tier") not in (1, 2))):
         return None
     version = publication['artifact']['version']
     previous = auto['previous_version'] or None
     versions = store.get(ROLLBACKS, {}).get(name, {})
-    if previous == version and auto.get("tier") == 1:
+    if previous == version and auto.get("tier") in (1, 2):
         # A source-only change has no distinct bytes to restore.
         previous = None
     if version in versions or previous == version:
@@ -199,7 +201,7 @@ def rollback_target(store, name, publication, project):
     previous_identity = None
     if previous:
         old = store.get('publication-history:' + name, {}).get(previous, {})
-        if ((old.get("sources") != [project] and auto.get("tier") != 1)
+        if ((old.get("sources") != [project] and auto.get("tier") not in (1, 2))
                 or old.get('artifact', {}).get('version') != previous
                 or old.get('check', {}).get('allowed') is not True or previous in versions
                 or store.get('lifecycle-withheld', {}).get(name)
@@ -208,8 +210,22 @@ def rollback_target(store, name, publication, project):
                                     (name, previous)).fetchone()):
             return None
         previous_identity = identity(name, old['artifact'], old['sources'])
+        if auto.get("tier") == 2 and digest(previous_identity) != auto.get("predecessor"):
+            return None
     return {'name': name, 'version': version, 'previous_version': previous, 'automatic_review': auto['id'],
             'revision': digest([identity(name, publication['artifact'], publication['sources']), previous_identity, auto['id']])}
+
+
+def verified_predecessor(settings, store, name, publication):
+    """A failed transfer document must not revive a different or unreadable historical snapshot."""
+    from .publication_guardian import verified_documents
+
+    target = rollback_target(store, name, publication, publication["sources"][0])
+    if target and target["previous_version"]:
+        previous = store.get("publication-history:" + name, {})[target["previous_version"]]
+        if verified_documents(settings, previous["artifact"])[1] is None:
+            return previous
+    return None
 
 
 def restrict_rule(settings, store, project, name, revision):
@@ -258,7 +274,9 @@ def rollback(settings, store, project, name, revision):
         evidence = "rollback:" + revision
         store.db.execute("INSERT OR IGNORE INTO withheld_versions VALUES (?,?,?)",
                          (name, target["version"], evidence))
-        tiers.set_rule(store, identity(name, publication["artifact"], publication["sources"]), "manual", evidence)
+        group = "second" if publication["check"]["automatic_review"].get("tier") == 2 else "local"
+        tiers.set_rule(store, identity(name, publication["artifact"], publication["sources"]), "manual", evidence,
+                       group=group)
         rollbacks = store.get(ROLLBACKS, {})
         rollbacks.setdefault(name, {})[target['version']] = result
         history[target['version']] = {**publication, 'retired_at': result['at']}
@@ -379,10 +397,10 @@ def decide(settings, store, project, name, revision, decision, read_current, *, 
         active = policy(store)
         check = store.get("publication-decisions", {}).get(name, {})
         delegate = decision == tiers.DELEGATE
-        if delegate and (active["mode"] != tiers.MODE or check.get("review_tier") != 1):
+        if delegate and (active["mode"] not in tiers.MODES or check.get("review_tier") != 1):
             raise ValueError("只能委托同一来源技能中第一档的本地操作。")
         extra = {}
-        if active["mode"] == tiers.MODE:
+        if active["mode"] in tiers.MODES:
             if decision != KEEP and check.get("needs_authority"):
                 raise ValueError("共享不授予执行权，请先补齐逐次授权前提。")
             extra.update(tier_generation=active["generation"], tier=check["review_tier"], delegate=delegate)
@@ -416,6 +434,6 @@ def submit(settings, store, project, review, *, dry_run=True):
             raise ValueError('Candidate version, files or source projects changed; review the current candidate')
         verify_candidate(settings, store, review['name'], value, origins)
         from .publication_guardian import policy
-        if policy(store)["mode"] == tiers.MODE:
+        if policy(store)["mode"] in tiers.MODES:
             raise ValueError("分档模式请通过最新审批卡核对版本与逐次授权前提。")
         return record(store, project, review, dry_run=dry_run)

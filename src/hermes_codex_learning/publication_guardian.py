@@ -13,17 +13,20 @@ import subprocess
 import time
 import uuid
 
-from . import publication_discussion, publication_followup, publication_tiers as tiers
+from . import publication_discussion, publication_dual as dual, publication_followup, publication_tiers as tiers
 from .policy import published_resource
 from .store import digest, dumps
 
 POLICY = "publication-policy-v1"
-MODES = ("manual", "smart", "autonomous", tiers.MODE)
-FOLLOWUP = ("autonomous", tiers.MODE)
+MODES = ("manual", "smart", "autonomous", *tiers.MODES)
+FOLLOWUP = ("autonomous", *tiers.MODES)
 WAITING = "sharing_review_pending"
 QUIET_SECONDS = 30
 MAX_INPUT_BYTES = 256 * 1024
 REASONS = {
+    "dual_approval": "两次独立审查确认操作范围及逐次授权前提，已共享第二档文档。",
+    "dual_disagreement": "第二档独立审查未达成一致。",
+    "missing_authority": "操作类文档缺少当次授权前提。",
     "owner_rule": "已按用户对本技能本地操作的明确委托处理。",
     "same_scope": "文档澄清沿用已批准的适用范围。",
     "adjacent_read_only": "只读建议或核查延伸到了相邻场景。",
@@ -81,6 +84,11 @@ ESCALATE uncertain
 """
 AUTONOMOUS_PROMPT = publication_followup.LEGACY_PROMPT
 POLICY_VERSION = digest([6, SYSTEM_PROMPT, AUTONOMOUS_PROMPT, publication_followup.PROMPT, tiers.HIGH, tiers.MEDIUM])
+DUAL_VERSION = digest([POLICY_VERSION, 1, dual.PROMPT, dual.FOCUS, dual.MAX_AGE])
+
+
+def policy_version(mode):
+    return DUAL_VERSION if mode == tiers.DUAL else POLICY_VERSION
 
 
 def policy(store):
@@ -121,7 +129,7 @@ def comparison_baseline(store, name, published, origins, mode):
     if not published:
         return None
     check = published.get("check", {})
-    if mode == tiers.MODE and check.get("allowed") and not check.get("boundary_id"):
+    if mode in tiers.MODES and check.get("allowed") and not check.get("boundary_id"):
         return published["artifact"]
     return manual_baseline(store, name, published, origins)
 
@@ -171,7 +179,7 @@ def document_diffs(documents, before, after):
     return diffs
 
 
-def prepare(settings, candidate, baseline, previous, mode):
+def prepare(settings, candidate, baseline, previous, mode, *, review_all=False):
     """Read entire verified packages and a bounded diff without passing local source paths to the model."""
     artifacts = [artifact for artifact in (candidate, baseline, previous) if artifact is not None]
     folders = {"references"} if mode == "smart" else {"references", "examples", "templates", "docs"}
@@ -181,7 +189,7 @@ def prepare(settings, candidate, baseline, previous, mode):
     retained_templates = set()
     for path in set().union(*manifests) - {"SKILL.md"}:
         relative = Path(path)
-        if mode == tiers.MODE:
+        if mode in tiers.MODES:
             if (relative.suffix.lower() not in {".md", ".txt", ".json", ".csv", ".yaml", ".yml"}
                     or relative.name.casefold() == "skill.md" or relative.name.casefold() in {"action.yml", "action.yaml"}
                     or ".github" in relative.parts or "scripts" in relative.parts):
@@ -212,6 +220,8 @@ def prepare(settings, candidate, baseline, previous, mode):
     request = {"mode": mode, "name": candidate["name"], "baseline": baseline["files"] if baseline else {},
                "previous": previous_files, "candidate": candidate_files,
                "documents": documents, "diff": document_diffs(documents, previous_files, candidate_files)}
+    if mode == tiers.DUAL and review_all:
+        request["review_all"] = True
     if len(dumps(request).encode("utf-8")) > MAX_INPUT_BYTES:
         return None, "input_too_large"
     return request, None
@@ -241,7 +251,7 @@ def _native_checks(request):
     candidate, baseline, previous = (request[k] for k in ("candidate", "baseline", "previous"))
     try:
         current_meta = metadata(candidate)
-        tiered = request["mode"] == tiers.MODE
+        tiered = request["mode"] in tiers.MODES
         if tiered and re.search(r'(?i)"(?:hooks?|command|scripts?|exec|install|run|allowed.tools|permissions|env|entrypoint)"\s*:',
                                 json.dumps(current_meta)):
             return "metadata_changed"
@@ -290,7 +300,7 @@ def _native_checks(request):
 def native_verdict(request):
     if reason := _native_checks(request):
         return {"verdict": "ESCALATE", "reason": reason}
-    if request["mode"] == tiers.MODE and request.get("scan_only"):
+    if request["mode"] in tiers.MODES and request.get("scan_only"):
         return {"scan": "passed"}
     if request["mode"] in FOLLOWUP:
         return publication_followup.classify(request)
@@ -340,6 +350,8 @@ def tiered_review(settings, request):
         if scan != {"scan": "passed"}:
             return tiers.manual("unsafe", reason=scan.get("reason", "native_scan"))
         return request["pending_issue"]
+    elif floor == 2 and request["mode"] == tiers.DUAL:
+        result = dual.review(settings, request, category, run_auxiliary)
     else:
         result = publication_followup.review(settings, request, run_auxiliary)
 
@@ -347,6 +359,7 @@ def tiered_review(settings, request):
     # before a manual decision is the fixed prerequisite. No model text,
     # arbitrary changes or automatic publish ticket may cross this path.
     if (result["verdict"] != "ESCALATE" or tiers.guarded(request)
+            or (request["mode"] == tiers.DUAL and result.get("tier") == 3)
             or result["category"] in {"injection", "weakened", "executable", "withdrawn", "unsafe", "read_only"}
             or len(request.get("source_ids", ())) != 1 or not getattr(settings, "uses_scoped_storage", False)):
         return result
@@ -365,7 +378,7 @@ def run_guardian(settings, request):
     unavailable = {"verdict": "HOLD" if request.get("mode") in FOLLOWUP else "ESCALATE",
                    "reason": "review_unavailable"}
     try:
-        if request.get("mode") == tiers.MODE:
+        if request.get("mode") in tiers.MODES:
             return tiered_review(settings, request)
         if request.get("mode") == "autonomous":
             return publication_followup.review(settings, request, run_auxiliary)
@@ -381,18 +394,64 @@ def run_guardian(settings, request):
     return unavailable
 
 
+def review_ticket(store, active_policy, name, value, origins, published, baseline):
+    from .publication_review import identity
+
+    mode = active_policy["mode"]
+    tiered = mode in tiers.MODES
+    previous = published["artifact"] if published else None
+    ticket = {"candidate": identity(name, value, origins), "mode": mode,
+              "baseline_version": baseline["version"] if baseline else None,
+              "previous_version": previous["version"] if previous else None, "policy_version": policy_version(mode),
+              "generation": active_policy["generation"]}
+    operator = store.get("publication-reviews-v1", {}).get(name, {}).get("review_hash")
+    if tiered:
+        rule = tiers.rule(store, name, origins)
+        ticket["rule_digest"] = digest(rule)
+    if mode == tiers.DUAL:
+        restriction = tiers.rule(store, name, origins, "second")
+        ticket["second_rule_digest"] = digest(restriction)
+        ticket["source_order"] = digest(origins)
+        ticket["previous_identity"] = digest([published.get("sources"), published.get("check")]) if published else None
+        if published:
+            # A source change or a cosmetic edit retaining a tier-two duty
+            # cannot turn the published operation into a one-vote local edit.
+            check = published.get("check", {})
+            review = check.get("automatic_review", {})
+            if check.get("review_hash"):
+                review = store.get("publication-review:" + check["review_hash"], {})
+            ticket["review_all"] = bool(restriction or origins != published["sources"] or review.get("tier") == 2)
+    if mode in FOLLOWUP:
+        ticket["last_operator_review"] = operator
+    feedback = publication_discussion.learning_cases(store, origins[0], name, exclude_version=value["version"]) if len(origins) == 1 else []
+    if feedback:
+        ticket["feedback_digest"] = digest(feedback)
+    identifier = digest([ticket, baseline and baseline["files"], previous and previous["files"]])
+    return ticket, identifier, feedback
+
+
 class PublicationGuardian:
     """One model call at a time, with durable results and writes only in the learning owner."""
 
     def __init__(self):
         self.inflight = None
         self.observed = {}
+        self.fresh_dual = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="skill-sharing-review")
 
     def poll(self, store):
+        # A persisted audit record alone can never authorize a publication.
+        # Only this owner loop can consume its own just-completed request.
+        self.fresh_dual = None
         if self.inflight is None:
             return
         key, ticket, future = self.inflight
+        if ticket.get("pair_category"):
+            candidate = ticket["candidate"]
+            waiting = store.get("publication-decisions", {}).get(candidate["name"], {})
+            if (waiting.get("reason") != WAITING or waiting.get("version") != candidate["version"]
+                    or waiting.get("waiting_for") != key):
+                ticket["superseded"] = True
         if future.done():
             self.inflight = None
             try:
@@ -401,11 +460,17 @@ class PublicationGuardian:
                 outcome = {"verdict": "HOLD" if ticket["mode"] in FOLLOWUP else "ESCALATE",
                            "reason": "review_unavailable"}
             now = time.time()
-            if outcome.get("verdict") == "HOLD":
+            if outcome.get("verdict") == "HOLD" and not ticket.get("pair_category"):
                 attempts = ticket.get("attempt", 1)
                 if attempts <= 2:
                     outcome["retry_at"] = now + (300 if attempts == 1 else 1800)
-            store.set(key, {**ticket, **outcome, "at": now})
+            record = {**ticket, **outcome, "at": now}
+            if ticket.get("pair_category") and outcome.get("verdict") == "HOLD":
+                record.update(tier=2, category=ticket["pair_category"])
+            if (ticket.get("pair_category") and not ticket.get("superseded") and record.get("attempt_id") == ticket["attempt_id"]
+                    and outcome.get("verdict") == "APPROVE" and outcome.get("tier") == 2):
+                self.fresh_dual = (key, digest(record))
+            store.set(key, record)
             store.set("publication-context-version", None)
 
     def close(self):
@@ -418,11 +483,50 @@ class PublicationGuardian:
         seen = self.observed.get(name)
         return seen is None or time.monotonic() - seen[1] >= QUIET_SECONDS
 
-    def assess(self, settings, store, active_policy, name, value, origins, published):
-        from .publication_review import identity
+    def waiting_for(self, candidate):
+        if self.inflight:
+            key, ticket, _ = self.inflight
+            if ticket.get("pair_category") and ticket["candidate"] == candidate:
+                return key
+        return None
 
+    def consume_pair(self, settings, store, name, current, approved):
+        """Run under the owner's publication lock and final SQLite write transaction."""
+        marker, self.fresh_dual = self.fresh_dual, None
+        active = policy(store)
+        origins = store.get("knowledge-index-v1", {}).get("skills", {}).get(name, {}).get("projects")
+        if (not store.db.in_transaction or active["mode"] != tiers.DUAL or not origins
+                or settings.data_policy or not settings.checked_publication
+                or tiers.rule(store, name, origins, "second")
+                or store.get("lifecycle-withheld", {}).get(name)
+                or store.get("native-lifecycle-status", {}).get("state") == "history_gap"
+                or store.db.execute("SELECT 1 FROM shared_skill_removals WHERE name=?", (name,)).fetchone()):
+            return False
+        published = store.get("publications-v1", {}).get(name, {})
+        prior = published.get("artifact")
+        baseline = comparison_baseline(store, name, published, origins, active["mode"])
+        ticket, identifier, _ = review_ticket(store, active, name, current, origins, published, baseline)
+        key = "publication-guardian:" + identifier
+        saved = store.get(key, {})
+        if (marker != (key, digest(saved)) or approved != {**saved, "id": identifier}
+                or any(saved.get(k) != v for k, v in ticket.items())
+                or (prior and not baseline)):
+            return False
+        for version in (current["version"], (prior or {}).get("version")):
+            if version and (version in store.get("publication-rollbacks-v1", {}).get(name, {}) or
+                            store.db.execute("SELECT 1 FROM withheld_versions WHERE name=? AND version=?",
+                                             (name, version)).fetchone()):
+                return False
+        checked, reason = prepare(settings, current, baseline, prior, active["mode"], review_all=ticket.get("review_all"))
+        if reason:
+            return False
+        checked["source_ids"] = [digest(source) for source in origins]
+        checked["attempt_id"] = saved["attempt_id"]
+        return dual.valid(checked, saved, identifier, time.time())
+
+    def assess(self, settings, store, active_policy, name, value, origins, published):
         mode = active_policy["mode"]
-        tiered = mode == tiers.MODE
+        tiered = mode in tiers.MODES
         if mode not in (*FOLLOWUP, "smart"):
             raise ValueError("Automatic review is disabled")
         if not published and mode == "smart":
@@ -445,23 +549,17 @@ class PublicationGuardian:
             if tiered:
                 return tiers.manual("withdrawn", reason="no_approved_baseline")
             return {"verdict": "ESCALATE", "reason": "no_approved_baseline"}
-        ticket = {"candidate": identity(name, value, origins), "mode": mode,
-                  "baseline_version": baseline["version"] if baseline else None,
-                  "previous_version": previous["version"] if previous else None, "policy_version": POLICY_VERSION,
-                  "generation": active_policy["generation"]}
-        operator = store.get("publication-reviews-v1", {}).get(name, {}).get("review_hash")
-        if tiered:
-            rule = tiers.rule(store, name, origins)
-            ticket["rule_digest"] = digest(rule)
-        if mode in FOLLOWUP:
-            ticket["last_operator_review"] = operator
-        feedback = publication_discussion.learning_cases(store, origins[0], name, exclude_version=value["version"]) if len(origins) == 1 else []
-        if feedback:
-            ticket["feedback_digest"] = digest(feedback)
-        identifier = digest([ticket, baseline and baseline["files"], previous and previous["files"]])
+        ticket, identifier, feedback = review_ticket(store, active_policy, name, value, origins, published, baseline)
+        operator = ticket.get("last_operator_review")
         key = "publication-guardian:" + identifier
+        if mode == tiers.DUAL and self.inflight:
+            old_key, pending, _ = self.inflight
+            if pending.get("pair_category") and pending["candidate"]["name"] == name and old_key != key:
+                pending["superseded"] = True
         repaired = store.get("publication-corrected:" + digest([origins[0], name, value["version"]]))
-        if repaired and mode in FOLLOWUP:
+        # Dual mode always reviews actual new bytes. Never promote an earlier
+        # revision verifier, even after a fixed authorization-only repair.
+        if repaired and mode in FOLLOWUP and mode != tiers.DUAL:
             parent = store.get("publication-guardian:" + repaired, {})
             if (parent.get("verdict") == "REVISE" and parent.get("verified_files") == value["files"]
                     and parent.get("candidate", {}).get("sources") == origins
@@ -470,7 +568,7 @@ class PublicationGuardian:
                     and parent.get("feedback_digest") == ticket.get("feedback_digest")
                     and all(parent.get(field) == ticket[field] for field in (
                         "generation", "policy_version", "previous_version", "baseline_version", "last_operator_review"))):
-                checked, reason = prepare(settings, value, baseline, previous, mode)
+                checked, reason = prepare(settings, value, baseline, previous, mode, review_all=ticket.get("review_all"))
                 if reason:
                     return tiers.manual("unsafe", reason=reason) if tiered else {"verdict": "ESCALATE", "reason": reason}
                 if not store.get(key):
@@ -484,16 +582,26 @@ class PublicationGuardian:
         saved = store.get(key, {})
         if saved and not (saved.get("retry_at") and saved["retry_at"] <= time.time()):
             if saved["verdict"] in {"APPROVE", "DENY", "REVISE"}:
-                _, reason = prepare(settings, value, baseline, previous, mode)
+                checked, reason = prepare(settings, value, baseline, previous, mode, review_all=ticket.get("review_all"))
                 if reason:
                     return tiers.manual("unsafe", reason=reason) if tiered else {"verdict": "ESCALATE", "reason": reason}
+                if mode == tiers.DUAL and saved["verdict"] == "APPROVE":
+                    floor, category = tiers.assessment(checked)
+                    if floor == 3:
+                        return tiers.manual(category)
+                    if floor == 2 or saved.get("tier") == 2:
+                        checked["source_ids"] = [digest(source) for source in origins]
+                        checked["attempt_id"] = saved.get("attempt_id")
+                        if (self.fresh_dual != (key, digest(saved)) or tiers.rule(store, name, origins, "second")
+                                or not dual.valid(checked, saved, identifier, time.time())):
+                            return {**dual.hold(category), "id": identifier, "at": saved.get("at", time.time())}
             return {**saved, "id": identifier}
         observed, _ = self.observed.get(name, (None, 0))
         if observed != identifier:
             self.observed[name] = (identifier, time.monotonic())
         if not self.ready_to_assess(name):
             return None
-        request, reason = prepare(settings, value, baseline, previous, mode)
+        request, reason = prepare(settings, value, baseline, previous, mode, review_all=ticket.get("review_all"))
         if reason:
             result = tiers.manual("executable" if reason == "files_changed" else "unsafe", reason=reason) if tiered else {
                 "verdict": "ESCALATE", "reason": reason}
@@ -503,7 +611,14 @@ class PublicationGuardian:
         if feedback:
             request["approval_feedback"] = feedback
         prior = store.get("publication-decisions", {}).get(name, {})
+        if mode == tiers.DUAL and (floor := tiers.assessment(request))[0] == 2:
+            ticket["pair_category"] = floor[1]
+            ticket["attempt_id"] = request["attempt_id"] = uuid.uuid4().hex
+            request["ticket_id"] = identifier
+            if tiers.rule(store, name, origins, "second"):
+                request["second_restricted"] = True
         if tiered:
+            rule = tiers.rule(store, name, origins)
             if rule:
                 request["local_rule"] = rule["state"]
             ticket["impact"] = tiers.impact(request)

@@ -86,7 +86,7 @@ class Bridge:
         if reminder:
             event = {**event, "approval_notice": reminder}
         if ((reminder or event["kind"] == APPROVAL_REQUIRED) and self.settings.notification_digest_enabled
-                and self.store.get("publication-policy-v1", {}).get("mode") == tiers.MODE
+                and self.store.get("publication-policy-v1", {}).get("mode") in tiers.MODES
                 and not event.get("blocking")):
             if reminder:
                 event["approval_notice"] = {**reminder, "daily": True}
@@ -914,8 +914,8 @@ class Bridge:
         publications = self.store.get("publications-v1", {})
         self.publication_guardian.poll(self.store)
         active_policy = publication_guardian.policy(self.store)
-        automatic = publication_review.enabled(self.settings) and active_policy["mode"] in ("smart", "autonomous", tiers.MODE)
-        tiered = automatic and active_policy["mode"] == tiers.MODE
+        automatic = publication_review.enabled(self.settings) and active_policy["mode"] in ("smart", "autonomous", *tiers.MODES)
+        tiered = automatic and active_policy["mode"] in tiers.MODES
         old_decisions = self.store.get("publication-decisions", {})
         rollbacks = self.store.get(publication_review.ROLLBACKS, {})
         publication_reviews = self.store.get("publication-reviews-v1", {})
@@ -933,7 +933,7 @@ class Bridge:
                                   self.store.get('native-lifecycle-status', {}).get('state'), publication_reviews,
                                   [tuple(row) for row in self.store.db.execute("SELECT name,version FROM withheld_versions")]]
         if not self.settings.data_policy:
-            publication_inputs.extend((active_policy, publication_guardian.POLICY_VERSION,
+            publication_inputs.extend((active_policy, publication_guardian.policy_version(active_policy["mode"]),
                                        publication_review.REVIEW_HISTORY_VERSION, rollbacks))
         if tiered:
             publication_inputs.append(self.store.get(tiers.RULES, {}))
@@ -952,6 +952,7 @@ class Bridge:
                 markers.extend(re.findall(r"[`\"']([^`\"']{5,120})[`\"']", entry))
                 markers.extend(re.findall(r"\b[A-Z][A-Z0-9_-]{7,}\b", entry))
             decisions = {}
+            dual_approvals = {}
             review_candidates = {}
             history_updates = {}
             for item in context["skills"]:
@@ -1075,9 +1076,13 @@ class Bridge:
                             outcome = self.publication_guardian.assess(
                                 self.settings, self.store, active_policy, name, value, origins, previous)
                             if tiered and outcome:
-                                if outcome["verdict"] == "APPROVE" and (outcome.get("tier") != 1
+                                paired = (active_policy["mode"] == tiers.DUAL and outcome.get("tier") == 2
+                                          and outcome.get("reason") == "dual_approval")
+                                if outcome["verdict"] == "APPROVE" and ((outcome.get("tier") != 1 and not paired)
                                         or not outcome.get("quote") or tiers.needs_authority(resources, outcome.get("category"))):
                                     outcome = tiers.manual("unsafe", reason="uncertain")
+                                elif outcome["verdict"] == "APPROVE" and paired:
+                                    dual_approvals[name] = outcome
                                 if outcome.get("tier"):
                                     decision.update(review_tier=outcome["tier"], review_category=outcome["category"],
                                                     review_epoch=active_policy["generation"], review_sources=sorted(origins),
@@ -1086,12 +1091,18 @@ class Bridge:
                                         decision["needs_authority"] = tiers.needs_authority(resources, outcome["category"])
                             if outcome is None:
                                 decision["reason"] = publication_guardian.WAITING
+                                if pending := self.publication_guardian.waiting_for(candidate):
+                                    decision["waiting_for"] = pending
                             elif outcome["verdict"] == "APPROVE":
                                 decision.pop("reason")
                                 decision.update(allowed=True, basis="independent_shared_skill_review",
                                                 automatic_review={k: outcome[k] for k in (
                                                     "id", "baseline_version", "previous_version", "policy_version",
-                                                    "reason", "at", "model", "tier", "category", "quote", "rule_digest") if k in outcome})
+                                                    "reason", "at", "model", "tier", "category", "quote", "rule_digest",
+                                                    "reviews", "started", "second_rule_digest", "generation") if k in outcome})
+                                if outcome.get("tier") == 2 and previous:
+                                    decision["automatic_review"]["predecessor"] = digest(publication_review.identity(
+                                        name, previous["artifact"], previous["sources"]))
                             elif outcome["verdict"] == "DENY":
                                 decision.update(reason=publication_review.AUTOMATIC_KEEP, review_reason=outcome["reason"],
                                                 review_id=outcome["id"], review_at=outcome["at"])
@@ -1131,11 +1142,14 @@ class Bridge:
                     elif (name in publications and self.store.db.execute(
                             "SELECT 1 FROM withheld_versions WHERE name=? AND version=?",
                             (name, publications[name]["artifact"]["version"])).fetchone()):
-                        history = self.store.get("publication-history:" + name, {})
-                        previous = next((record for version, record in sorted(history.items(),
-                                            key=lambda item: item[1].get("retired_at", 0), reverse=True)
-                                         if version not in rollbacks.get(name, {}) and not self.store.db.execute(
-                                             "SELECT 1 FROM withheld_versions WHERE name=? AND version=?", (name, version)).fetchone()), None)
+                        if publications[name].get("check", {}).get("automatic_review", {}).get("tier") == 2:
+                            previous = publication_review.verified_predecessor(self.settings, self.store, name, publications[name])
+                        else:
+                            history = self.store.get("publication-history:" + name, {})
+                            previous = next((record for version, record in sorted(history.items(),
+                                                key=lambda item: item[1].get("retired_at", 0), reverse=True)
+                                             if version not in rollbacks.get(name, {}) and not self.store.db.execute(
+                                                 "SELECT 1 FROM withheld_versions WHERE name=? AND version=?", (name, version)).fetchone()), None)
                         if previous:
                             publications[name] = previous
                         else:
@@ -1170,6 +1184,21 @@ class Bridge:
                     publication_followup.carry_issue(decision, prior, scopes[0],
                                                      publication_reviews.get(name, {}).get("review_hash"))
             with self.store.db:
+                if dual_approvals:
+                    self.store.db.execute("BEGIN IMMEDIATE")
+                    try:
+                        valid = all(self.publication_guardian.consume_pair(
+                            self.settings, self.store, name, native_reads.skill(self.api, name=name), proof)
+                            for name, proof in dual_approvals.items())
+                    except (KeyError, OSError, ValueError, TypeError, RuntimeError):
+                        valid = False
+                    if not valid:
+                        # Do not overwrite a simultaneous withdrawal or publish even
+                        # briefly. Rebuild the catalog from current inputs next cycle.
+                        self.store.db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
+                                              ("publication-context-version", dumps(None)))
+                        return self._publication_view(context, self.store.get("publications-v1", {}),
+                                                      self.store.get("publication-aliases", {}))
                 self.store.db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)",
                     ((key, dumps(val)) for key, val in {**history_updates, "publications-v1": publications,
                         "publication-aliases": aliases, "publication-decisions": decisions}.items()))
@@ -1214,8 +1243,12 @@ class Bridge:
                            "review_reason": auto.get("reason"),
                            "receipt": f"通用技能：{name}\n版本：{version}\n共享检查：{check}"})
                 self.store.set(key, version)
+        return self._publication_view(context, publications, aliases)
+
+    def _publication_view(self, context, publications, aliases):
         # Only the small catalog belongs in hook caches, never whole skill bodies.
         from .policy import publication_catalog
+        present = {item["name"] for item in context.get("skills", [])}
         visible = publication_catalog(publications, aliases)
         withheld = {(row[0],row[1]) for row in self.store.db.execute(
             "SELECT name,version FROM withheld_versions WHERE evidence NOT LIKE 'rollback:%'")}
@@ -1470,12 +1503,13 @@ class Bridge:
                     return result
             raise ValueError("Unknown publication review action")
         if method == "publication_policy":
-            from .publication_guardian import MODES, POLICY_VERSION, change_mode, policy
+            from .publication_guardian import MODES, change_mode, policy, policy_version
             from .publication_review import enabled
             mode = params.get("mode")
             if mode is None:
                 with StoreConnection(self.settings, read_only=True) as store:
-                    return {**policy(store), "supported": enabled(self.settings), "policy_version": POLICY_VERSION}
+                    active = policy(store)
+                    return {**active, "supported": enabled(self.settings), "policy_version": policy_version(active["mode"])}
             if mode not in MODES or (mode != "manual" and not enabled(self.settings)):
                 raise ValueError("Automatic review requires checked personal-library publication")
             with self.publication_lock, StoreConnection(self.settings) as store:

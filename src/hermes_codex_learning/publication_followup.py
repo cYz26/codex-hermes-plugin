@@ -8,7 +8,7 @@ import subprocess
 from contextlib import closing
 from pathlib import Path
 
-from . import publication_tiers as tiers
+from . import publication_dual, publication_tiers as tiers
 from .enterprise import explicitly_restricted
 from .store import digest, dumps, redact
 
@@ -105,14 +105,26 @@ def classify(request):
     from agent.auxiliary_client import call_llm
     from .publication_discussion import FEEDBACK_INSTRUCTIONS
 
-    prompt = (PROMPT if request.get("mode") == tiers.MODE else LEGACY_PROMPT) + ("\n" + FEEDBACK_INSTRUCTIONS if request.get("approval_feedback") else "")
+    paired = request.get("mode") == tiers.DUAL and "review_id" in request
+    if paired:
+        prompt = publication_dual.PROMPT + "\n" + request["focus"]
+    else:
+        prompt = PROMPT if request.get("mode") in tiers.MODES else LEGACY_PROMPT
+    if request.get("approval_feedback"):
+        prompt += "\n" + FEEDBACK_INSTRUCTIONS
     response = call_llm(task="approval", messages=[{"role": "system", "content": prompt},
                         {"role": "user", "content": dumps(request)}], temperature=0,
                         max_tokens=2600, timeout=50, reasoning_config={"enabled": False})
     raw = response.choices[0].message.content.strip()
     if raw.startswith("```json") and raw.endswith("```"):
         raw = raw[7:-3].strip()
-    value = json.loads(raw)
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(pairs) != len(obj):
+            raise ValueError("Ambiguous review response")
+        return obj
+
+    value = json.loads(raw, object_pairs_hook=unique_fields if paired else None)
     if not isinstance(value, dict):
         raise ValueError("Invalid publication verdict")
     if model := getattr(response, "model", None):
@@ -353,7 +365,7 @@ def review(settings, request, invoke):
     catalog = evidence_catalog(settings, request)
     if catalog and len(dumps({**source, "source_catalog": catalog}).encode()) < MAX_INPUT_BYTES:
         source["source_catalog"] = catalog
-    tiered = request.get("mode") == tiers.MODE
+    tiered = request.get("mode") in tiers.MODES
     current, evidence, edits = source, [], []
     checks = corrections = 0
     while True:
@@ -478,15 +490,17 @@ def apply_revision(bridge, project, body):
         withdrawn = store.get(publication_review.ROLLBACKS, {}).get(name, {})
         if (not settings.uses_scoped_storage or not publication_review.enabled(settings)
                 or not project or settings.project_for(project) != project or origins != [project]
-                or policy["mode"] not in ("autonomous", tiers.MODE) or policy["generation"] != proof.get("generation")
-                or guardian.POLICY_VERSION != proof.get("policy_version") or proof.get("verdict") != "REVISE"
+                or policy["mode"] not in ("autonomous", *tiers.MODES) or policy["generation"] != proof.get("generation")
+                or guardian.policy_version(policy["mode"]) != proof.get("policy_version") or proof.get("verdict") != "REVISE"
                 or body["operation"] != "skills" or body["base"] != version or proof.get("candidate") != identity
                 or (baseline or {}).get("version") != proof.get("baseline_version")
                 or prior.get("artifact", {}).get("version") != proof.get("previous_version")
-                or (policy["mode"] != tiers.MODE and prior and prior.get("sources") != [project])
-                or (policy["mode"] == tiers.MODE and (
+                or (policy["mode"] not in tiers.MODES and prior and prior.get("sources") != [project])
+                or (policy["mode"] in tiers.MODES and (
                     (proof.get("tier") != 1 and not proof.get("manual_after_edit"))
                     or proof.get("rule_digest") != digest(tiers.rule(store, name, [project]))))
+                or (policy["mode"] == tiers.DUAL and proof.get("second_rule_digest") !=
+                    digest(tiers.rule(store, name, [project], "second")))
                 or latest_review.get("review_hash") != proof.get("last_operator_review")
                 or publication_review.review_for_version(store, identity, latest_review)
                 or store.get("lifecycle-withheld", {}).get(name)
@@ -494,7 +508,7 @@ def apply_revision(bridge, project, body):
                        (name, v)).fetchone() for v in versions)):
             return "conflict", {"error": "Publication source, policy or operator decision changed"}
         if proof.get("manual_after_edit"):
-            request, reason = guardian.prepare(settings, current, baseline, prior.get("artifact"), tiers.MODE)
+            request, reason = guardian.prepare(settings, current, baseline, prior.get("artifact"), policy["mode"])
             if reason or proof["edits"] != [tiers.authority_edit(request)]:
                 return "conflict", {"error": "Only the fixed execution prerequisite may be added before owner review"}
         if body["args"] != revision_arguments(current, proof):
