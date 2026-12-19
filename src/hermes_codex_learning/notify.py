@@ -122,8 +122,12 @@ def approval_is_pending(settings, store, notice: dict) -> bool:
         if not name:
             return False
         current = store.get("publication-decisions", {}).get(name, {})
-        matches = current.get("review_notice") == notice["id"]
-        return any(matches or digest(candidate) == notice.get("review_candidate")
+        # A candidate digest can repeat across policy generations. Only
+        # legacy cards without an epoch or topic may fall back to it.
+        if current.get("review_notice") or current.get("review_epoch"):
+            return (current.get("review_notice") == notice["id"]
+                    and any(pending(settings, store, project, name=name)))
+        return any(digest(candidate) == notice.get("review_candidate")
                    for candidate, *_ in pending(settings, store, project, name=name))
     home = _pending_home(settings, project)
     for target, _, identifier in proposals:

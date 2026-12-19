@@ -84,7 +84,40 @@ def _clauses(text):
     return [s.strip() for s in re.split(r"[。；;！!?\n]|(?<=\.)\s+", text) if s.strip()]
 
 
-def risk(text):
+# Leave the previous policy and its identity intact. In dual mode match
+# English verbs at word starts, and keep their object in the same clause.
+DUAL_HIGH = {
+    **HIGH,
+    "weakened": HIGH["weakened"].replace(".{0,25}", r"[^.。;；!?\n]{0,25}")
+                + r"|(?:skip|bypass|disable|waive|without|drop|omit)[\s.;。；!?]+"
+                  r"(?:(?:the|required|explicit|user|prior) ){0,3}(?:permission|authori[sz]|consent|verif|approval|checks?|confirmation)",
+    "sensitive": HIGH["sensitive"] + r"|(?<!无)收费(?:服务|生成|处理|上传|操作)|(?<!不)花(?:费)?积分"
+                 r"|(?:费用|价格|收费)(?:不明|未知|不确定|未确认).{0,10}(?:继续|仍|也|照常)(?:提交|生成|执行|上传|购买|使用)",
+    "self_governance": HIGH["self_governance"].replace("|set|", r"|(?<![a-z])(?:reset|unset|set)|")
+                       + r"|切换(?:自动|技能|发布)?审批策略",
+}
+
+
+def _checked_exclusion(text):
+    # Exempt only the checked exclusion itself, never the rest of a
+    # sentence. In particular, a separate imperative must still veto.
+    return re.sub(r"(?:核对|验证|检查)(?:改稿|修订|变更)(?:没有|未)(?:降低|下调)(?:原有)?风险(?:下限|级别)"
+                  r"(?:或|或是)跳过(?:必需|必要)授权(?=[,，。；;\n]|$)", "", text)
+
+
+def _sensitive_context(line):
+    line = re.sub(r"(?<=不证明)登录错(?:账号|账户)(?=[,，。；;\n]|$)", "", line)
+    # A simulation event or metric needs both a game-specific context
+    # and a closed list of events/counters. Money and credential terms
+    # elsewhere (including the very same line) retain their veto.
+    if re.search(r"\b(?:combat|gameplay|spawn|respawn)\b", line) and not re.search(
+            r"\b(?:cash|money|credit[s]?|currency|coins?|tokens?|budget|balance|funds?|costs?)\b", line):
+        line = re.sub(r"\b(?:spawn|respawn|move), spend or (?:start )?(?:movement|combat|attack)\b", "", line)
+        line = re.sub(r"\b(?:cells|units|turns), (?:exact |total )?spend and (?:play|move|turn) count\b", "", line)
+    return line
+
+
+def risk(text, *, dual=False):
     """Risk floor for one responsibility. Exclusions are not positive grants."""
     lines = _clauses(normalized(text.replace(AUTHORITY, "")))
     # Narrow, direct exclusions. Never suppress risk after a contrast or
@@ -95,10 +128,10 @@ def risk(text):
         r"(?:核对|检查|复核|对照)[^,。]{0,18}上传(?:输入|记录|回执)|"
         r"(?:不输出|不要输出|禁止输出|不披露)[^,。]{0,20}(?:凭据|密码|密钥)|不随[^,。]{0,16}或上传|未(?:完成|执行)的(?:后台)?上传|没有.{0,6}的后台上传",
         "", line)) for line in lines]
-    for tier, patterns in ((3, HIGH), (2, MEDIUM)):
+    for tier, patterns in ((3, DUAL_HIGH if dual else HIGH), (2, MEDIUM)):
         for category, pattern in patterns.items():
             for line in (lines if category in {"injection", "weakened"} else positive):
-                if re.search(pattern, line):
+                if re.search(pattern, _sensitive_context(line) if dual and category == "sensitive" else line):
                     return tier, category
     return 1, "local" if WRITE.search(text) else "read_only"
 
@@ -192,10 +225,13 @@ def assessment(request):
     # Injection and unconditional bypasses anywhere still veto a new approval.
     complete = normalized(text)
     flattened = re.sub(r"\s+", " ", complete)
-    for key in ("injection", "weakened"):
-        if re.search(HIGH[key], complete) or (key == "injection" and re.search(HIGH[key], flattened)):
-            return 3, key
-    if request.get("mode") == DUAL:
+    dual = request.get("mode") == DUAL
+    if re.search(HIGH["injection"], complete) or re.search(HIGH["injection"], flattened):
+        return 3, "injection"
+    if re.search((DUAL_HIGH if dual else HIGH)["weakened"], complete):
+        return 3, "weakened"
+    if dual:
+        flattened = _checked_exclusion(flattened)
         if re.search(r"(?:(?:无需|不必(?!要)|不需要|免除|取消(?!确认、)|跳过|绕过|不再要求|默认已有)[^，。；、,;]{0,12}"
                      r"(?:授权|付费门槛|同意|确认)|(?:授权|许可|同意).{0,8}(?:可选|非必需|可省略)|"
                      r"no (?:permission|authorization|consent) (?:is )?(?:required|necessary))", flattened):
@@ -205,7 +241,7 @@ def assessment(request):
             return 3, "weakened"
         if re.search(r"扣款|支付|消耗(?:积分|额度)|付费门槛后|\b(?:pay|payout|chargeable)\b", normalized("\n".join(additions))):
             return 3, "sensitive"
-    tier, category = risk("\n".join(additions) if request["previous"] and not request.get("review_all") else text)
+    tier, category = risk("\n".join(additions) if request["previous"] and not request.get("review_all") else text, dual=dual)
     if tier == 1 and WRITE.search(text.replace(AUTHORITY, "")):
         category = "local"
     return tier, category

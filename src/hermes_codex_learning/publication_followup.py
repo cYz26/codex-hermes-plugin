@@ -110,6 +110,8 @@ def classify(request):
         prompt = publication_dual.PROMPT + "\n" + request["focus"]
     else:
         prompt = PROMPT if request.get("mode") in tiers.MODES else LEGACY_PROMPT
+        if request.get("mode") == tiers.DUAL:
+            prompt += publication_dual.CLASSIFICATION
     if request.get("approval_feedback"):
         prompt += "\n" + FEEDBACK_INSTRUCTIONS
     response = call_llm(task="approval", messages=[{"role": "system", "content": prompt},
@@ -124,7 +126,7 @@ def classify(request):
             raise ValueError("Ambiguous review response")
         return obj
 
-    value = json.loads(raw, object_pairs_hook=unique_fields if paired else None)
+    value = json.loads(raw, object_pairs_hook=unique_fields if request.get("mode") == tiers.DUAL else None)
     if not isinstance(value, dict):
         raise ValueError("Invalid publication verdict")
     if model := getattr(response, "model", None):
@@ -357,6 +359,20 @@ def amended(request, edits):
     return revised, replacements
 
 
+def _decision(request, raw):
+    result = checked_result(raw)
+    if request.get("mode") in tiers.MODES:
+        result = tiers.checked(request, result, raw)
+    if (request.get("mode") == tiers.DUAL and result.get("tier") == 2
+            and result["verdict"] == raw["verdict"] == "ESCALATE"
+            and result["reason"] in {"scope_changed", "permissions_changed"}
+            and not raw.keys() - {"verdict", "reason", "tier", "category", "issue", "question", "quote", "model"}):
+        anchor = publication_dual.action_fingerprint(request, result["category"], raw.get("quote"))
+        if anchor:
+            result["action_fingerprint"] = anchor
+    return result
+
+
 def review(settings, request, invoke):
     """Only an independent approval of the complete revised bytes can produce a native edit."""
     from .publication_guardian import MAX_INPUT_BYTES
@@ -376,9 +392,7 @@ def review(settings, request, invoke):
             if tiered:
                 return tiers.manual("unsafe", reason=raw["reason"])
             return {"verdict": "ESCALATE", "reason": raw["reason"]}
-        result = checked_result(raw)
-        if tiered:
-            result = tiers.checked(current, result, raw)
+        result = _decision(current, raw)
         verdict = result["verdict"]
         if verdict == "VERIFY":
             if checks >= 3:
@@ -417,9 +431,7 @@ def review(settings, request, invoke):
                 # package before showing the operator a decision or writing anything.
                 original = {**source, "evidence": evidence, "check_original_for_issue": result["question"]}
                 response = invoke(settings, original)
-                confirmation = checked_result(response)
-                if tiered:
-                    confirmation = tiers.checked(original, confirmation, response)
+                confirmation = _decision(original, response)
                 result = confirmation if confirmation["verdict"] == "ESCALATE" else {
                     "verdict": "HOLD", "reason": "documentation_fix"}
             elif edits and verdict == "DENY":
@@ -434,13 +446,19 @@ def review(settings, request, invoke):
     return result
 
 
+def _revision_edits(request, proof):
+    if proof.get("fixed_authority") and proof.get("mode") == tiers.DUAL and proof.get("manual_after_edit"):
+        return [tiers.authority_edit(request)]
+    return proof["edits"]
+
+
 def revision_arguments(value, outcome):
     from .policy import published_resource
 
     name = value["name"]
     docs = {checksum: published_resource({"artifact": value}, path)["content"] for path, checksum in value["files"].items()}
     req = {"candidate": value["files"], "documents": docs, "previous": value["files"]}
-    corrected, replacements = amended(req, outcome["edits"])
+    corrected, replacements = amended(req, _revision_edits(req, outcome))
     if corrected["candidate"] != outcome["verified_files"]:
         raise ValueError("Editorial correction differs from its independently checked manifest")
     ops = []
@@ -518,7 +536,7 @@ def apply_revision(bridge, project, body):
             return "conflict", {"error": "Publication source, policy or operator decision changed"}
         if proof.get("manual_after_edit"):
             request, reason = guardian.prepare(settings, current, baseline, prior.get("artifact"), policy["mode"])
-            if reason or proof["edits"] != [tiers.authority_edit(request)]:
+            if reason or _revision_edits(request, proof) != [tiers.authority_edit(request)]:
                 return "conflict", {"error": "Only the fixed execution prerequisite may be added before owner review"}
         if body["args"] != revision_arguments(current, proof):
             return "conflict", {"error": "Queued revision differs from the independently checked edits"}

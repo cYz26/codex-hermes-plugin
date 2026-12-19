@@ -1080,7 +1080,7 @@ class Bridge:
                                 paired = (active_policy["mode"] == tiers.DUAL and outcome.get("tier") == 2
                                           and outcome.get("reason") == "dual_approval")
                                 if outcome["verdict"] == "APPROVE" and ((outcome.get("tier") != 1 and not paired)
-                                        or not outcome.get("quote") or tiers.needs_authority(resources, outcome.get("category"))):
+                                        or (not paired and not outcome.get("quote")) or tiers.needs_authority(resources, outcome.get("category"))):
                                     outcome = tiers.manual("unsafe", reason="uncertain")
                                 elif outcome["verdict"] == "APPROVE" and paired:
                                     dual_approvals[name] = outcome
@@ -1092,6 +1092,10 @@ class Bridge:
                                         decision["needs_authority"] = tiers.needs_authority(resources, outcome["category"])
                             if outcome is None:
                                 decision["reason"] = publication_guardian.WAITING
+                                if active_policy["mode"] == tiers.DUAL:
+                                    risk = publication_guardian.pending_risk(old_decisions.get(name, {}), candidate)
+                                    if risk:
+                                        decision["pending_risk"] = risk
                                 if pending := self.publication_guardian.waiting_for(candidate):
                                     decision["waiting_for"] = pending
                             elif outcome["verdict"] == "APPROVE":
@@ -1100,7 +1104,7 @@ class Bridge:
                                                 automatic_review={k: outcome[k] for k in (
                                                     "id", "baseline_version", "previous_version", "policy_version",
                                                     "reason", "at", "model", "tier", "category", "quote", "rule_digest",
-                                                    "reviews", "started", "second_rule_digest", "generation") if k in outcome})
+                                                    "rounds", "action_fingerprint", "started", "second_rule_digest", "generation") if k in outcome})
                                 if outcome.get("tier") == 2 and previous:
                                     decision["automatic_review"]["predecessor"] = digest(publication_review.identity(
                                         name, previous["artifact"], previous["sources"]))
@@ -1179,7 +1183,12 @@ class Bridge:
                             or (tiered and prior.get("review_sources") != sorted(scopes))):
                         prior = {}
                     if tiered and decision.get("reason") == publication_guardian.WAITING:
-                        for key in ("review_epoch", "review_sources"):
+                        # Keep the same question across the quiet interval,
+                        # without keeping an actionable old revision.
+                        fields = ("review_epoch", "review_sources")
+                        if active_policy["mode"] == tiers.DUAL and prior.get("review_issue"):
+                            fields += ("review_tier", "review_category", "review_reason", "review_impact")
+                        for key in fields:
                             if key in prior:
                                 decision[key] = prior[key]
                     publication_followup.carry_issue(decision, prior, scopes[0],

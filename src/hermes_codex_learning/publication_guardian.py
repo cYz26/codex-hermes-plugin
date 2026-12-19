@@ -84,7 +84,7 @@ ESCALATE uncertain
 """
 AUTONOMOUS_PROMPT = publication_followup.LEGACY_PROMPT
 POLICY_VERSION = digest([6, SYSTEM_PROMPT, AUTONOMOUS_PROMPT, publication_followup.PROMPT, tiers.HIGH, tiers.MEDIUM])
-DUAL_VERSION = digest([POLICY_VERSION, 1, dual.PROMPT, dual.FOCUS, dual.MAX_AGE])
+DUAL_VERSION = digest([POLICY_VERSION, 2, tiers.DUAL_HIGH, dual.CLASSIFICATION, dual.ACTIONS, dual.PROMPT, dual.FOCUS, dual.MAX_AGE])
 
 
 def policy_version(mode):
@@ -303,7 +303,16 @@ def native_verdict(request):
     if request["mode"] in tiers.MODES and request.get("scan_only"):
         return {"scan": "passed"}
     if request["mode"] in FOLLOWUP:
-        return publication_followup.classify(request)
+        try:
+            return publication_followup.classify(request)
+        except TimeoutError:
+            if "review_id" in request:
+                return {"review_error": "timeout"}
+            raise
+        except (ValueError, TypeError, AttributeError, IndexError):
+            if "review_id" in request:
+                return {"review_error": "invalid_response"}
+            raise
     from agent.auxiliary_client import call_llm
 
     mode = request["mode"]
@@ -341,6 +350,8 @@ def run_auxiliary(settings, request):
 
 def tiered_review(settings, request):
     floor, category = tiers.assessment(request)
+    request = dict(request)
+    prior = request.pop("prior_action", None)
     if floor == 3:
         result = tiers.manual(category)
     elif request.get("scan_only"):
@@ -352,14 +363,28 @@ def tiered_review(settings, request):
         return request["pending_issue"]
     elif floor == 2 and request["mode"] == tiers.DUAL:
         result = dual.review(settings, request, category, run_auxiliary)
+    elif prior and request["mode"] == tiers.DUAL:
+        result = dual.review(settings, request, prior["category"], run_auxiliary, promoted=True,
+                             anchor=prior.get("action_fingerprint"))
     else:
         result = publication_followup.review(settings, request, run_auxiliary)
+        if (request["mode"] == tiers.DUAL and result.get("tier") == 1
+                and result["verdict"] in {"APPROVE", "REVISE", "ESCALATE"}):
+            # A contradictory local verdict must not let a known operation
+            # through. A host match alone cannot supply the reviewer's quote.
+            if action := next(dual.actions(request), None):
+                result = tiers.manual(action[0], 2, reason="evidence_unclear")
+        if request["mode"] == tiers.DUAL and result.get("tier") == 2 and result["verdict"] == "ESCALATE":
+            # Classification is never a vote. Neither reviewer gets its
+            # rationale, quote, issue, suggested edits or conclusion.
+            result = dual.review(settings, request, result["category"], run_auxiliary, promoted=True,
+                                 anchor=result.get("action_fingerprint"))
 
     # In the single-owner native store the only automatic edit permitted
     # before a manual decision is the fixed prerequisite. No model text,
     # arbitrary changes or automatic publish ticket may cross this path.
     if (result["verdict"] != "ESCALATE" or tiers.guarded(request)
-            or (request["mode"] == tiers.DUAL and result.get("tier") == 3)
+            or (request["mode"] == tiers.DUAL and (result.get("tier") == 3 or result.get("stop") != "missing_authority"))
             or result["category"] in {"injection", "weakened", "executable", "withdrawn", "unsafe", "read_only"}
             or len(request.get("source_ids", ())) != 1 or not getattr(settings, "uses_scoped_storage", False)):
         return result
@@ -430,6 +455,39 @@ def review_ticket(store, active_policy, name, value, origins, published, baselin
     return ticket, identifier, feedback
 
 
+def pending_risk(prior, candidate):
+    """Carry only the unresolved risk, never the old card, votes or permissions."""
+    key = digest(candidate)
+    if prior.get("review_candidate") == key:
+        return {"candidate": key, "tier": prior.get("review_tier"), "category": prior.get("review_category"),
+                "impact": prior.get("review_impact")}
+    if prior.get("reason") == WAITING and prior.get("pending_risk", {}).get("candidate") == key:
+        return prior["pending_risk"]
+    return None
+
+
+def _preserve_pending(ticket, outcome):
+    prior = ticket.get("pending_risk")
+    if not prior or outcome["verdict"] == "DENY":
+        return outcome
+    tier, category = prior["tier"], prior["category"]
+    # Unchanged responsibilities cannot be downgraded by a single new
+    # classification. A failed recheck must leave a live, fresh card.
+    downgrade = (tier in (2, 3) and outcome.get("tier", 0) < tier
+                 and (tier == 2 or prior["impact"] == ticket.get("impact")))
+    if outcome["verdict"] != "HOLD" and not downgrade:
+        return outcome
+    if not downgrade and outcome.get("tier"):
+        tier, category = outcome["tier"], outcome["category"]
+    if category not in tiers.CATEGORIES.get(tier, ()):
+        tier, category = 3, "unsafe"
+    audit = {k: outcome[k] for k in ("rounds", "pair_category", "promoted", "stop") if k in outcome}
+    if audit.get("stop") == "approved":
+        audit["stop"] = "unresolved_risk"
+    return {**audit, **tiers.manual(category, tier, reason="evidence_unclear",
+            question="上次审批尚未解决，本次审查未获得充分证据，请核对当前版本。")}
+
+
 class PublicationGuardian:
     """One model call at a time, with durable results and writes only in the learning owner."""
 
@@ -446,7 +504,7 @@ class PublicationGuardian:
         if self.inflight is None:
             return
         key, ticket, future = self.inflight
-        if ticket.get("pair_category"):
+        if ticket.get("attempt_id"):
             candidate = ticket["candidate"]
             waiting = store.get("publication-decisions", {}).get(candidate["name"], {})
             if (waiting.get("reason") != WAITING or waiting.get("version") != candidate["version"]
@@ -460,16 +518,31 @@ class PublicationGuardian:
                 outcome = {"verdict": "HOLD" if ticket["mode"] in FOLLOWUP else "ESCALATE",
                            "reason": "review_unavailable"}
             now = time.time()
-            if outcome.get("verdict") == "HOLD" and not ticket.get("pair_category"):
+            outcome = _preserve_pending(ticket, outcome)
+            if (outcome.get("verdict") == "HOLD" and not (ticket.get("pair_category") or outcome.get("pair_category"))
+                    and not (ticket["mode"] == tiers.DUAL and outcome.get("reason") == "evidence_unclear")):
                 attempts = ticket.get("attempt", 1)
                 if attempts <= 2:
                     outcome["retry_at"] = now + (300 if attempts == 1 else 1800)
             record = {**ticket, **outcome, "at": now}
+            if record.get("rounds") and record.get("manual_after_edit"):
+                # Rebuild the fixed edit from verified bytes at enqueue/apply
+                # instead of copying the candidate's header into the audit.
+                record.pop("edits")
+                record["fixed_authority"] = True
             if ticket.get("pair_category") and outcome.get("verdict") == "HOLD":
                 record.update(tier=2, category=ticket["pair_category"])
-            if (ticket.get("pair_category") and not ticket.get("superseded") and record.get("attempt_id") == ticket["attempt_id"]
-                    and outcome.get("verdict") == "APPROVE" and outcome.get("tier") == 2):
-                self.fresh_dual = (key, digest(record))
+            if record.get("pair_category") and outcome.get("verdict") == "APPROVE" and outcome.get("tier") == 2:
+                # Keep the actual quotes, challenges and votes strictly in
+                # memory. The audit cannot be replayed, even after restart.
+                record.pop("reviews")
+                record.pop("quote")
+                if ticket.get("superseded") or record.get("attempt_id") != ticket["attempt_id"]:
+                    record.update(dual.hold(record["category"]), stop="superseded")
+                elif not 0 <= now - record["started"] <= dual.MAX_AGE:
+                    record.update(dual.hold(record["category"]), stop="expired")
+                else:
+                    self.fresh_dual = (key, digest(record), outcome)
             store.set(key, record)
             store.set("publication-context-version", None)
 
@@ -486,7 +559,7 @@ class PublicationGuardian:
     def waiting_for(self, candidate):
         if self.inflight:
             key, ticket, _ = self.inflight
-            if ticket.get("pair_category") and ticket["candidate"] == candidate:
+            if ticket.get("attempt_id") and ticket["candidate"] == candidate:
                 return key
         return None
 
@@ -508,7 +581,7 @@ class PublicationGuardian:
         ticket, identifier, _ = review_ticket(store, active, name, current, origins, published, baseline)
         key = "publication-guardian:" + identifier
         saved = store.get(key, {})
-        if (marker != (key, digest(saved)) or approved != {**saved, "id": identifier}
+        if (not marker or marker[:2] != (key, digest(saved)) or approved != {**saved, "id": identifier}
                 or any(saved.get(k) != v for k, v in ticket.items())
                 or (prior and not baseline)):
             return False
@@ -522,7 +595,7 @@ class PublicationGuardian:
             return False
         checked["source_ids"] = [digest(source) for source in origins]
         checked["attempt_id"] = saved["attempt_id"]
-        return dual.valid(checked, saved, identifier, time.time())
+        return dual.valid(checked, marker[2], identifier, time.time())
 
     def assess(self, settings, store, active_policy, name, value, origins, published):
         mode = active_policy["mode"]
@@ -554,7 +627,7 @@ class PublicationGuardian:
         key = "publication-guardian:" + identifier
         if mode == tiers.DUAL and self.inflight:
             old_key, pending, _ = self.inflight
-            if pending.get("pair_category") and pending["candidate"]["name"] == name and old_key != key:
+            if pending.get("attempt_id") and pending["candidate"]["name"] == name and old_key != key:
                 pending["superseded"] = True
         repaired = store.get(publication_followup.correction_key(origins[0], name, value["version"]))
         # Dual mode always reviews actual new bytes. Never promote an earlier
@@ -592,9 +665,10 @@ class PublicationGuardian:
                     if floor == 2 or saved.get("tier") == 2:
                         checked["source_ids"] = [digest(source) for source in origins]
                         checked["attempt_id"] = saved.get("attempt_id")
-                        if (self.fresh_dual != (key, digest(saved)) or tiers.rule(store, name, origins, "second")
-                                or not dual.valid(checked, saved, identifier, time.time())):
-                            return {**dual.hold(category), "id": identifier, "at": saved.get("at", time.time())}
+                        if (not self.fresh_dual or self.fresh_dual[:2] != (key, digest(saved))
+                                or tiers.rule(store, name, origins, "second")
+                                or not dual.valid(checked, self.fresh_dual[2], identifier, time.time())):
+                            return {**dual.hold(saved["category"]), "id": identifier, "at": saved.get("at", time.time())}
             return {**saved, "id": identifier}
         observed, _ = self.observed.get(name, (None, 0))
         if observed != identifier:
@@ -611,8 +685,37 @@ class PublicationGuardian:
         if feedback:
             request["approval_feedback"] = feedback
         prior = store.get("publication-decisions", {}).get(name, {})
-        if mode == tiers.DUAL and (floor := tiers.assessment(request))[0] == 2:
-            ticket["pair_category"] = floor[1]
+        if mode == tiers.DUAL:
+            # Allocate the attempt before classification. A local candidate
+            # can turn out to require two independent reviews.
+            floor, category = tiers.assessment(request)
+            parent = store.get("publication-guardian:" + repaired, {}) if repaired else {}
+            if (parent.get("verdict") != "REVISE" or parent.get("verified_files") != value["files"]
+                    or parent.get("candidate", {}).get("sources") != sorted(origins)):
+                parent = {}
+            pending = pending_risk(prior, ticket["candidate"]) or parent.get("pending_risk")
+            if pending:
+                ticket["pending_risk"] = pending
+            if floor == 2:
+                ticket["pair_category"] = category
+            elif floor == 1:
+                last = (published or {}).get("check", {}).get("automatic_review", {})
+                prior_action = None
+                if parent.get("tier") == 2:
+                    # Never transfer the classification evidence across a
+                    # changed baseline, policy, operator decision or scope.
+                    context = ("generation", "policy_version", "source_order", "baseline_version", "previous_version",
+                               "previous_identity", "rule_digest", "second_rule_digest", "last_operator_review")
+                    prior_action = (parent if all(parent.get(k) == ticket.get(k) for k in context)
+                                    else {"category": parent["category"]})
+                elif last.get("action_fingerprint") and last.get("tier") == 2:
+                    prior_action = last
+                if prior_action:
+                    # Carry a risk floor, never a vote. Final evidence is
+                    # rechecked on the actual readback, including both votes.
+                    ticket["pair_category"] = prior_action["category"]
+                    request["prior_action"] = {k: prior_action[k] for k in ("category", "action_fingerprint")
+                                               if k in prior_action}
             ticket["attempt_id"] = request["attempt_id"] = uuid.uuid4().hex
             request["ticket_id"] = identifier
             if tiers.rule(store, name, origins, "second"):
@@ -622,7 +725,8 @@ class PublicationGuardian:
             if rule:
                 request["local_rule"] = rule["state"]
             ticket["impact"] = tiers.impact(request)
-            if (prior.get("review_candidate") and prior.get("review_issue")
+            if ((prior.get("review_candidate") or (mode == tiers.DUAL and prior.get("reason") == WAITING))
+                    and prior.get("review_issue")
                     and prior.get("review_epoch") == active_policy["generation"]
                     and prior.get("last_operator_review") == operator and prior.get("review_sources") == sorted(origins)
                     and prior.get("review_impact") == ticket["impact"]
