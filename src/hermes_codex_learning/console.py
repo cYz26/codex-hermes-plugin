@@ -361,6 +361,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     project_rows = []
     total_pending_memory = 0
     total_pending_pub = 0
+    total_awaiting_evidence = 0
     total_rollbacks = 0
     for proj in projects:
         pub_view = list_publication_pending(settings, store, proj)
@@ -368,10 +369,12 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         background_mem = background_memory_count(settings, store, proj, identifiers)
         pending_mem = len(identifiers) - background_mem
         pending_pub = len(pub_view.get("candidates") or [])
+        awaiting = len(pub_view.get("awaiting_evidence") or [])
         rollbacks_n = len(pub_view.get("rollbacks") or [])
         if selected_project is None or proj == selected_project:
             total_pending_memory += pending_mem
             total_pending_pub += pending_pub
+            total_awaiting_evidence += awaiting
             total_rollbacks += rollbacks_n
         stats = review_stats.get(proj, {})
         project_rows.append({
@@ -384,6 +387,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "pending_memory_count": pending_mem,
             "background_memory_count": background_mem,
             "pending_publication_count": pending_pub,
+            "awaiting_evidence_count": awaiting,
             "rollback_count": rollbacks_n,
             "pending_total": pending_mem + pending_pub,
             "memory_count": memory_counts[proj],
@@ -438,6 +442,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "published_skills": len(publications),
             "pending_memory": total_pending_memory,
             "pending_publication": total_pending_pub,
+            "awaiting_evidence": total_awaiting_evidence,
             "pending_total": total_pending_memory + total_pending_pub,
             "rollbacks": total_rollbacks,
             "open_retries": sum(v for k, v in (retries_summary.get("counts") or {}).items()

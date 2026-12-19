@@ -858,6 +858,7 @@ function renderAttention(ov, capture) {
   if (ov.runtime?.worker && !ov.runtime.worker.online) items.push(["err", "学习后台离线，新回合不会被复盘", "查看运行状态", {tab: "reports"}]);
   if (capture?.issue) items.push(["warn", capture.label, capture.detail ? "查看说明" : "查看运行状态", {tab: "reports"}]);
   if (c.pending_total) items.push(["warn", c.pending_total + " 项待审批（记忆 " + (c.pending_memory || 0) + " · 共享 " + (c.pending_publication || 0) + "）", "去审批", {tab: "approvals"}]);
+  if (c.awaiting_evidence) items.push(["info", "第二档待补证 " + c.awaiting_evidence + " 项，暂不共享", "查看缺项", {tab: "approvals"}]);
   if (c.open_retries) items.push(["warn", c.open_retries + " 条复盘重试待处理", "去处理", {tab: "reports", retryFilter: "open"}]);
   if (c.reviews_failed_7d) items.push(["err", "近 7 天 " + c.reviews_failed_7d + " 轮复盘失败", "查看复盘", {tab: "process", subview: "timeline", kind: "review"}]);
   if (c.rollbacks) items.push(["info", c.rollbacks + " 个自动共享版本仍可撤回", "去核对", {tab: "approvals"}]);
@@ -1449,16 +1450,17 @@ function renderApprovals(data) {
   const focused = document.activeElement;
   const focus = {key: focused?.dataset?.opinion, target: null};
   const groups = data.groups || [];
-  let pending = 0, background = 0, rollbacks = 0;
+  let pending = 0, background = 0, rollbacks = 0, awaiting = 0;
   for (const group of groups) {
     const proposals = group.memory?.proposals || [];
     const quiet = proposals.filter(p => p.background_only).length;
     background += quiet;
     pending += proposals.length - quiet + (group.publication?.candidates?.length || 0);
+    awaiting += group.publication?.awaiting_evidence?.length || 0;
     rollbacks += group.publication?.rollbacks?.length || 0;
   }
   byId("approvals-summary").textContent = groups.length
-    ? "待你审批 " + pending + " 项" + (background ? " · 后台整理 " + background + " 份" : "") + " · 可撤回 " + rollbacks + " 项 · 涉及 " + groups.length + " 个项目"
+    ? "待你审批 " + pending + " 项" + (awaiting ? " · 第二档待补证 " + awaiting + " 项" : "") + (background ? " · 后台整理 " + background + " 份" : "") + " · 可撤回 " + rollbacks + " 项 · 涉及 " + groups.length + " 个项目"
     : "所有决定均校验当前显示版本（revision），需明确确认后提交。";
   scheduleReplyRefresh(data);
   if (!groups.length) {
@@ -1511,7 +1513,16 @@ function renderApprovals(data) {
       for (const p of quiet) panel.append(renderMemoryProposal(group, memory, p, focus));
       card.append(panel);
     }
-    if (!proposals.length && !candidates.length) card.append(el("p", "该项目当前没有待审的记忆或共享候选。", "muted small-text"));
+    if (pub.awaiting_evidence?.length) {
+      card.append(el("h3", "第二档待补证（" + pub.awaiting_evidence.length + "）", "section-title"));
+      for (const task of pub.awaiting_evidence) {
+        const item = el("article", undefined, "card");
+        item.append(el("strong", task.name), el("p", task.reason));
+        const previous = task.previous_version ? "原共享版继续生效 " + task.previous_version : "暂无共享版";
+        item.append(el("p", "待补版本 " + task.version + " · " + previous, "muted small-text"));
+        card.append(item);
+      }
+    } else if (!proposals.length && !candidates.length) card.append(el("p", "该项目当前没有待审的记忆或共享候选。", "muted small-text"));
 
     for (const rule of pub.local_rules || []) {
       const row = el("div", undefined, "rollback-row");

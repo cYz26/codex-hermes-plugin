@@ -13,7 +13,7 @@ import subprocess
 import time
 import uuid
 
-from . import publication_discussion, publication_dual as dual, publication_followup, publication_tiers as tiers
+from . import publication_discussion, publication_dual as dual, publication_evidence, publication_followup, publication_tiers as tiers
 from .policy import published_resource
 from .store import digest, dumps
 
@@ -352,6 +352,7 @@ def tiered_review(settings, request):
     floor, category = tiers.assessment(request)
     request = dict(request)
     prior = request.pop("prior_action", None)
+    required = request.pop("source_gate", None)
     if floor == 3:
         result = tiers.manual(category)
     elif request.get("scan_only"):
@@ -374,11 +375,32 @@ def tiered_review(settings, request):
             # through. A host match alone cannot supply the reviewer's quote.
             if action := next(dual.actions(request), None):
                 result = tiers.manual(action[0], 2, reason="evidence_unclear")
-        if request["mode"] == tiers.DUAL and result.get("tier") == 2 and result["verdict"] == "ESCALATE":
+        if required and result.get("tier") == 1 and result["verdict"] in {"APPROVE", "REVISE"}:
+            # An unresolved operation cannot become a one-vote approval
+            # just because the source rephrased the instructions.
+            return dual.review(settings, request, required, run_auxiliary, promoted=True)
+        if required and result.get("tier") == 1 and result["verdict"] == "ESCALATE":
+            return {**result, "tier": 2, "category": required}
+        if (request["mode"] == tiers.DUAL and result.get("tier") == 2 and result["verdict"] == "ESCALATE"
+                and result["reason"] in {"scope_changed", "permissions_changed", "evidence_unclear"}):
             # Classification is never a vote. Neither reviewer gets its
             # rationale, quote, issue, suggested edits or conclusion.
             result = dual.review(settings, request, result["category"], run_auxiliary, promoted=True,
                                  anchor=result.get("action_fingerprint"))
+
+    editable = len(request.get("source_ids", ())) == 1 and getattr(settings, "uses_scoped_storage", False)
+    if request.get("attempt_id") and (
+            (not editable and result.get("stop") == "missing_authority" and (prior or not result.get("promoted")))
+            or (prior and result.get("stop") == "missing_evidence" and not result["rounds"][0]["invoked"])):
+        # A missing header or a stale action anchor may short-circuit both
+        # reviewers and the classifier. Check native vetoes before deferring.
+        try:
+            scanned = run_auxiliary(settings, {**request, "scan_only": True}) == {"scan": "passed"}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            scanned = False
+        if not scanned:
+            return tiers.manual("unsafe", reason="native_scan")
+        return {**result, "source_scanned": True}
 
     # In the single-owner native store the only automatic edit permitted
     # before a manual decision is the fixed prerequisite. No model text,
@@ -386,7 +408,7 @@ def tiered_review(settings, request):
     if (result["verdict"] != "ESCALATE" or tiers.guarded(request)
             or (request["mode"] == tiers.DUAL and (result.get("tier") == 3 or result.get("stop") != "missing_authority"))
             or result["category"] in {"injection", "weakened", "executable", "withdrawn", "unsafe", "read_only"}
-            or len(request.get("source_ids", ())) != 1 or not getattr(settings, "uses_scoped_storage", False)):
+            or not editable):
         return result
     try:
         edits = [tiers.authority_edit(request)]
@@ -451,7 +473,15 @@ def review_ticket(store, active_policy, name, value, origins, published, baselin
     feedback = publication_discussion.learning_cases(store, origins[0], name, exclude_version=value["version"]) if len(origins) == 1 else []
     if feedback:
         ticket["feedback_digest"] = digest(feedback)
-    identifier = digest([ticket, baseline and baseline["files"], previous and previous["files"]])
+    manifests = [baseline and baseline["files"], previous and previous["files"]]
+    identifier = digest([ticket, *manifests])
+    if mode == tiers.DUAL:
+        gate = store.get("publication-decisions", {}).get(name, {}).get("source_gate")
+        if gate and gate["review_id"] != identifier:
+            # Bind the floor, never a vote. The original unchanged ticket must
+            # remain a cache hit, including across owner-loop restarts.
+            ticket["source_gate"] = gate
+            identifier = digest([ticket, *manifests])
     return ticket, identifier, feedback
 
 
@@ -654,6 +684,10 @@ class PublicationGuardian:
                                     "evidence": parent.get("evidence", []), "at": time.time()})
         saved = store.get(key, {})
         if saved and not (saved.get("retry_at") and saved["retry_at"] <= time.time()):
+            if mode == tiers.DUAL and saved.get("tier") == 2 and saved["verdict"] in {"ESCALATE", "HOLD"}:
+                gaps = publication_evidence.source_gaps(settings, store, ticket, saved, value, baseline, previous, origins)
+                if gaps:
+                    return {**saved, "id": identifier, "verdict": "HOLD", "reason": gaps[0], "missing": gaps}
             if saved["verdict"] in {"APPROVE", "DENY", "REVISE"}:
                 checked, reason = prepare(settings, value, baseline, previous, mode, review_all=ticket.get("review_all"))
                 if reason:
@@ -662,6 +696,8 @@ class PublicationGuardian:
                     floor, category = tiers.assessment(checked)
                     if floor == 3:
                         return tiers.manual(category)
+                    if ticket.get("source_gate") and saved.get("tier") != 2:
+                        return tiers.manual("unsafe", reason="evidence_unclear")
                     if floor == 2 or saved.get("tier") == 2:
                         checked["source_ids"] = [digest(source) for source in origins]
                         checked["attempt_id"] = saved.get("attempt_id")
@@ -689,6 +725,8 @@ class PublicationGuardian:
             # Allocate the attempt before classification. A local candidate
             # can turn out to require two independent reviews.
             floor, category = tiers.assessment(request)
+            if gate := ticket.get("source_gate"):
+                request["source_gate"] = gate["category"]
             parent = store.get("publication-guardian:" + repaired, {}) if repaired else {}
             if (parent.get("verdict") != "REVISE" or parent.get("verified_files") != value["files"]
                     or parent.get("candidate", {}).get("sources") != sorted(origins)):
@@ -708,7 +746,7 @@ class PublicationGuardian:
                                "previous_identity", "rule_digest", "second_rule_digest", "last_operator_review")
                     prior_action = (parent if all(parent.get(k) == ticket.get(k) for k in context)
                                     else {"category": parent["category"]})
-                elif last.get("action_fingerprint") and last.get("tier") == 2:
+                elif not gate and last.get("action_fingerprint") and last.get("tier") == 2:
                     prior_action = last
                 if prior_action:
                     # Carry a risk floor, never a vote. Final evidence is

@@ -937,6 +937,10 @@ class Bridge:
                                        publication_review.REVIEW_HISTORY_VERSION, rollbacks))
         if tiered:
             publication_inputs.append(self.store.get(tiers.RULES, {}))
+        if active_policy["mode"] == tiers.DUAL:
+            # Reconcile cached decisions once without invalidating their
+            # independent-review inputs or calling reviewers again.
+            publication_inputs.append("source-evidence-v1")
         publication_key = digest(publication_inputs)
         # poll() invalidates the key on completion. While a review is busy or
         # settling, leave the full catalog untouched unless another input changed.
@@ -971,9 +975,13 @@ class Bridge:
                     disposition = publication_review.disposition(reviewed, candidate)
                     unchanged = bool(previous) and candidate == publication_review.identity(
                         name, previous["artifact"], previous["sources"])
+                    prior = old_decisions.get(name, {})
                     if tiered and not unchanged and disposition == publication_review.APPROVE and (
-                            reviewed.get("tier_generation") != active_policy["generation"]):
-                        # A legacy approval cannot bypass the new authorization invariant.
+                            reviewed.get("tier_generation") != active_policy["generation"]
+                            or (active_policy["mode"] == tiers.DUAL and prior.get("source_gate")
+                                and (prior.get("review_candidate") != digest(candidate)
+                                     or reviewed.get("source_requirement") != publication_review.source_requirement(prior)))):
+                        # A prior approval cannot settle an outstanding evidence requirement.
                         disposition = None
                     intent = self.store.get('native-candidate-intents', {}).get(name, {})
                     native_review_candidate = (
@@ -1120,6 +1128,23 @@ class Bridge:
                                         state = "awaiting_source_revision"
                                 decision.update(reason=publication_followup.BACKGROUND, review_reason=outcome["reason"],
                                                 revision_state=state, review_id=outcome["id"], review_at=outcome["at"])
+                                if outcome.get("missing"):
+                                    decision.update(missing=outcome["missing"],
+                                                    needs_authority="missing_authority" in outcome["missing"],
+                                                    source_gate={"candidate": digest(candidate), "category": outcome["category"],
+                                                                 "review_id": outcome["id"]})
+                                    # Retain both the original review and its disposition, including after a new edit.
+                                    prior = old_decisions.get(name, {})
+                                    key = "publication-source-wait:" + outcome["id"]
+                                    if not self.store.get(key):
+                                        history_updates[key] = {
+                                            "name": name, "version": value["version"], "missing": outcome["missing"],
+                                            "review_id": outcome["id"], "state": state, "at": time.time(),
+                                            "previous_version": outcome.get("previous_version"),
+                                            "notice": prior.get("review_notice"), "issue": prior.get("review_issue"),
+                                            "prior_card": {k: prior[k] for k in (
+                                                "review_candidate", "review_epoch", "review_reason", "review_category",
+                                                "review_tier", "review_impact", "open_issues") if k in prior}}
                                 if outcome.get("retry_at"):
                                     decision["retry_at"] = outcome["retry_at"]
                             else:
@@ -1179,7 +1204,14 @@ class Bridge:
                 scopes = index.get("skills", {}).get(name, {}).get("projects", [])
                 if len(scopes) == 1 or (tiered and scopes):
                     prior = old_decisions.get(name, {})
-                    if (prior.get("review_epoch") != active_policy["generation"]
+                    if (active_policy["mode"] == tiers.DUAL and prior.get("source_gate")
+                            and decision.get("reason") in {publication_guardian.WAITING, publication_followup.BACKGROUND,
+                                                          publication_review.UNASSESSED, publication_review.AUTOMATIC_KEEP}):
+                        decision["source_gate"] = prior["source_gate"]
+                    # A subsequent risk or dissent is a fresh human question.
+                    # Do not inherit the old notice from a resolved referral.
+                    if (prior.get("missing") and not decision.get("missing")
+                            or prior.get("review_epoch") != active_policy["generation"]
                             or (tiered and prior.get("review_sources") != sorted(scopes))):
                         prior = {}
                     if tiered and decision.get("reason") == publication_guardian.WAITING:

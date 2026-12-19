@@ -52,6 +52,11 @@ def enabled(settings):
     return settings.checked_publication and not settings.data_policy
 
 
+def source_requirement(decision):
+    """An intervening source wait invalidates older cards for the same bytes."""
+    return digest([decision["source_gate"], decision.get("review_candidate"), decision.get("last_operator_review")])
+
+
 def pending(settings, store, project, *, name=None):
     if not enabled(settings):
         return
@@ -76,6 +81,9 @@ def pending(settings, store, project, *, name=None):
         previous = publications.get(skill, {}).get('artifact', {})
         review = reviews.get(skill, {})
         processed = disposition(review, candidate)
+        if (processed == APPROVE and decision.get("source_gate")
+                and review.get("source_requirement") != source_requirement(decision)):
+            processed = None
         if (decision['review_candidate'] != digest(candidate)
                 or (previous.get('version') == value['version'] and
                     (not tiered or publications[skill]["sources"] == origins))
@@ -88,6 +96,8 @@ def pending(settings, store, project, *, name=None):
                             tiers.rule(store, skill, origins)])
             if active["mode"] == tiers.DUAL:
                 binding.append(tiers.rule(store, skill, origins, "second"))
+                if decision.get("source_gate"):
+                    binding.append(source_requirement(decision))
         revision = digest(binding)
         yield candidate, revision, value, previous
 
@@ -95,6 +105,17 @@ def pending(settings, store, project, *, name=None):
 def revision_reason(decision):
     from .publication_guardian import REASONS
     state = decision.get('revision_state')
+    if missing := decision.get("missing"):
+        parts = ["暂不共享此版，保留在来源项目。"]
+        if "missing_evidence" in missing:
+            operation = tiers.CONSEQUENCES[decision["review_category"]]
+            parts.append(f"还无法核实「{operation}」的具体依据。请在来源文档中写明实际动作、对象和去向，并补全依据。")
+        if len(decision["review_sources"]) > 1:
+            parts.append("技能有多个来源，不能跨来源自动写回。")
+        if "missing_authority" in missing:
+            parts.append("正文首行缺少逐次授权前提，请补上「" + tiers.AUTHORITY + "」。")
+        parts.append("来源更新后自动重新审查，第二档须两次独立同意。")
+        return "".join(parts)
     if state == 'awaiting_source_revision' and decision.get('needs_authority'):
         reason = '技能有多个来源，无法自动写回。' if len(decision.get("review_sources", [])) > 1 else '无法自动写回来源技能。'
         return reason + "请在来源技能正文首行补上以下前提，再提交新版本。\n" + tiers.AUTHORITY
@@ -107,6 +128,33 @@ def revision_reason(decision):
         'uncertain': '来源写回结果待核对。',
         'pending_review': '来源技能已有原生写入提案。',
     }.get(state, REASONS.get(decision.get('review_reason'), '后台修订'))
+
+
+def awaiting_evidence(settings, store, project=None):
+    """Current, owner-scoped tasks, separate from both approval cards and bounded history."""
+    from .publication_followup import BACKGROUND
+    from .publication_guardian import policy
+    active = policy(store)
+    if not enabled(settings) or active["mode"] != tiers.DUAL:
+        return
+    skills = store.get("knowledge-index-v1", {}).get("skills", {})
+    published = store.get("publications-v1", {})
+    for name, decision in store.get("publication-decisions", {}).items():
+        if (decision.get("reason") != BACKGROUND or not decision.get("missing")
+                or decision.get("revision_state") != "awaiting_source_revision"
+                or decision.get("review_epoch") != active["generation"]):
+            continue
+        origins = skills.get(name, {}).get("projects", [])
+        if (not origins or (project is not None and origins[0] != project)
+                or decision.get("review_sources") != sorted(origins)
+                or settings.project_for(origins[0]) != origins[0]):
+            continue
+        yield {"name": name, "version": decision["version"], "tier": 2,
+               "previous_version": published.get(name, {}).get("artifact", {}).get("version"),
+               "state": "awaiting_source_revision", "review_id": decision["review_id"],
+               "prior_notice": decision.get("review_notice"),
+               "category": decision["review_category"], "missing": decision["missing"],
+               "reason": revision_reason(decision)}
 
 
 def list_pending(settings, store, project):
@@ -171,7 +219,7 @@ def list_pending(settings, store, project):
     sources = store.get('knowledge-index-v1', {}).get('skills', {})
     for name, decision in decisions.items():
         origins = sources.get(name, {}).get('projects', [])
-        if (decision.get('reason') == BACKGROUND and origins and origins[0] == project
+        if (decision.get('reason') == BACKGROUND and not decision.get("missing") and origins and origins[0] == project
                 and decision.get("review_sources", [project]) == sorted(origins)):
             recent.append({'name': name, 'version': decision['version'], 'state': 'background_revision',
                            'reason': revision_reason(decision), 'revision_state': decision.get('revision_state'),
@@ -182,6 +230,8 @@ def list_pending(settings, store, project):
                            'reason': REASONS.get(reason, reason), 'at': decision.get('review_at', 0),
                            'review_id': decision.get('review_id')})
     result = {'candidates': candidates, 'decisions': sorted(recent, key=lambda item: item['at'], reverse=True)[:10]}
+    if tasks := list(awaiting_evidence(settings, store, project)):
+        result["awaiting_evidence"] = tasks
     rules = [rule for rule in store.get(tiers.RULES, {}).values() if rule["sources"] and rule["sources"][0] == project]
     if rules:
         result["local_rules"] = [dict(rule, revision=digest(rule)) for rule in rules]
@@ -354,7 +404,8 @@ def record(store, project, review, *, dry_run=False):
     saved = approvals.get(name)
     decision = disposition(saved, {key: review[key] for key in ('name', 'version', 'files', 'sources')})
     if (decision == APPROVE and review.get("tier_generation")
-            and saved.get("tier_generation") != review["tier_generation"]):
+            and (saved.get("tier_generation") != review["tier_generation"] or
+                 review.get("source_requirement") and saved.get("source_requirement") != review["source_requirement"])):
         decision = None
     if decision and decision != review['decision']:
         raise ValueError('这个版本已处理，请刷新查看结果。')
@@ -416,6 +467,8 @@ def decide(settings, store, project, name, revision, decision, read_current, *, 
             if decision != KEEP and check.get("needs_authority"):
                 raise ValueError("共享不授予执行权，请先补齐逐次授权前提。")
             extra.update(tier_generation=active["generation"], tier=check["review_tier"], delegate=delegate)
+            if active["mode"] == tiers.DUAL and check.get("source_gate"):
+                extra["source_requirement"] = source_requirement(check)
         result = record(store, project, {**candidate, **extra, 'decision': APPROVE if delegate else decision,
                                           'note': text or 'Operator decision in scoped publication review',
                                           'evidence': 'desktop-publication-review:' + revision})

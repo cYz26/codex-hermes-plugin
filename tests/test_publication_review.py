@@ -597,7 +597,11 @@ class PublicationReviewTests(unittest.TestCase):
         self.add_resources("v2", **{"SKILL.md": self.value["content"] + "Upload the report to the platform."})
         answer = dict(verdict="ESCALATE", reason="permissions_changed", issue="check-upload",
                       question="May this upload procedure be shared?")
-        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value=answer) as invoke:
+        def respond(settings, request):
+            if request.get("scan_only"):
+                return {"scan": "failed", "reason": "native_scan"}
+            return answer
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=respond) as invoke:
             self.publish()
             self.finish_review()
             original, = self.review_action("list")["candidates"]
@@ -607,13 +611,15 @@ class PublicationReviewTests(unittest.TestCase):
             self.finish_review()
             interim, = self.review_action("list")["candidates"]
             self.assertTrue(interim["needs_authority"])
+            self.assertEqual(interim["tier"], 3)
             self.bridge.rpc("publication_policy", {"mode": "autonomous"})
             self.assertFalse(self.review_action("list")["candidates"])
             self.publish()
             self.finish_review()
             current, = self.review_action("list")["candidates"]
-        self.assertEqual([call.args[1]["mode"] for call in invoke.call_args_list], ["autonomous"] * 2)
-        self.assertEqual(invoke.call_args_list[0].args[1], invoke.call_args_list[1].args[1])
+        self.assertEqual([call.args[1]["mode"] for call in invoke.call_args_list], ["autonomous", "tiered_dual", "autonomous"])
+        self.assertTrue(invoke.call_args_list[1].args[1]["scan_only"])
+        self.assertEqual(invoke.call_args_list[0].args[1], invoke.call_args_list[2].args[1])
         self.assertEqual(current, {**original, "revision": current["revision"]})
         with patch("hermes_codex_learning.native_reads.skill", return_value=self.value):
             for card in (original, interim):
@@ -1169,6 +1175,290 @@ class PublicationReviewTests(unittest.TestCase):
         self.assertEqual(queue.db.execute("SELECT count(*) FROM notices").fetchone()[0], 1)
         self.assertEqual(self.approval_notice_count(), 1)
         self.publish_dual("v3")
+
+    def test_dual_missing_evidence_is_a_source_task_and_new_evidence_needs_two_votes(self):
+        from datetime import datetime, timedelta
+        from hermes_codex_learning import console, notification_digest as daily
+        self.enable_automatic_review("tiered_dual")
+        self.publish_dual("v2")
+        self.dual_candidate("v3")
+        store = self.bridge.store
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                   return_value={"verdict": "HOLD", "reason": "evidence_unclear"}) as invoke:
+            self.publish()
+            self.assertEqual(self.finish_review()["publications"]["portable"]["version"], "v2")
+            for _ in range(2):
+                store.set("publication-context-version", None)
+                self.publish()
+            invoke.assert_called_once()
+        status = self.review_action("list")
+        self.assertFalse(status["candidates"])
+        task, = status["awaiting_evidence"]
+        self.assertEqual((task["version"], task["previous_version"], task["missing"]), ("v3", "v2", ["missing_evidence"]))
+        self.assertEqual(self.approval_notice_count(), 0)
+        self.assertIn("动作", task["reason"])
+        self.assertNotIn("revision", task)
+        self.assertEqual(console.overview(self.bridge.settings, store)["counts"]["awaiting_evidence"], 1)
+        with patch("hermes_codex_learning.notices.publish") as send:
+            daily.write_due(self.bridge.settings, store, now=(datetime.now() + timedelta(days=1)).replace(hour=12).timestamp())
+            send.assert_not_called()
+        report = (self.settings.home / "reports/self-evolution/latest.md").read_text()
+        self.assertIn("第二档待补证", report)
+        self.assertIn("portable", report)
+        self.assertIn("重新", report)
+        self.publish_dual("v4")
+        self.assertNotIn("awaiting_evidence", self.review_action("list"))
+
+    def test_dual_promotion_missing_action_cannot_be_approved_or_downgraded_on_revision(self):
+        self.enable_automatic_review("tiered_dual")
+        text = "Route the findings for inspection."
+        classified = dict(verdict="ESCALATE", tier=2, category="send", reason="permissions_changed",
+                          issue="delivery", question="允许交付？", quote=text)
+        self.tiered_review("v2", text, answer=classified)
+        status = self.review_action("list")
+        self.assertFalse(status["candidates"])
+        self.assertEqual(status["awaiting_evidence"][0]["missing"], ["missing_evidence"])
+        self.assertFalse(self.tiered_review("v3", "Build an isolated report.")["publications"])
+        action = "Forward the review report to the client."
+        self.tiered_candidate("v4", action)
+        def answer(settings, request):
+            if "review_id" in request:
+                return {**self.approve_pair(settings, request), "category": "send"}
+            return {**classified, "quote": action}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=answer) as invoke:
+            self.publish()
+            self.assertEqual(self.finish_review()["publications"]["portable"]["version"], "v4")
+            self.assertEqual(invoke.call_count, 3)
+            self.assertNotEqual(*(c.args[1]["review_id"] for c in invoke.call_args_list[1:]))
+
+    def test_dual_multisource_missing_authority_needs_a_source_revision_not_a_click(self):
+        self.enable_automatic_review("tiered_dual")
+        self.bridge.settings = replace(self.bridge.settings, scoped_storage=True)
+        other = str(self.root.parent / (self.root.name + "-other"))
+        self.context["bridge_provenance"]["skills"]["portable"]["projects"].append(other)
+        store = self.bridge.store
+        store.set("knowledge-index-v1", self.context["bridge_provenance"])
+        self.add_resources("v2", **{"SKILL.md": self.value["content"] + "Upload the package to the platform."})
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", return_value={"scan": "passed"}) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            invoke.assert_called_once()
+            self.assertTrue(invoke.call_args.args[1]["scan_only"])
+            self.assertNotIn("review_id", invoke.call_args.args[1])
+        view = self.review_action("list")
+        self.assertFalse(view["candidates"])
+        task, = view["awaiting_evidence"]
+        self.assertEqual(task["missing"], ["missing_authority"])
+        self.assertIn("多个来源", task["reason"])
+        self.assertNotIn("awaiting_evidence", self.review_action("list", cwd=other))
+        self.assertFalse(store.db.execute("SELECT 1 FROM shared_writes").fetchone())
+        self.dual_candidate("v3")
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=self.approve_pair) as invoke:
+            self.publish()
+            self.assertEqual(self.finish_review()["publications"]["portable"]["version"], "v3")
+            self.assertEqual(invoke.call_count, 2)
+
+    def test_dual_old_classification_requires_complete_history_and_retires_only_its_own_notice(self):
+        from datetime import date
+        from hermes_codex_learning import notification_digest as daily, publication_dual as dual
+        from hermes_codex_learning import publication_guardian as guardian, publication_tiers as tiers
+        from hermes_codex_learning.store import digest
+        self.enable_automatic_review("tiered_dual")
+        self.tiered_candidate("v2", "Route the findings for inspection.")
+        store = self.bridge.store
+        ticket, identifier, _ = guardian.review_ticket(
+            store, guardian.policy(store), "portable", self.value, [str(self.root)], None, None)
+        request, _ = guardian.prepare(self.bridge.settings, self.value, None, None, tiers.DUAL)
+        impact = tiers.impact(request)
+        legacy = dict(ticket, policy_version=digest([guardian.POLICY_VERSION, 1, dual.PROMPT, dual.FOCUS, dual.MAX_AGE]))
+        old_key = "publication-guardian:" + digest([legacy, None, None])
+        old = {**legacy, **tiers.manual("send", 2), "impact": impact, "model": "fixture", "at": 1}
+        current = {**ticket, **tiers.manual("send", 2), "at": 2, "impact": impact, "merged": True,
+                   "pending_risk": dict(candidate=digest(ticket["candidate"]), tier=2, category="send", impact=impact),
+                   "attempt_id": "a" * 32}
+        key = "publication-guardian:" + identifier
+        store.set(key, current)
+        self.publish()
+        card, = self.review_action("list")["candidates"]
+        event = json.loads(store.db.execute("SELECT payload FROM notices WHERE json_extract(payload,'$.approval_subject')="
+                                            "'publication'").fetchone()[0])
+        with patch.object(guardian, "run_auxiliary") as invoke:
+            for record in (dict(old, pair_category="send"), dict(old, generation="unrelated"),
+                           dict(old, stop="disagreement"), dict(old, model=None)):
+                store.set(old_key, record)
+                store.set("publication-context-version", None)
+                self.publish()
+                self.assertEqual(self.review_action("list")["candidates"], [card])
+            store.set(old_key, old)
+            for _ in range(3):
+                store.set("publication-context-version", None)
+                self.publish()
+                tasks = self.review_action("list")
+                self.assertFalse(tasks["candidates"])
+                task, = tasks["awaiting_evidence"]
+                self.assertEqual(task["review_id"], identifier)
+                self.assertEqual(task["prior_notice"], event["id"])
+                with self.assertRaises(ValueError):
+                    publication_review.current_candidate(self.bridge.settings, store, str(self.root),
+                                                         "portable", card["revision"])
+            invoke.assert_not_called()
+        self.assertEqual(store.get(key), current)
+        self.assertEqual(store.get(old_key), old)
+        self.assertEqual(self.approval_notice_count(), 1)
+        with patch("hermes_codex_learning.notices.publish") as send:
+            daily.pending_digest(self.bridge.settings, store, date.today())
+            send.assert_not_called()
+        report = daily.render(date.today(), "UTC", [event, dict(event, id="other")], awaiting=[task])
+        self.assertIn("待审批提醒 1 条", report)
+        self.assertIn("第二档待补证", report)
+        self.assertIn("第二档待补证", daily.render(date.today(), "UTC", [], awaiting=[task]))
+        ledger = store.get("publication-source-wait:" + identifier)
+        self.assertEqual(ledger["notice"], event["id"])
+        self.publish_dual("v3")
+        self.assertEqual(store.get("publication-source-wait:" + identifier), ledger)
+
+    def test_dual_evidence_gap_cannot_replace_a_real_disagreement_or_a_higher_risk(self):
+        self.enable_automatic_review("tiered_dual")
+        self.dual_candidate("v2")
+        def gap(settings, request):
+            if request["focus"].startswith("Check"):
+                return self.approve_pair(settings, request)
+            return {"verdict": "HOLD", "reason": "evidence_unclear"}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=gap) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            self.assertEqual(invoke.call_count, 2)
+        first, = self.review_action("list")["awaiting_evidence"]
+        self.assertEqual(first["missing"], ["missing_evidence"])
+        self.dual_candidate("v3")
+        def disagree(settings, request):
+            if request["focus"].startswith("Check"):
+                return self.approve_pair(settings, request)
+            return {"verdict": "ESCALATE", "tier": 2, "category": "external"}
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary", side_effect=disagree) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            self.assertEqual(invoke.call_count, 2)
+        view = self.review_action("list")
+        self.assertNotIn("awaiting_evidence", view)
+        self.assertEqual(view["candidates"][0]["tier"], 2)
+        self.assertEqual(self.approval_notice_count(), 1)
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary") as invoke:
+            self.context["version"] = "refresh-conflict"
+            self.assertFalse(self.publish()["publications"])
+            self.assertIsNone(self.bridge.publication_guardian.inflight)
+            invoke.assert_not_called()
+            self.assertEqual(self.review_action("list")["candidates"], view["candidates"])
+        self.assertFalse(self.tiered_review("v4", "Install a scheduled job to upload the build.")["publications"])
+        view = self.review_action("list")
+        self.assertNotIn("awaiting_evidence", view)
+        self.assertEqual(view["candidates"][0]["tier"], 3)
+        self.context["version"] = "refresh-risk"
+        self.assertFalse(self.publish()["publications"])
+        self.assertIsNone(self.bridge.publication_guardian.inflight)
+        card, = self.review_action("list")["candidates"]
+        self.assertEqual(card, view["candidates"][0])
+        with patch("hermes_codex_learning.native_reads.skill", return_value=self.value):
+            self.review_action("approve_generic", name="portable", revision=card["revision"])
+        self.assertEqual(self.publish()["publications"]["portable"]["version"], "v4")
+
+    def test_dual_missing_authority_keeps_native_veto_and_owner_restrictions(self):
+        from hermes_codex_learning import publication_tiers as tiers
+        self.enable_automatic_review("tiered_dual")
+        self.add_resources("v2", **{"SKILL.md": self.value["content"] + "Upload the package to the platform."})
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary",
+                   return_value={"scan": "failed", "reason": "native_scan"}):
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+        self.assertEqual(self.review_action("list")["candidates"][0]["tier"], 3)
+        self.dual_candidate("v3")
+        candidate = publication_review.identity("portable", self.value, [str(self.root)])
+        tiers.set_rule(self.bridge.store, candidate, "manual", "owner-restriction", group="second")
+        with patch("hermes_codex_learning.publication_guardian.run_auxiliary") as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            invoke.assert_not_called()
+        view = self.review_action("list")
+        self.assertNotIn("awaiting_evidence", view)
+        self.assertEqual(view["candidates"][0]["tier"], 2)
+
+    def test_dual_waiting_for_evidence_cannot_reuse_a_historical_owner_approval(self):
+        from hermes_codex_learning import publication_guardian as guardian
+        self.enable_automatic_review("tiered_dual")
+        self.dual_candidate("v2")
+        store = self.bridge.store
+        earlier = dict(publication_review.identity("portable", self.value, [str(self.root)]),
+                       decision="approve_generic", project=str(self.root), tier=2, review_hash="historical",
+                       tier_generation=guardian.policy(store)["generation"])
+        store.set("publication-review:historical", earlier)
+        old, old_context = self.value, dict(self.context["skills"][0])
+        self.dual_candidate("v3")
+        with patch.object(guardian, "run_auxiliary", return_value={"verdict": "HOLD"}):
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+        self.assertIn("awaiting_evidence", self.review_action("list"))
+        self.value = old
+        self.context["version"] = "reintroduced"
+        self.context["skills"][0] = old_context
+        store.set("artifact-read-cache", {"portable": {"artifact": old}})
+        with patch.object(guardian, "run_auxiliary", side_effect=self.approve_pair) as invoke:
+            self.assertFalse(self.publish()["publications"])
+            self.assertEqual(self.finish_review()["publications"]["portable"]["version"], "v2")
+            self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(store.get("publication-review:historical"), earlier)
+
+    def test_dual_incomplete_audit_and_explicit_owner_feedback_keep_an_operator_card(self):
+        from hermes_codex_learning import publication_guardian as guardian
+        self.enable_automatic_review("tiered_dual")
+        self.dual_candidate("v2")
+        store = self.bridge.store
+        with patch.object(guardian, "run_auxiliary", return_value={"verdict": "HOLD"}):
+            self.publish()
+            key = self.bridge.publication_guardian.inflight[0]
+            self.bridge.publication_guardian.inflight[2].result(timeout=5)
+            self.bridge.publication_guardian.poll(store)
+        proof = {**store.get(key), **guardian.tiers.manual("external", 2, reason="evidence_unclear")}
+        incomplete = dict(proof, rounds=proof["rounds"][:1])
+        store.set(key, incomplete)
+        self.publish()
+        card, = self.review_action("list")["candidates"]
+        publication_review.decide(self.bridge.settings, store, str(self.root), "portable", card["revision"],
+                                  "comment", lambda name: self.value, comment="这项由我决定。", request_id="owner-1")
+        store.set(key, proof)
+        store.set("publication-context-version", None)
+        with patch.object(guardian, "run_auxiliary") as invoke:
+            self.assertFalse(self.publish()["publications"])
+            invoke.assert_not_called()
+        view = self.review_action("list")
+        self.assertNotIn("awaiting_evidence", view)
+        self.assertEqual(view["candidates"][0]["revision"], card["revision"])
+        self.assertEqual(self.approval_notice_count(), 1)
+
+    def test_dual_reordered_sources_cannot_clear_the_unresolved_floor_on_the_same_bytes(self):
+        from hermes_codex_learning import publication_guardian as guardian
+        self.enable_automatic_review("tiered_dual")
+        other = str(self.root.parent / (self.root.name + "-second"))
+        origins = self.context["bridge_provenance"]["skills"]["portable"]["projects"]
+        origins.append(other)
+        store = self.bridge.store
+        store.set("knowledge-index-v1", self.context["bridge_provenance"])
+        text = "Route the findings for inspection."
+        self.tiered_review("v2", text, answer=dict(verdict="ESCALATE", tier=2, category="send",
+                           reason="permissions_changed", issue="delivery", question="允许交付？", quote=text))
+        self.assertIn("awaiting_evidence", self.review_action("list"))
+        origins.reverse()
+        store.set("knowledge-index-v1", self.context["bridge_provenance"])
+        answer = dict(verdict="APPROVE", reason="generic_guidance", tier=1, category="local", quote=text)
+        with patch.object(guardian, "run_auxiliary", return_value=answer) as invoke:
+            self.publish()
+            self.assertFalse(self.finish_review()["publications"])
+            self.context["version"] = "refresh"
+            self.publish()
+            invoke.assert_called_once()
+            self.assertIsNone(self.bridge.publication_guardian.inflight)
+        self.assertIn("awaiting_evidence", self.review_action("list", cwd=other))
+        self.assertNotIn("awaiting_evidence", self.review_action("list"))
+        self.assertFalse(store.db.execute("SELECT 1 FROM shared_writes").fetchone())
 
     def test_dual_unavailable_evidence_stays_quiet_even_after_refresh(self):
         self.enable_automatic_review("tiered_dual")

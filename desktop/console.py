@@ -318,14 +318,15 @@ class BridgeConsole:
             target_projects = [
                 p for p in all_projects
                 if p.get("pending_memory_count") or p.get("background_memory_count") or p.get("pending_publication_count") or p.get("rollback_count")
-            ]
+            ][:12]
+            target_projects.extend(p for p in all_projects if p.get("awaiting_evidence_count") and p not in target_projects)
             # If nothing is pending globally, still show the top active project's recent decisions.
             if not target_projects and all_projects:
                 target_projects = all_projects[:1]
 
         omit_shared_status = (ov.get("capabilities") or {}).get("compact_approvals") is True
         groups = []
-        for proj in target_projects[:12]:
+        for proj in target_projects:
             path = proj["path"]
             memory_view = self.approvals_list(path, omit_shared_status=omit_shared_status)
             pub_view = self.publications_list(path)

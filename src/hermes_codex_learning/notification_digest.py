@@ -19,7 +19,7 @@ DIGEST_AT = local_time(9, 30)
 LAST_REPORT_DATE = "notification-digest:last-date"
 
 
-def render(day, timezone, events, *, commands=None):
+def render(day, timezone, events, *, commands=None, awaiting=()):
     from .memory_housekeeping import LABELS
     reviews, kinds, projects = Counter(), Counter(), Counter()
     housekeeping = Counter()
@@ -28,6 +28,7 @@ def render(day, timezone, events, *, commands=None):
     document_sources = set()
     unresolved_housekeeping = 0
     scheduled_retries, shared_skills = set(), set()
+    deferred = {task["prior_notice"] for task in awaiting if task.get("prior_notice")}
     changes = approvals = important = recovered = 0
     for event in events:
         kind = event["kind"]
@@ -48,7 +49,9 @@ def render(day, timezone, events, *, commands=None):
             if applied is None:
                 applied = entities(event.get("applied") or [])
             changes += len(set(applied))
-        approvals += int(kind == APPROVAL_REQUIRED or bool(event.get("approval_notice")))
+        reminder = event.get("approval_notice") or event
+        if (kind == APPROVAL_REQUIRED or event.get("approval_notice")) and reminder.get("id") not in deferred:
+            approvals += 1
         important += int(kind != APPROVAL_REQUIRED and should_notify(event))
         retry = event.get("retry") or {}
         if retry.get("state") == "waiting":
@@ -61,7 +64,7 @@ def render(day, timezone, events, *, commands=None):
                 automatic.append(event)
 
     lines = [f"# Hermes 自进化日报 · {day}", "", f"统计时区为 {timezone}。", ""]
-    if not kinds:
+    if not kinds and not awaiting:
         lines.append("当日没有记录到自进化活动。")
         return "\n".join(lines) + "\n"
 
@@ -108,6 +111,13 @@ def render(day, timezone, events, *, commands=None):
                 lines.extend(("", "  ```sh", "  " + command, "  ```", ""))
             else:
                 lines.append("  该版本已被替代、撤回或无法直接恢复，请在审批页核对当前版本。")
+    if awaiting:
+        lines.extend(("", f"## 第二档待补证 · 生成时仍有 {len(awaiting)} 项", "",
+                      "以下版本仅保留在来源项目，不计入人工待审。"))
+        for task in sorted(awaiting, key=lambda item: item["name"]):
+            previous = task["previous_version"]
+            status = f"原共享版 {brief(previous, 64)} 继续生效" if previous else "暂无共享版"
+            lines.append(f"- {brief(task['name'], 120)} · {brief(task['version'], 64)} · {status}。{task['reason']}")
     if projects:
         lines.extend(("", "## 复盘项目", ""))
         lines.extend(f"- {brief(project, 120)} · {count} 轮" for project, count in projects.most_common(8))
@@ -195,10 +205,11 @@ def write_due(settings, store, *, now=None):
             "'memory.housekeeping.deferred') "
             "ORDER BY seq", (start, end))
         from .memory_housekeeping import digest_events
+        from .publication_review import awaiting_evidence
         report = render(day, settings.notification_digest_timezone or "宿主本地时区",
                         chain((json.loads(row[0]) for row in rows),
                               digest_events(store, start, end, settings.memory_housekeeping_projects)),
-                        commands=rollback_commands(store))
+                        commands=rollback_commands(store), awaiting=list(awaiting_evidence(settings, store)))
         atomic_text(folder / f"{day}.md", report)
         atomic_text(folder / "latest.md", report)
         store.set(LAST_REPORT_DATE, day.isoformat())
