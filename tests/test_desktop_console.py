@@ -102,6 +102,20 @@ class DesktopConsoleTests(unittest.TestCase):
                 self.assertEqual(read.call_args_list[1].args[0], expected)
                 self.assertEqual(inbox["groups"][0]["memory"], memory)
 
+    def test_awaiting_evidence_is_visible_separately_from_actionable_cards(self):
+        client = self.console_module().BridgeConsole("/python", "/bridge", "/learning/bridge.json")
+        projects = [{"path": "/p" + str(i), "pending_memory_count": 1} for i in range(12)]
+        projects.append({"path": "/waiting", "pending_total": 0, "awaiting_evidence_count": 1})
+        task = {"name": "portable", "reason": "缺少可核验的动作和对象"}
+        with patch.object(client, "overview", return_value={"projects": projects}), \
+                patch.object(client, "approvals_list", return_value={"proposals": []}), \
+                patch.object(client, "publications_list", side_effect=lambda p: {
+                    "candidates": [], "awaiting_evidence": [task] if p == "/waiting" else []}):
+            inbox = client.approvals_inbox()
+        group = inbox["groups"][-1]
+        self.assertEqual(group["project"], "/waiting")
+        self.assertEqual(group["publication"], {"candidates": [], "awaiting_evidence": [task]})
+
     def _server(self):
         mod = self.console_module()
         backend = SimpleNamespace(

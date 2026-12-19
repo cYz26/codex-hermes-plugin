@@ -89,7 +89,11 @@ def load(settings, name, project, file_path=None, *, artifact_version=None, requ
         required=record.get("check",{}).get("boundary_id") or required
         if not trusted_local and required and required!=active_boundary:
             raise PermissionError("Enterprise knowledge is unavailable outside its approved deployment")
-        if store.db.execute("SELECT 1 FROM withheld_versions WHERE name=? AND version=?",(name,value["version"])).fetchone():
+        # Withdrawing a publication restricts sharing, not source-project reads.
+        # A failed host test still blocks both paths.
+        hold = store.db.execute("SELECT evidence FROM withheld_versions WHERE name=? AND version=?",
+                                (name, value["version"])).fetchone()
+        if hold and (shared or not str(hold[0]).startswith("rollback:")):
             if publication and publication["artifact"]["version"]!=value["version"]:
                 record = publication
                 value = published_resource(record, file_path)

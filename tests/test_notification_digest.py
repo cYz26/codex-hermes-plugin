@@ -67,3 +67,17 @@ class NotificationDigestTests(unittest.TestCase):
         self.assertIsNone(self.store.get(LAST_REPORT_DATE))
         write_due(self.settings, self.store, now=now)
         self.assertEqual(self.store.get(LAST_REPORT_DATE), "2026-11-28")
+
+    def test_auto_versions_have_an_exact_undo_command_only_for_the_current_revision(self):
+        from hermes_codex_learning.notification_digest import render
+        events = [{"kind": "publication.applied", "name": "demo", "version": version, "automatic": True,
+                   "tier": 1, "review_reason": "owner_rule"} for version in ["older", "current"]]
+        report = render("2026-10-01", "UTC", events, commands={
+            ("demo", "current"): "scripts/bridge publication-review rollback --name=demo --revision abc"})
+        self.assertIn("当日自动生效的共享版本", report)
+        self.assertIn("older", report)
+        self.assertIn("current", report)
+        self.assertEqual(report.count("publication-review rollback"), 1)
+        self.assertIn("第一档", report)
+        self.assertIn("已被替代", report)
+        self.assertIn("不授予执行权", report)

@@ -28,6 +28,7 @@ from .publication_review import (
     UNASSESSED,
     enabled as publication_review_enabled,
     list_pending as list_publication_pending,
+    revision_reason,
 )
 from .review_retries import ReviewRetryQueue
 from .review_summary import summary_text
@@ -360,6 +361,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
     project_rows = []
     total_pending_memory = 0
     total_pending_pub = 0
+    total_awaiting_evidence = 0
     total_rollbacks = 0
     for proj in projects:
         pub_view = list_publication_pending(settings, store, proj)
@@ -367,10 +369,12 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
         background_mem = background_memory_count(settings, store, proj, identifiers)
         pending_mem = len(identifiers) - background_mem
         pending_pub = len(pub_view.get("candidates") or [])
+        awaiting = len(pub_view.get("awaiting_evidence") or [])
         rollbacks_n = len(pub_view.get("rollbacks") or [])
         if selected_project is None or proj == selected_project:
             total_pending_memory += pending_mem
             total_pending_pub += pending_pub
+            total_awaiting_evidence += awaiting
             total_rollbacks += rollbacks_n
         stats = review_stats.get(proj, {})
         project_rows.append({
@@ -383,6 +387,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "pending_memory_count": pending_mem,
             "background_memory_count": background_mem,
             "pending_publication_count": pending_pub,
+            "awaiting_evidence_count": awaiting,
             "rollback_count": rollbacks_n,
             "pending_total": pending_mem + pending_pub,
             "memory_count": memory_counts[proj],
@@ -437,6 +442,7 @@ def overview(settings: Settings, store: ReadStore, *, project: str | None = None
             "published_skills": len(publications),
             "pending_memory": total_pending_memory,
             "pending_publication": total_pending_pub,
+            "awaiting_evidence": total_awaiting_evidence,
             "pending_total": total_pending_memory + total_pending_pub,
             "rollbacks": total_rollbacks,
             "open_retries": sum(v for k, v in (retries_summary.get("counts") or {}).items()
@@ -941,7 +947,9 @@ def knowledge(settings: Settings, store: ReadStore, *, project: str | None = Non
         state = _skill_publication_state(name, publications, pub_decisions)
         reason_code = decision.get("review_reason") or decision.get("reason")
         reason = GUARDIAN_REASONS.get(reason_code, reason_code) if isinstance(reason_code, str) else None
-        if decision.get("review_candidate") and decision.get("review_question"):
+        if decision.get("reason") == BACKGROUND:
+            reason = revision_reason(decision)
+        elif decision.get("review_candidate") and decision.get("review_question"):
             reason = decision["review_question"]
         if review.get("decision") == KEEP and review.get("version") == artifact.get("version") and state != "published":
             state = "kept_in_project"
